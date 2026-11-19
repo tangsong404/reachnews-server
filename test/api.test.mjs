@@ -35,5 +35,7 @@ test("channel list, run creation, and SSR admin", async () => {
   const run = await fetch(`${base}/api/v1/channels/${channelId}/run`, { method: "POST", headers });
   assert.equal(run.status, 202);
   const runBody = await run.json(); assert.ok(["queued", "collecting", "writing", "published", "missed"].includes(runBody.state));
-  const admin = await fetch(`${base}/`); assert.equal(admin.status, 200); assert.match(await admin.text(), /Reach News 管理员页/);
+  const admin = await fetch(`${base}/`, { redirect: "manual" });
+  assert.equal(admin.status, 302);
+  assert.match(admin.headers.get("location"), /^\/admin\/login/);
 });
