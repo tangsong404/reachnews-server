@@ -1,0 +1,96 @@
+# Reach News
+
+一个多频道日报服务：频道按自己的时间表采集信息、生成日报并送达用户手机；用户可就某一期日报与它对话。
+
+## Language
+
+### 配置
+
+**Channel（频道）**：
+一个命名配置单元，由一段提示词决定它的方向，并携带口吻、采集时间表，以及启用的一组连接器。
+_Avoid_：主题、订阅、feed
+
+**采集时间表（Schedule）**：
+Channel 的触发规则：统一使用 `Asia/Shanghai`，按周一到周日各自可配的 `HH:MM` 列表触发；每次触发产生一期 Brief。
+_Avoid_：推送时间、cron 表达式
+
+**Tone（口吻）**：
+影响一期日报写作风格的提示词，是 Channel 配置的一部分。
+_Avoid_：风格、persona、语气
+
+**Follow（跟踪）**：
+用户为持续关注某件事而建立的 Channel；可由某期日报派生，也可手动新建，语义上与其他 Channel 等同。
+_Avoid_：订阅、watch、追踪、关注
+
+**Connector（连接器）**：
+一个采集源（如 X、GitHub、小红书），本质是一份凭证加一份用法说明；Channel 启用它只表示"允许 agent 从这个源取信息"。
+连接器本身没有并发上限，采到多少、是否超时，由使用它的 agent 自行判断。
+_Avoid_：数据源、插件、source、采集任务
+
+**Run（一次运行）**：
+Channel 按采集时间表触发的一次完整流程，从排队到产出一期 Brief 或记为 Missed；有整体时限，超时即停止后续步骤。
+_Avoid_：任务、job、执行
+
+**Run 状态**：
+`queued / collecting / writing / published / failed / missed / cancelled`；Channel 处于非空闲状态时不可编辑。
+_Avoid_：进度、阶段
+
+**可作答运行（Answerable Run）**：
+采集阶段结束时手里确实有素材的 Run；它必须产出一期 Brief，而没有素材的 Run 直接记为 Missed。
+_Avoid_：有内容的运行
+
+**生成容量（Generation Capacity）**：
+同时运行的 agent 实例数上限，分两级：采集子 agent 上限，以及包含采集、生成、Ask 在内的 agent 总上限。
+采集不加额外限制，但采集子 agent 本身计入这两级上限。
+_Avoid_：采集并发、连接数、worker 数、LLM 并发
+
+### 产出与对话
+
+**Item（素材）**：
+连接器采集回来的一条原始内容；本机只保存其原始内容的文件地址，Brief 通过地址引用它，永久保留以便审计与追问。
+_Avoid_：文档、文章、记录、raw、正文
+
+**Brief（日报）**：
+某个 Channel 在一次运行中产出的一份日报，也就是用户读到的那一份东西；生成完成即对其可见，没有单独的推送时刻。
+_Avoid_：晨报、早报、newsletter、issue、文章
+
+**续跑（Resume）**：
+一次运行在 writing 阶段崩掉后，不重新采集、直接用已有素材继续写作；同一运行只续跑一次。
+_Avoid_：重试、retry、补救
+
+**Missed（错过）**：
+到点未能启动、或采集结束时手里没有任何素材的一次运行；不自动补跑，只留记录。
+_Avoid_：失败、超时、skipped
+
+**Failed（失败）**：
+已开始、但被错误或整体时限终止的一次运行；素材保留，可续跑，也可由用户显式重新生成。
+_Avoid_：错误、异常
+
+**Session（会话）**：
+与某一期 Brief 绑定的对话与记忆。一次运行在编排阶段用一份独立的运行记忆；运行结束后把它压成摘要归档，
+Ask 时据此开启该期 Brief 的长期会话，新的一期对应新的会话。
+_Avoid_：thread、对话历史
+
+**运行记忆（Run Memory）**：
+一次运行期间 Channel Agent 的上下文；采集原文不在其中，只有编排判断。运行结束后被压缩归档，供后续 Ask 使用。
+_Avoid_：transcript、上下文、state
+
+**Ask**：
+用户就某一期 Brief 与该期的 agent 对话，用于追问细节，或让 agent 通过连接器补充内容。
+
+**待确认变更（Pending Change）**：
+agent 在 Ask 中提出、但尚未生效的频道配置修改（口吻、Follow、采集时间表、连接器开关）；用户确认后才落库。
+_Avoid_：建议、草稿、diff
+
+### Agent
+
+**Channel Agent（频道 agent）**：
+一期 Brief 的编排者，负责派出采集与生成，并在 Ask 中代表这一期作答。
+
+**Collector（采集子 agent）**：
+由 Channel Agent 派发、带着某个连接器的凭证去取回素材的子 agent，拥有独立上下文；它是并发上限计数的对象之一。
+_Avoid_：抓取器、爬虫、fetcher
+
+**Writer（生成子 agent）**：
+把采集到的素材按 Channel 的提示词与口吻写成一期 Brief 的子任务，拥有独立上下文。
+_Avoid_：写手、生成器

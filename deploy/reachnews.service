@@ -1,0 +1,12 @@
+[Unit]
+Description=Reach News Admin
+After=network.target
+
+[Service]
+WorkingDirectory=/var/lib/dsh/reach-news
+ExecStart=/usr/bin/env PORT=5101 /usr/local/node/bin/node src/server.mjs --admin
+Environment=NODE_ENV=production
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

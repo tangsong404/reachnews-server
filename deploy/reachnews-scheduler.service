@@ -1,0 +1,12 @@
+[Unit]
+Description=Reach News Scheduler
+After=network.target
+
+[Service]
+WorkingDirectory=/var/lib/dsh/reach-news
+ExecStart=/usr/local/node/bin/node src/scheduler-daemon.mjs
+Environment=NODE_ENV=production
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

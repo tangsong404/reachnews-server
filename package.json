@@ -1,0 +1,14 @@
+{
+  "name": "reach-news",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=26" },
+  "scripts": {
+    "start:api": "node src/server.mjs",
+    "start:admin": "PORT=5101 node src/server.mjs --admin",
+    "start:scheduler": "node src/scheduler-daemon.mjs",
+    "test": "node --test test/*.test.mjs",
+    "bootstrap:admin": "node scripts/bootstrap-admin.mjs"
+  }
+}

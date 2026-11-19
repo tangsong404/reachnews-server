@@ -1,0 +1,37 @@
+# >>> Comet managed project state >>>
+!/.comet/
+/.comet/*
+!/.comet/config.yaml
+.comet-archive-staging/
+.*.comet-archive-cas-*
+.*.comet-runtime-migration.json*
+.*.comet-runtime-source-*
+.*.comet-runtime-stage-*
+**/comet/changes/*/runtime
+**/comet/archive/*/runtime
+**/.comet/run-state.json
+**/.comet/pending-action.json
+**/.comet/trajectory.jsonl
+**/.comet/context.md
+**/.comet/artifacts.json
+**/.comet/checkpoint.json
+**/.comet/skill-snapshots
+**/.comet/checks
+**/.comet/coordination.json
+**/.comet/subagent-progress.md
+.comet-state.lock
+.comet-state-transaction.json
+# <<< Comet managed project state <<<
+
+# >>> reach-news runtime data >>>
+# 本地 SQLite、WAL 与采集到的 Item 原文不入库
+/data/
+# 临时恢复/回报文件不含密钥，但属于本地流程产物
+.comet/recovery-*.json
+# 系统与工具目录
+.codegraph/
+.facts/
+.dsh/
+# node/npm
+node_modules/
+*.log

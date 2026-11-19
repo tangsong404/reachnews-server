@@ -1,0 +1,7 @@
+reachapi.niuma.art {
+  reverse_proxy 127.0.0.1:5100
+}
+
+reachnews.niuma.art {
+  reverse_proxy 127.0.0.1:5101
+}
