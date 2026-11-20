@@ -28,8 +28,25 @@ CREATE INDEX IF NOT EXISTS idx_runs_channel_created ON runs(channel_id, created_
 CREATE INDEX IF NOT EXISTS idx_items_run ON items(run_id);
 CREATE INDEX IF NOT EXISTS idx_briefs_channel_created ON briefs(channel_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);`);
+  migrate(db);
   db.prepare("INSERT OR REPLACE INTO schema_meta(key,value) VALUES ('version',?)").run(String(SCHEMA_VERSION));
   return db;
+}
+
+/**
+ * 增量迁移：为已存在的 users 表补充后台登录所需列。
+ * SQLite 不支持 ADD COLUMN IF NOT EXISTS，因此先读表结构再决定是否添加。
+ */
+function migrate(db) {
+  const columns = new Set(db.prepare("PRAGMA table_info(users)").all().map(c => c.name));
+  if (!columns.has("password_hash")) db.exec("ALTER TABLE users ADD COLUMN password_hash TEXT");
+  if (!columns.has("last_login_at")) db.exec("ALTER TABLE users ADD COLUMN last_login_at TEXT");
+  // 登录以用户名定位账号，必须唯一；历史数据若有重名则跳过建索引，由创建流程保证唯一。
+  try {
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_name ON users(name)");
+  } catch {
+    // 已存在同名历史用户：保留数据，登录时按最早创建的一个处理。
+  }
 }
 export const now = () => new Date().toISOString();
 export const id = (prefix) => `${prefix}_${crypto.randomUUID()}`;

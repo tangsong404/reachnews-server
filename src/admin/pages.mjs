@@ -618,7 +618,7 @@ export function providersPage(ctx, { ok = "", bad = "" } = {}) {
 /* ------------------------------------------------------------------ users */
 
 export function usersPage(ctx, { ok = "", bad = "", created = null } = {}) {
-  const rows = ctx.all(`SELECT u.*, (SELECT count(*) FROM channels c WHERE c.user_id=u.id) AS channel_count FROM users u ORDER BY u.created_at DESC`);
+  const rows = ctx.all(`SELECT u.id, u.name, u.created_at, u.last_login_at, (u.password_hash IS NOT NULL) AS has_password, (SELECT count(*) FROM channels c WHERE c.user_id=u.id) AS channel_count FROM users u ORDER BY u.created_at DESC`);
   const body = `
     ${flashes(ok, bad)}
     ${
@@ -638,9 +638,10 @@ export function usersPage(ctx, { ok = "", bad = "", created = null } = {}) {
         ${dataTable({
           columns: [
             { label: "用户", cell: u => `<span style="display:flex;align-items:center;gap:8px"><span class="avatar">${initials(u.name)}</span><b>${esc(u.name)}</b></span>` },
+            { label: "后台登录", cell: u => (u.has_password ? `<span class="badge ok">已设置密码</span>` : `<span class="badge neutral">未设密码</span>`) },
+            { label: "最近登录", cls: "nowrap", optional: true, cell: u => (u.last_login_at ? fmtTime(u.last_login_at) : "—") },
             { label: "频道", cell: u => String(u.channel_count) },
             { label: "注册", cls: "nowrap", cell: u => fmtTime(u.created_at, { short: true }) },
-            { label: "ID", cell: u => shortId(u.id, 10) },
           ],
           rows,
           empty: emptyBlock("还没有用户"),
@@ -651,9 +652,21 @@ export function usersPage(ctx, { ok = "", bad = "", created = null } = {}) {
         <div class="card-head"><h2>创建用户</h2></div>
         <div class="card-pad">
           <form method="post" action="/admin/users" class="form">
-            <div class="field"><label for="u-name">名称</label><input class="inp" id="u-name" name="name" required placeholder="编辑团队"></div>
-            <div class="note">注册不对外开放，所有用户由管理员创建。创建时会签发一次性 Token。</div>
-            <button class="btn primary block">创建用户</button>
+            <div class="field"><label for="u-name">用户名</label><input class="inp" id="u-name" name="name" required placeholder="例如：admin"></div>
+            <div class="field"><label for="u-pass">初始密码</label><input class="inp" id="u-pass" name="password" type="password" minlength="8" required autocomplete="new-password" placeholder="至少 8 位"><span class="hint">密码以 bcrypt 哈希保存，创建后无法查看。</span></div>
+            <div class="note">只有设置了密码的用户才能登录管理后台。</div>
+            <button class="btn primary block">创建账号</button>
+          </form>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>重置密码</h2></div>
+        <div class="card-pad">
+          <form method="post" action="/admin/users/password" class="form">
+            <div class="field"><label for="rp-name">用户名</label><input class="inp" id="rp-name" name="name" required placeholder="已存在的用户名"></div>
+            <div class="field"><label for="rp-pass">新密码</label><input class="inp" id="rp-pass" name="password" type="password" minlength="8" required autocomplete="new-password" placeholder="至少 8 位"></div>
+            <button class="btn block">重置密码</button>
           </form>
         </div>
       </section>

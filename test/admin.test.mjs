@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { openDatabase } from "../src/db.mjs";
-import { addItem, createChannel, createRun, createUser, publishBrief, transitionRun } from "../src/domain.mjs";
+import { addItem, createChannel, createRun, createUser, publishBrief, setPassword, transitionRun } from "../src/domain.mjs";
 
 let child;
+let dbFile;
 let base;
 let token;
 let channelId;
@@ -17,8 +18,9 @@ let runId;
 
 test.before(async () => {
   const root = mkdtempSync(join(tmpdir(), "reach-admin-"));
-  const db = openDatabase(join(root, "admin.sqlite"));
-  const user = createUser(db, { name: "admin", token: "admin-token" });
+  dbFile = join(root, "admin.sqlite");
+  const db = openDatabase(dbFile);
+  const user = createUser(db, { name: "admin", token: "admin-token", password: "correct-horse-battery" });
   token = user.token;
   channelId = createChannel(db, user.id, { name: "AI 前沿", prompt: "追踪 AI 进展", tone: "冷静" });
   runId = createRun(db, channelId);
@@ -46,12 +48,15 @@ test.before(async () => {
 
 test.after(() => child?.kill());
 
-async function login() {
+const USERNAME = "admin";
+const PASSWORD = "correct-horse-battery";
+
+async function login(username = USERNAME, password = PASSWORD) {
   const res = await fetch(`${base}/admin/login`, {
     method: "POST",
     redirect: "manual",
     headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ token }),
+    body: new URLSearchParams({ username, password }),
   });
   return { status: res.status, cookie: res.headers.get("set-cookie") };
 }
@@ -66,7 +71,11 @@ test("unauthenticated access redirects to login", async () => {
   }
   const login = await fetch(`${base}/admin/login`);
   assert.equal(login.status, 200);
-  assert.match(await login.text(), /登录管理后台/);
+  const loginHtml = await login.text();
+  assert.match(loginHtml, /登录管理后台/);
+  assert.match(loginHtml, /name="username"/);
+  assert.match(loginHtml, /name="password"/);
+  assert.doesNotMatch(loginHtml, /name="token"/, "登录页不应再有 Token 输入");
 });
 
 test("login issues an HttpOnly session cookie", async () => {
@@ -78,15 +87,32 @@ test("login issues an HttpOnly session cookie", async () => {
   assert.match(res.cookie, /Max-Age=604800/);
 });
 
-test("invalid token is rejected without a session", async () => {
-  const res = await fetch(`${base}/admin/login`, {
-    method: "POST",
-    redirect: "manual",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ token: "wrong" }),
-  });
+test("wrong password is rejected without a session", async () => {
+  const bad = await login(USERNAME, "definitely-wrong");
+  assert.equal(bad.status, 401);
+  assert.equal(bad.cookie, null);
+
+  const unknown = await login("no-such-user", PASSWORD);
+  assert.equal(unknown.status, 401);
+  assert.equal(unknown.cookie, null);
+});
+
+test("password is stored as a bcrypt hash, never plaintext", async () => {
+  const probe = openDatabase(dbFile);
+  const row = probe.prepare("SELECT password_hash FROM users WHERE name=?").get(USERNAME);
+  probe.close();
+  assert.ok(row.password_hash.startsWith("$2a$") || row.password_hash.startsWith("$2b$"), "应为 bcrypt 哈希");
+  assert.notEqual(row.password_hash, PASSWORD);
+  assert.equal(row.password_hash.includes(PASSWORD), false);
+});
+
+test("a user without a password cannot log in", async () => {
+  const probe = openDatabase(dbFile);
+  createUser(probe, { name: "no-password-user" });
+  probe.close();
+  const res = await login("no-password-user", "anything-goes");
   assert.equal(res.status, 401);
-  assert.equal(res.headers.get("set-cookie"), null);
+  assert.equal(res.cookie, null);
 });
 
 test("every admin page renders with navigation and correct active state", async () => {
@@ -160,6 +186,44 @@ test("tables expose mobile card semantics", async () => {
   const html = await (await get("/admin/runs", cookie)).text();
   assert.match(html, /data-label="/, "table cells must carry data-label for mobile cards");
   assert.match(html, /data-expandable="1"/, "rows must be expandable on mobile");
+});
+
+test("admin API requires a session, not just any bearer token", async () => {
+  const res = await fetch(`${base}/admin/api/users`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(res.status, 401, "手机端 Bearer 不应能访问管理 API");
+});
+
+test("page and responses never contain password hash or plaintext", async () => {
+  const { cookie } = await login();
+  const html = await (await get("/admin/users", cookie)).text();
+  assert.doesNotMatch(html, /\$2[aby]\$/, "页面不得出现 bcrypt 哈希");
+  assert.doesNotMatch(html, new RegExp(PASSWORD), "页面不得出现明文密码");
+
+  const api = await fetch(`${base}/admin/api/users`, { headers: { cookie } });
+  const body = await api.text();
+  assert.doesNotMatch(body, /\$2[aby]\$/);
+  assert.doesNotMatch(body, new RegExp(PASSWORD));
+});
+
+test("password reset invalidates existing sessions", async () => {
+  const first = await login();
+  assert.equal(first.status, 303);
+  const probe = openDatabase(dbFile);
+  const row = probe.prepare("SELECT id FROM users WHERE name=?").get(USERNAME);
+  setPassword(probe, row.id, "brand-new-password-9");
+  probe.prepare("DELETE FROM admin_sessions WHERE user_id=?").run(row.id);
+  probe.close();
+
+  const stale = await get("/admin/users", first.cookie);
+  assert.equal(stale.status, 302, "重置密码后旧会话应失效");
+
+  const relogin = await login(USERNAME, "brand-new-password-9");
+  assert.equal(relogin.status, 303, "新密码应可登录");
+
+  // 还原，避免影响后续断言
+  const restore = openDatabase(dbFile);
+  setPassword(restore, row.id, PASSWORD);
+  restore.close();
 });
 
 test("provider secrets never reach the page or admin API", async () => {

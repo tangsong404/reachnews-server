@@ -1,15 +1,51 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
+import bcrypt from "bcryptjs";
 import { id, now } from "./db.mjs";
 
 export const RUN_STATES = Object.freeze(["queued", "collecting", "writing", "published", "failed", "missed", "cancelled"]);
 export function hashToken(token) { return createHash("sha256").update(token).digest("hex"); }
 export function createToken() { return `${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll("-", ""); }
-export function createUser(db, { name, token = createToken() }) {
+export function createUser(db, { name, token = createToken(), password } = {}) {
   const userId = id("usr"), t = now();
-  db.prepare("INSERT INTO users(id,name,token_hash,created_at) VALUES(?,?,?,?)").run(userId, name, hashToken(token), t);
+  const passwordHash = password ? hashPassword(password) : null;
+  db.prepare("INSERT INTO users(id,name,token_hash,password_hash,created_at) VALUES(?,?,?,?,?)").run(userId, name, hashToken(token), passwordHash, t);
   return { id: userId, name, token };
+}
+
+/* ---------------------------------------------------------------- 后台登录 */
+
+export const BCRYPT_ROUNDS = 12;
+
+/** 生成 bcrypt 哈希（$2a$ 标准格式），永不返回明文。 */
+export function hashPassword(password) {
+  if (typeof password !== "string" || password.length < 8) throw new Error("密码至少 8 位");
+  return bcrypt.hashSync(password, BCRYPT_ROUNDS);
+}
+
+/** 为用户设置或重置密码；只在库中写入哈希。 */
+export function setPassword(db, userId, password) {
+  const hash = hashPassword(password);
+  const result = db.prepare("UPDATE users SET password_hash=? WHERE id=?").run(hash, userId);
+  if (result.changes === 0) throw new Error("用户不存在");
+  return true;
+}
+
+/** 按用户名 + 密码校验；未设置密码的账号一律拒绝。 */
+export function verifyCredentials(db, name, password) {
+  if (typeof name !== "string" || !name.trim()) return null;
+  if (typeof password !== "string" || !password) return null;
+  const row = db.prepare("SELECT id,name,password_hash FROM users WHERE name=? ORDER BY created_at LIMIT 1").get(name.trim());
+  if (!row || !row.password_hash) return null;
+  if (!bcrypt.compareSync(password, row.password_hash)) return null;
+  db.prepare("UPDATE users SET last_login_at=? WHERE id=?").run(now(), row.id);
+  return { id: row.id, name: row.name };
+}
+
+/** 是否有任何可登录后台的账号，用于首次部署引导。 */
+export function hasAdminAccount(db) {
+  return db.prepare("SELECT count(*) AS c FROM users WHERE password_hash IS NOT NULL").get().c > 0;
 }
 export function createChannel(db, userId, input) {
   const channelId = id("chn"), t = now();

@@ -192,7 +192,7 @@ export function pager(rows, basePath, params = {}) {
     </div>`;
 }
 
-export function loginPage(error = "") {
+export function loginPage(error = "", { needsBootstrap = false } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -208,17 +208,26 @@ export function loginPage(error = "") {
     <div class="login-brand"><span class="mark">Reach News</span><span class="tag">Admin</span></div>
     <div class="card card-pad">
       <h1>登录管理后台</h1>
-      <p class="sub">使用管理员 API Token 建立一次性会话，Token 不写入 Cookie 内容，也不在页面回显。</p>
+      <p class="sub">使用管理员账号登录。密码以 bcrypt 哈希保存，不会在任何页面回显。</p>
       ${error ? `<div class="flash bad" role="alert">${esc(error)}</div>` : ""}
+      ${
+        needsBootstrap
+          ? `<div class="note" style="margin-bottom:14px">系统还没有可登录的账号。请先在服务器执行 <code>npm run bootstrap:admin</code> 创建管理员。</div>`
+          : ""
+      }
       <form method="post" action="/admin/login" class="form">
         <div class="field">
-          <label for="token">管理员 Token</label>
-          <input class="inp" id="token" name="token" type="password" autocomplete="current-password" required placeholder="粘贴 Bearer Token">
+          <label for="username">用户名</label>
+          <input class="inp" id="username" name="username" type="text" autocomplete="username" required placeholder="管理员账号" autofocus>
+        </div>
+        <div class="field">
+          <label for="password">密码</label>
+          <input class="inp" id="password" name="password" type="password" autocomplete="current-password" required placeholder="密码">
         </div>
         <button class="btn primary block">进入后台</button>
       </form>
     </div>
-    <p class="login-foot">会话 7 天有效 · 手机 API 继续使用 Bearer Token</p>
+    <p class="login-foot">会话 7 天有效 · 手机 API 使用独立的 Bearer Token</p>
   </main>
 </body>
 </html>`;

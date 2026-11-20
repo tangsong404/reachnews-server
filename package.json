@@ -13,5 +13,8 @@
     "test": "node --test test/*.test.mjs",
     "bootstrap:admin": "node scripts/bootstrap-admin.mjs",
     "verify:admin": "node scripts/verify-admin.mjs"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3"
   }
 }

@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser } from "./domain.mjs";
+import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import {
@@ -57,7 +57,8 @@ function sessionUser(req) {
   const row = db.prepare("SELECT u.id,u.name FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?").get(hashToken(token), now());
   return row ? { id: row.id, name: row.name, session: true } : null;
 }
-function adminAuth(req) { return sessionUser(req) || bearerUser(req); }
+// 后台只认会话 Cookie；Bearer 仅用于 /admin/api/* 的脚本访问与手机端 API。
+function adminAuth(req) { return sessionUser(req); }
 const COOKIE_NAME = "reach_admin_session";
 function sessionCookie(token, maxAge = 60 * 60 * 24 * 7) {
   return `${COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
@@ -182,12 +183,32 @@ async function adminPost(req, res, path, query) {
   }
 
   if (path === "/admin/users") {
-    if (!input.name) return backWith(res, "/admin/users", "error", "名称必填");
-    const created = createUser(db, { name: input.name });
+    const name = (input.name || "").trim();
+    const password = input.password || "";
+    if (!name) return backWith(res, "/admin/users", "error", "用户名必填");
+    if (password.length < 8) return backWith(res, "/admin/users", "error", "密码至少 8 位");
+    if (db.prepare("SELECT 1 FROM users WHERE name=?").get(name)) return backWith(res, "/admin/users", "error", "用户名已存在");
+    const created = createUser(db, { name, password });
+    // 手机端 Token 只在这里显示一次；后台登录用密码，不依赖该 Token。
     audit(user.id, "user.create", "user", created.id);
-    const token = created.token;
-    const page = usersPage(buildContext(db, { user }), { ok: `用户 ${created.name} 已创建`, created: { name: created.name, token } });
+    const page = usersPage(buildContext(db, { user }), {
+      ok: `账号 ${created.name} 已创建`,
+      created: { name: created.name, token: created.token },
+    });
     return html(res, 201, page);
+  }
+
+  if (path === "/admin/users/password") {
+    const name = (input.name || "").trim();
+    const password = input.password || "";
+    if (password.length < 8) return backWith(res, "/admin/users", "error", "密码至少 8 位");
+    const target = db.prepare("SELECT id FROM users WHERE name=? ORDER BY created_at LIMIT 1").get(name);
+    if (!target) return backWith(res, "/admin/users", "error", "用户不存在");
+    setPassword(db, target.id, password);
+    // 重置密码后失效该用户全部旧会话。
+    db.prepare("DELETE FROM admin_sessions WHERE user_id=?").run(target.id);
+    audit(user.id, "user.password.reset", "user", target.id);
+    return backWith(res, "/admin/users", "ok", "密码已重置，旧会话已失效");
   }
 
   if (path === "/admin/presets") {
@@ -222,7 +243,7 @@ async function adminPost(req, res, path, query) {
 }
 
 async function adminGet(req, res, path, query) {
-  if (path === "/admin/login") return html(res, 200, loginPage(query.searchParams.get("error") || ""));
+  if (path === "/admin/login") return html(res, 200, loginPage(query.searchParams.get("error") || "", { needsBootstrap: !hasAdminAccount(db) }));
   if (path === "/admin/logout") return redirect(res, "/admin/login");
 
   const user = requireAdmin(req, res);
@@ -279,8 +300,9 @@ async function route(req, res) {
 
   if (path === "/admin/login" && method === "POST") {
     const input = await formBody(req);
-    const user = bearerUser({ headers: { authorization: `Bearer ${input.token || ""}` } });
-    if (!user) return html(res, 401, loginPage("Token 无效，请检查后重试"));
+    const user = verifyCredentials(db, input.username || "", input.password || "");
+    // 失败响应不区分「用户不存在」与「密码错误」，避免账号枚举。
+    if (!user) return html(res, 401, loginPage("用户名或密码不正确"));
     const session = createAdminSession(user.id);
     audit(user.id, "admin.login", "user", user.id);
     return redirect(res, "/admin", { "set-cookie": sessionCookie(session) });
@@ -288,12 +310,21 @@ async function route(req, res) {
 
   if (path.startsWith("/admin/api/")) {
     const admin = adminAuth(req);
-    if (!admin) return error(res, 401, "unauthorized", "Bearer token or admin session required");
+    if (!admin) return error(res, 401, "unauthorized", "Admin session required");
     try {
       if (method === "GET" && path === "/admin/api/users") return json(res, 200, pageFrom(req, listRows("SELECT id,name,created_at AS createdAt FROM users ORDER BY created_at DESC")));
       if (method === "GET" && path === "/admin/api/channels") return json(res, 200, pageFrom(req, listRows("SELECT * FROM channels ORDER BY created_at DESC").map(channel)));
       if (method === "POST" && path === "/admin/api/channels") { const input = await body(req); if (!input.userId || !input.name || !input.prompt) return error(res, 400, "invalid_input", "userId, name and prompt are required"); const owner = db.prepare("SELECT id FROM users WHERE id=?").get(input.userId); if (!owner) return error(res, 404, "not_found", "User not found"); const id = createChannel(db, input.userId, input); audit(admin.id, "channel.create", "channel", id, input); return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(id))); }
-      if (method === "POST" && path === "/admin/api/users") { const input = await body(req); if (!input.name) return error(res, 400, "invalid_input", "name is required"); const created = createUser(db, { name: input.name }); audit(admin.id, "user.create", "user", created.id); return json(res, 201, created); }
+      if (method === "POST" && path === "/admin/api/users") {
+        const input = await body(req);
+        const name = (input.name || "").trim();
+        const password = input.password || "";
+        if (!name || password.length < 8) return error(res, 400, "invalid_input", "name and an 8+ character password are required");
+        if (db.prepare("SELECT 1 FROM users WHERE name=?").get(name)) return error(res, 409, "conflict", "username already exists");
+        const created = createUser(db, { name, password });
+        audit(admin.id, "user.create", "user", created.id);
+        return json(res, 201, { id: created.id, name: created.name, token: created.token, note: "token 仅用于手机 API，后台登录用密码" });
+      }
       if (method === "GET" && path === "/admin/api/connectors") return json(res, 200, pageFrom(req, listRows("SELECT * FROM connectors ORDER BY created_at DESC").map(connector)));
       if (method === "POST" && path === "/admin/api/connectors") { const input = await body(req); if (!input.name || !input.kind) return error(res, 400, "invalid_input", "name and kind are required"); const connectorId = crypto.randomUUID(); db.prepare("INSERT INTO connectors(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)").run(connectorId, input.name, input.kind, JSON.stringify(input.config || {}), now()); audit(admin.id, "connector.create", "connector", connectorId); return json(res, 201, connector(db.prepare("SELECT * FROM connectors WHERE id=?").get(connectorId))); }
       if (method === "GET" && path === "/admin/api/presets") return json(res, 200, pageFrom(req, listRows("SELECT * FROM presets ORDER BY created_at DESC").map(x => ({ id: x.id, name: x.name, prompt: x.prompt, tone: x.tone, schedule: parseJson(x.schedule_json, {}), connectorIds: parseJson(x.connector_ids_json, []) }))));

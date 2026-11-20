@@ -9,7 +9,8 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 const BASE = process.env.ADMIN_BASE || "http://127.0.0.1:5199";
-const TOKEN = process.env.ADMIN_TOKEN || "";
+const USERNAME = process.env.ADMIN_USER || "";
+const PASSWORD = process.env.ADMIN_PASSWORD || process.env.ADMIN_TOKEN || "";
 const OUT = process.env.ADMIN_SHOTS || "/tmp/admin-shots";
 const CHROME = process.env.CHROME_PATH || "";
 
@@ -28,8 +29,8 @@ const PAGES = [
 ];
 
 async function main() {
-  if (!TOKEN) {
-    console.error("ADMIN_TOKEN 未设置；跳过浏览器验收。");
+  if (!USERNAME || !PASSWORD) {
+    console.error("ADMIN_USER / ADMIN_PASSWORD 未设置；跳过浏览器验收。");
     process.exit(2);
   }
   let chromium;
@@ -63,7 +64,12 @@ async function main() {
 
   await page.goto(`${BASE}/admin/login`, { waitUntil: "networkidle" });
   await page.screenshot({ path: join(OUT, "login.png"), fullPage: true });
-  await page.fill('input[name="token"]', TOKEN);
+  const loginHtml = await page.content();
+  if (/name="token"/.test(loginHtml)) problems.push("login: 登录页仍存在 Token 输入");
+  if (!/name="username"/.test(loginHtml)) problems.push("login: 登录页缺少用户名输入");
+  if (!/name="password"/.test(loginHtml)) problems.push("login: 登录页缺少密码输入");
+  await page.fill('input[name="username"]', USERNAME);
+  await page.fill('input[name="password"]', PASSWORD);
   await Promise.all([page.waitForNavigation({ waitUntil: "networkidle" }), page.click('button.btn.primary')]);
 
   // 详情页不在固定列表里，从列表中取真实链接

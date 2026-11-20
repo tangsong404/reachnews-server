@@ -2,15 +2,27 @@
 
 ## Requirement: 管理员会话
 
-管理员站点必须提供基于现有 Bearer Token 的一次性登录入口，登录成功后签发 HttpOnly、SameSite=Lax 的短期会话 Cookie；未登录访问后台重定向到登录页，手机端 `/api/v1/*` 继续只接受 Bearer Token。
+管理员站点必须提供用户名 + 密码表单登录。密码以 bcrypt 哈希存储于 `users` 表，只比对哈希。登录成功后签发 HttpOnly、SameSite=Lax 的会话 Cookie；未登录访问后台重定向到登录页。登录页不提供 Token 输入。手机端 `/api/v1/*` 继续只接受 Bearer Token。
 
 ### Scenario: 登录并访问后台
-- **WHEN** 管理员提交有效 Token
-- **THEN** 服务端创建过期时间明确的会话，页面可通过 Cookie 访问后台，页面不回显 Token
+- **WHEN** 管理员提交正确的用户名与密码
+- **THEN** 服务端创建过期时间明确的会话，页面可通过 Cookie 访问后台，响应不回显密码或哈希
+
+### Scenario: 错误凭据
+- **WHEN** 提交错误密码或未设置密码的用户
+- **THEN** 返回登录页并给出错误提示，不签发会话
 
 ### Scenario: 未授权访问
 - **WHEN** 未登录访问后台或无效会话访问管理 API
 - **THEN** 页面重定向登录，管理 API 返回 401
+
+## Requirement: 公网入口
+
+管理员域名的公网入口不得再叠加 HTTP Basic Auth。访问者只看到应用自身的登录页，不出现浏览器原生账号密码弹窗。
+
+### Scenario: 直接访问
+- **WHEN** 未携带任何凭据访问管理员域名
+- **THEN** 返回应用的登录页面而非 401 质询
 
 ## Requirement: 响应式 SSR 后台
 
