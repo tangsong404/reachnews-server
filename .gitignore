@@ -37,3 +37,6 @@ node_modules/
 *.log
 # 截图与本地调试产物
 .tmp-shots/
+
+# 验收截图（本地保留，不入库）
+docs/screenshots/
