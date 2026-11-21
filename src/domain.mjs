@@ -7,11 +7,19 @@ import { id, now } from "./db.mjs";
 export const RUN_STATES = Object.freeze(["queued", "collecting", "writing", "published", "failed", "missed", "cancelled"]);
 export function hashToken(token) { return createHash("sha256").update(token).digest("hex"); }
 export function createToken() { return `${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll("-", ""); }
-export function createUser(db, { name, token = createToken(), password } = {}) {
+/**
+ * 创建用户。
+ *
+ * 系统不使用长期 Token：手机端与后台都用用户名 + 密码登录换取会话凭证。
+ * token_hash 是遗留列且有 UNIQUE NOT NULL 约束，这里写入一个不可用的占位哈希，
+ * 不签发任何可用于鉴权的凭证。
+ */
+export function createUser(db, { name, password } = {}) {
+  const token = createToken();
   const userId = id("usr"), t = now();
   const passwordHash = password ? hashPassword(password) : null;
   db.prepare("INSERT INTO users(id,name,token_hash,password_hash,created_at) VALUES(?,?,?,?,?)").run(userId, name, hashToken(token), passwordHash, t);
-  return { id: userId, name, token };
+  return { id: userId, name };
 }
 
 /* ---------------------------------------------------------------- 后台登录 */
@@ -47,6 +55,40 @@ export function verifyCredentials(db, name, password) {
 export function hasAdminAccount(db) {
   return db.prepare("SELECT count(*) AS c FROM users WHERE password_hash IS NOT NULL").get().c > 0;
 }
+/**
+ * 软删除频道：只标记 deleted_at，运行/日报/素材全部保留以维持审计链。
+ * 存在未结束运行的频道不允许删除。
+ */
+export function softDeleteChannel(db, channelId) {
+  const row = db.prepare("SELECT id, deleted_at FROM channels WHERE id=?").get(channelId);
+  if (!row) throw new Error("频道不存在");
+  if (row.deleted_at) throw new Error("频道已删除");
+  const active = db.prepare("SELECT count(*) c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(channelId).c;
+  if (active > 0) throw new Error(`该频道有 ${active} 个运行未结束，请等待完成或先取消`);
+  db.prepare("UPDATE channels SET deleted_at=?, enabled=0, updated_at=? WHERE id=?").run(now(), now(), channelId);
+  return { channelId };
+}
+
+/** 频道类型：用户自建频道、从日报派生的跟踪、以及可复用的预设模板。 */
+export const CHANNEL_KINDS = Object.freeze(["channel", "follow", "preset"]);
+export const CHANNEL_KIND_LABEL = Object.freeze({ channel: "用户频道", follow: "用户跟踪", preset: "预设" });
+
+/** 从某个预设复制出一个新的用户频道；预设本身不变。 */
+export function instantiatePreset(db, presetId, userId, overrides = {}) {
+  const preset = db.prepare("SELECT * FROM channels WHERE id=? AND kind='preset' AND deleted_at IS NULL").get(presetId);
+  if (!preset) throw new Error("预设不存在");
+  if (!userId) throw new Error("实例化预设需要归属用户");
+  const newId = createChannel(db, userId, {
+    name: overrides.name || preset.name,
+    prompt: overrides.prompt ?? preset.prompt,
+    tone: overrides.tone ?? preset.tone,
+    schedule: overrides.schedule ?? JSON.parse(preset.schedule_json || "{}"),
+    connectorIds: overrides.connectorIds ?? JSON.parse(preset.connector_ids_json || "[]"),
+    kind: "channel",
+  });
+  return newId;
+}
+
 export function createChannel(db, userId, input) {
   const channelId = id("chn"), t = now();
   db.prepare("INSERT INTO channels(id,user_id,name,prompt,tone,schedule_json,connector_ids_json,enabled,kind,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(channelId, userId, input.name, input.prompt || "", input.tone || "", JSON.stringify(input.schedule || {}), JSON.stringify(input.connectorIds || []), input.enabled === false ? 0 : 1, input.kind || "channel", t, t);
@@ -76,7 +118,9 @@ export function addItem(db, { runId, connectorId, title, url, content, published
   event(db, runId, "item.saved", { itemId, connectorId }); return itemId;
 }
 export function publishBrief(db, { runId, channelId, title, sections, memorySummary = "" }) {
-  const current = db.prepare("SELECT state,channel_id FROM runs WHERE id=?").get(runId); if (!current || current.channel_id !== channelId) throw new Error("run not found"); if (current.state !== "writing") throw new Error(`cannot publish run in ${current.state}`);
+  const current = db.prepare("SELECT state,channel_id FROM runs WHERE id=?").get(runId); if (!current || current.channel_id !== channelId) throw new Error("run not found");
+  // 频道被删除后不应再产出日报，否则会出现找不到频道的孤儿内容。
+  if (!db.prepare("SELECT 1 FROM channels WHERE id=? AND deleted_at IS NULL").get(channelId)) throw new Error("channel deleted"); if (current.state !== "writing") throw new Error(`cannot publish run in ${current.state}`);
   const briefId = id("brf"), t = now();
   db.exec("BEGIN IMMEDIATE");
   try { db.prepare("INSERT INTO briefs(id,run_id,channel_id,title,sections_json,memory_summary,created_at) VALUES(?,?,?,?,?,?,?)").run(briefId, runId, channelId, title, JSON.stringify(sections), memorySummary, t); db.prepare("UPDATE runs SET state='published',finished_at=? WHERE id=? AND state='writing'").run(t, runId); db.prepare("INSERT INTO sessions(id,brief_id,summary,created_at) VALUES(?,?,?,?)").run(id("ses"), briefId, memorySummary, t); db.exec("COMMIT"); } catch (e) { db.exec("ROLLBACK"); throw e; }
@@ -104,4 +148,38 @@ export function transitionRun(db, runId, state, reason = null) {
   if (!allowed[row.state].includes(state)) throw new Error(`invalid transition: ${row.state} -> ${state}`);
   const t = now(); db.prepare("UPDATE runs SET state=?, missed_reason=COALESCE(?,missed_reason), started_at=CASE WHEN ?='collecting' AND started_at IS NULL THEN ? ELSE started_at END, finished_at=CASE WHEN ? IN ('failed','missed','cancelled','published') THEN ? ELSE finished_at END WHERE id=? AND state=?").run(state, reason, state, t, state, t, runId, row.state); event(db, runId, `run.${state}`, reason ? { reason } : {});
 }
-export function cursorPage(rows, cursor, limit = 20) { const offset = Number.parseInt(cursor || "0", 10) || 0; const size = Math.min(Math.max(Number(limit) || 20, 1), 100); return { items: rows.slice(offset, offset + size), nextCursor: offset + size < rows.length ? String(offset + size) : null }; }
+/**
+ * 判断某条日报是否属于该用户、且其频道未被软删除。
+ * 日报级端点统一用它，避免已删除频道的历史数据继续可读。
+ */
+export function liveBrief(db, briefId, userId) {
+  return db.prepare(`
+    SELECT b.* FROM briefs b
+    JOIN channels c ON c.id = b.channel_id
+    WHERE b.id = ? AND c.user_id = ? AND c.deleted_at IS NULL
+  `).get(briefId, userId);
+}
+
+/** 同上，针对运行。 */
+export function liveRun(db, runId, userId) {
+  return db.prepare(`
+    SELECT r.* FROM runs r
+    JOIN channels c ON c.id = r.channel_id
+    WHERE r.id = ? AND c.user_id = ? AND c.deleted_at IS NULL
+  `).get(runId, userId);
+}
+
+/**
+ * 游标分页。
+ *
+ * offset 必须是非负整数：负值会被 slice 当作「从尾部倒序」，实测会真的吐出末尾数据，
+ * 而不是像预期那样返回空页。这里统一 clamp 到 0，nextCursor 也用 clamp 后的值。
+ */
+export function cursorPage(rows, cursor, limit = 20) {
+  const parsed = Number.parseInt(cursor ?? "0", 10);
+  const offset = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  const requested = Number(limit);
+  const size = Math.min(Math.max(Number.isFinite(requested) && requested > 0 ? requested : 20, 1), 100);
+  const nextOffset = offset + size;
+  return { items: rows.slice(offset, nextOffset), nextCursor: nextOffset < rows.length ? String(nextOffset) : null };
+}

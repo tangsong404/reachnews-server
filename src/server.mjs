@@ -2,37 +2,149 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount } from "./domain.mjs";
+import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, instantiatePreset, liveBrief, liveRun } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
+import { syncConnectors } from "./connector-catalog.mjs";
+import { traceById } from "./trace.mjs";
 import {
   buildContext,
   overviewPage, channelsPage, channelDetailPage,
   briefsPage, briefDetailPage,
   runsPage, runDetailPage,
-  connectorsPage, providersPage, usersPage, presetsPage,
-  pendingPage, auditPage, settingsPage,
+  connectorsPage, providersPage, usersPage,
+  pendingPage, auditPage, settingsPage, agentTracePage,
 } from "./admin/pages.mjs";
 
 const db = openDatabase();
+// 连接器由代码声明；每次启动都按代码清单与数据库对齐。
+syncConnectors(db);
 const port = Number(process.env.PORT || (process.argv.includes("--admin") ? 5101 : 5100));
+/** 读取数字型设置。 */
 const setting = (key, fallback) => { const row = db.prepare("SELECT value FROM admin_settings WHERE key=?").get(key); return row?.value === undefined ? fallback : Number(row.value) || fallback; };
+/** 读取字符串型设置（时区等）。 */
+const settingRaw = (key, fallback) => { const row = db.prepare("SELECT value FROM admin_settings WHERE key=?").get(key); return row?.value === undefined || row.value === "" ? fallback : row.value; };
+const DEFAULT_TIME_ZONE = "Asia/Shanghai";
+/** 校验 IANA 时区名；非法时返回 null。 */
+function validTimeZone(name) {
+  if (typeof name !== "string" || !name.trim()) return null;
+  try { new Intl.DateTimeFormat("en-US", { timeZone: name }); return name.trim(); } catch { return null; }
+}
 const runEngine = makeRunEngine(db, { maxTotal: setting("maxTotal", 8), maxCollectors: setting("maxCollectors", 4) });
 
 const json = (res, status, body, headers = {}) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8", ...headers }); res.end(JSON.stringify(body)); };
 const error = (res, status, code, message) => json(res, status, { error: { code, message } });
 const html = (res, status, markup, headers = {}) => { res.writeHead(status, { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff", ...headers }); res.end(markup); };
-async function body(req) { let value = ""; for await (const chunk of req) value += chunk; if (!value) return {}; try { return JSON.parse(value); } catch { throw new Error("invalid JSON"); } }
-async function formBody(req) { let value = ""; for await (const chunk of req) value += chunk; return Object.fromEntries(new URLSearchParams(value)); }
+/**
+ * 解析 JSON 请求体。
+ * 解析失败时抛出带 code 的错误，让调用方回 400 而不是被兜成 500——客户端需要知道是自己发错了。
+ */
+class InvalidBodyError extends Error {
+  constructor(message = "invalid JSON body") { super(message); this.name = "InvalidBodyError"; this.code = "invalid_input"; }
+}
+async function body(req) {
+  let value = "";
+  for await (const chunk of req) value += chunk;
+  if (!value) return {};
+  try { return JSON.parse(value); } catch { throw new InvalidBodyError(); }
+}
+/**
+ * 解析表单请求体。
+ * 同名多值字段（如每天多个 sched_mon）聚合成数组，其余保持字符串。
+ */
+async function formBody(req) {
+  let value = "";
+  for await (const chunk of req) value += chunk;
+  const params = new URLSearchParams(value);
+  const out = {};
+  for (const key of new Set(params.keys())) {
+    const all = params.getAll(key);
+    out[key] = all.length > 1 ? all : all[0];
+  }
+  return out;
+}
+
+const DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/** 从表单读取采集时间：每天多个 HH:MM，过滤空值，合成 { mon: ["08:00"], ... }。 */
+/**
+ * 从管理页表单读采集时间。
+ * 形状不符或时刻越界时整体返回 null，让调用方报错——静默丢弃会让用户以为存上了。
+ */
+function readSchedule(input) {
+  const schedule = {};
+  for (const day of DAY_KEYS) {
+    const raw = input[`sched_${day}`];
+    const items = [].concat(raw ?? []).map(v => String(v).trim()).filter(Boolean);
+    if (!items.length) continue;
+    const valid = items.filter(t => {
+      const m = /^(\d{2}):(\d{2})$/.exec(t);
+      if (!m) return false;
+      return Number(m[1]) >= 0 && Number(m[1]) <= 23 && Number(m[2]) >= 0 && Number(m[2]) <= 59;
+    });
+    if (valid.length !== items.length) return null;  // 有非法或越界值就整体拒绝
+    schedule[day] = [...new Set(valid)].sort();
+  }
+  return schedule;
+}
+
+/**
+ * 校验连接器 id 是否都落在「已启用且未从代码移除」的集合内。
+ * 返回不合法的 id 列表；空数组表示全部合法。
+ */
+function validateConnectorIds(ids) {
+  const available = new Set(db.prepare("SELECT id FROM connectors WHERE enabled = 1 AND removed = 0").all().map(r => r.id));
+  return ids.filter(id => !available.has(String(id)));
+}
+
+/** 校验时间表结构：{ mon: ["08:00"], ... }，非法返回 null。 */
+function validateSchedule(schedule) {
+  if (schedule === undefined || schedule === null) return {};
+  if (typeof schedule !== "object" || Array.isArray(schedule)) return null;
+  const days = new Set(["mon", "tue", "wed", "thu", "fri", "sat", "sun"]);
+  const out = {};
+  for (const [day, times] of Object.entries(schedule)) {
+    if (!days.has(day)) return null;
+    if (!Array.isArray(times)) return null;
+    // 必须同时校验形状与范围：25:99 这类值能通过形状匹配但永远命中不了调度，
+    // 等于把频道静默设为永不触发。
+    const valid = times.map(t => String(t).trim()).filter(t => {
+      const m = /^(\d{2}):(\d{2})$/.exec(t);
+      if (!m) return false;
+      const hh = Number(m[1]), mm = Number(m[2]);
+      return hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59;
+    });
+    if (valid.length !== times.length) return null;  // 有非法或越界值就整体拒绝
+    const list = valid;
+    if (list.length) out[day] = [...new Set(list)].sort();
+  }
+  return out;
+}
+
+/** 连接器多选：下拉多选提交多个同名字段。 */
+function readConnectorIds(input) {
+  return [].concat(input.connectorIds ?? []).map(v => String(v).trim()).filter(Boolean);
+}
 
 function listRows(sql, args = []) { return db.prepare(sql).all(...args); }
 function pageFrom(req, rows) { const u = new URL(req.url, "http://localhost"); return cursorPage(rows, u.searchParams.get("cursor"), u.searchParams.get("limit")); }
 
+/**
+ * 频道 DTO。
+ *
+ * 除 connectorIds（兼容旧调用）外，额外返回 connectors 的完整标识，
+ * 否则客户端只能显示一屏 UUID。
+ */
 function channel(row) {
   if (!row) return null;
   const schedule = parseJson(row.schedule_json, {}); const connectorIds = parseJson(row.connector_ids_json, []);
   const last = db.prepare("SELECT created_at FROM briefs WHERE channel_id=? ORDER BY created_at DESC LIMIT 1").get(row.id);
-  return { id: row.id, name: row.name, prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), connectorIds, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
+  const connectors = connectorIds.map(id => {
+    const c = db.prepare("SELECT id,name,kind,removed FROM connectors WHERE id=?").get(id);
+    // 已从代码移除的连接器仍给原名，客户端可据此提示「已失效」而不是显示裸 UUID。
+    return c ? { id: c.id, name: c.name, kind: c.kind, removed: Boolean(c.removed) } : { id, name: null, kind: null, removed: true };
+  });
+  return { id: row.id, name: row.name, prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), connectorIds, connectors, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
 }
 function connector(row) { return row ? { id: row.id, name: row.name, kind: row.kind, config: parseJson(row.config_json, {}), enabled: Boolean(row.enabled), createdAt: row.created_at } : null; }
 function brief(row) { return row ? { id: row.id, channelId: row.channel_id, title: row.title, sections: parseJson(row.sections_json, []), memorySummary: row.memory_summary, createdAt: row.created_at } : null; }
@@ -47,33 +159,116 @@ function tokenFromCookie(req) {
   const raw = cookie.split(";").map(v => v.trim()).find(v => v.startsWith("reach_admin_session="));
   return raw ? raw.slice("reach_admin_session=".length) : null;
 }
+const SESSION_TTL_MS = 7 * 86400000;
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 5;
+
+/**
+ * 校验 Bearer 会话凭证。
+ * 只接受 scope=mobile 的会话——后台 Cookie 会话不能用来调手机端 API。
+ */
 function bearerUser(req) {
   const match = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
   if (!match) return null;
-  return db.prepare("SELECT id,name FROM users WHERE token_hash=?").get(hashToken(match[1]));
+  const row = db.prepare(
+    "SELECT u.id,u.name FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.scope='mobile' AND s.expires_at>?"
+  ).get(hashToken(match[1]), now());
+  return row ? { id: row.id, name: row.name, scope: "mobile" } : null;
 }
+
+/** 后台会话：只认 scope=admin 的 Cookie。 */
 function sessionUser(req) {
   const token = tokenFromCookie(req); if (!token) return null;
-  const row = db.prepare("SELECT u.id,u.name FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?").get(hashToken(token), now());
+  const row = db.prepare(
+    "SELECT u.id,u.name FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.scope='admin' AND s.expires_at>?"
+  ).get(hashToken(token), now());
   return row ? { id: row.id, name: row.name, session: true } : null;
 }
-// 后台只认会话 Cookie；Bearer 仅用于 /admin/api/* 的脚本访问与手机端 API。
+
+// 后台只认会话 Cookie；Bearer 会话凭证只用于手机端 API。
 function adminAuth(req) { return sessionUser(req); }
+
 const COOKIE_NAME = "reach_admin_session";
 function sessionCookie(token, maxAge = 60 * 60 * 24 * 7) {
   return `${COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
 }
-function createAdminSession(userId) {
+
+/** 创建一个会话凭证；明文只返回给调用方，库里存哈希。 */
+function createSession(userId, scope, ttlMs = SESSION_TTL_MS) {
   const token = randomBytes(32).toString("base64url");
-  db.prepare("INSERT INTO admin_sessions(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)")
-    .run(crypto.randomUUID(), userId, hashToken(token), new Date(Date.now() + 7 * 86400000).toISOString(), now());
-  return token;
+  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+  db.prepare("INSERT INTO admin_sessions(id,user_id,token_hash,scope,expires_at,created_at) VALUES(?,?,?,?,?,?)")
+    .run(crypto.randomUUID(), userId, hashToken(token), scope, expiresAt, now());
+  return { token, expiresAt };
 }
+
+function createAdminSession(userId) {
+  return createSession(userId, "admin").token;
+}
+
 function clearAdminSession(req) {
   const token = tokenFromCookie(req);
-  if (token) db.prepare("DELETE FROM admin_sessions WHERE token_hash=?").run(hashToken(token));
+  if (token) db.prepare("DELETE FROM admin_sessions WHERE token_hash=? AND scope='admin'").run(hashToken(token));
+}
+
+/** 注销手机端会话：按 Bearer 里的凭证删。 */
+function clearMobileSession(req) {
+  const match = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
+  if (!match) return false;
+  return db.prepare("DELETE FROM admin_sessions WHERE token_hash=? AND scope='mobile'").run(hashToken(match[1])).changes > 0;
+}
+
+/** 记录一次登录尝试，用于限流。 */
+function recordLoginAttempt(username, ip, succeeded) {
+  db.prepare("INSERT INTO login_attempts(username,ip,succeeded,created_at) VALUES(?,?,?,?)").run(username, ip ?? null, succeeded ? 1 : 0, now());
+}
+
+/**
+ * 该用户名在窗口期内是否已失败太多次。
+ * 返回 { throttled, retryAfterSeconds }：后者是窗口剩余秒数，供 Retry-After 与客户端退避使用。
+ */
+function loginThrottleState(username) {
+  const nowMs = Date.now();
+  const since = new Date(nowMs - LOGIN_WINDOW_MS).toISOString();
+  const rows = db.prepare(
+    "SELECT created_at FROM login_attempts WHERE username=? AND succeeded=0 AND created_at>? ORDER BY created_at"
+  ).all(username, since);
+  if (rows.length < LOGIN_MAX_FAILURES) return { throttled: false, retryAfterSeconds: 0 };
+  // 最早那次失败出了 5 分钟窗口后计数才会降到阈值以下。
+  const earliest = Date.parse(rows[0].created_at);
+  const remainingMs = Math.max(0, earliest + LOGIN_WINDOW_MS - nowMs);
+  return { throttled: true, retryAfterSeconds: Math.max(1, Math.ceil(remainingMs / 1000)) };
 }
 function redirect(res, location, headers = {}, status = 303) { res.writeHead(status, { location, ...headers }); res.end(); }
+
+/**
+ * 弹窗表单提交失败时把已填内容存成一次性草稿，重定向后由页面回填。
+ * 这样弹窗能重新打开并保留输入，不必把整页塞进 POST 响应。
+ */
+function saveFormDraft(userId, modalId, values) {
+  const draftId = crypto.randomUUID();
+  // 密码类字段不入库，只保留非敏感项用于回填。
+  const safe = Object.fromEntries(Object.entries(values).filter(([k]) => !/password|token|secret/i.test(k)));
+  db.prepare("INSERT INTO form_drafts(id,user_id,modal_id,values_json,created_at) VALUES(?,?,?,?,?)")
+    .run(draftId, userId, modalId, JSON.stringify(safe), now());
+  return draftId;
+}
+
+/** 取出并删除草稿（一次性），返回 { modalId, values } 或 null。 */
+function takeFormDraft(draftId) {
+  if (!draftId) return null;
+  const row = db.prepare("SELECT * FROM form_drafts WHERE id=?").get(draftId);
+  if (!row) return null;
+  db.prepare("DELETE FROM form_drafts WHERE id=?").run(draftId);
+  return { modalId: row.modal_id, values: parseJson(row.values_json, {}) };
+}
+
+/** 重定向回某页，并带上「重新打开这个弹窗 + 回填草稿」的参数。 */
+function backWithDraft(res, target, kind, message, userId, modalId, values) {
+  const draftId = saveFormDraft(userId, modalId, values);
+  const sep = target.includes("?") ? "&" : "?";
+  redirect(res, `${target}${sep}${kind}=${encodeURIComponent(message)}&draft=${encodeURIComponent(draftId)}&reopen=${encodeURIComponent(modalId)}`);
+}
 
 const loginUrl = (msg = "") => `/admin/login${msg ? `?error=${encodeURIComponent(msg)}` : ""}`;
 
@@ -107,28 +302,52 @@ async function adminPost(req, res, path, query) {
   const input = await formBody(req);
 
   if (path === "/admin/channels") {
-    if (!input.name || !input.prompt || !input.userId) return backWith(res, "/admin/channels", "error", "名称、提示词和归属用户都是必填项");
-    const id = createChannel(db, input.userId, { name: input.name, prompt: input.prompt, tone: input.tone || "" });
-    audit(user.id, "channel.create", "channel", id);
+    const chDraft = { name: input.name || "", prompt: input.prompt || "", tone: input.tone || "", kind: input.kind || "channel", userId: input.userId || "", connectorIds: readConnectorIds(input) };
+    if (!input.name || !input.prompt || !input.userId) return backWithDraft(res, "/admin/channels", "error", "名称、提示词和归属用户都是必填项", user.id, "modal-channel-new", chDraft);
+    const schedule = readSchedule(input);
+    if (schedule === null) return backWithDraft(res, "/admin/channels", "error", "采集时间格式不正确，应为 00:00–23:59 的 HH:MM", user.id, "modal-channel-new", chDraft);
+    const created = createChannel(db, input.userId, {
+      name: input.name,
+      prompt: input.prompt,
+      tone: input.tone || "",
+      kind: input.kind || "channel",
+      schedule,
+      connectorIds: readConnectorIds(input),
+    });
+    audit(user.id, "channel.create", "channel", created, { kind: input.kind || "channel" });
     return backWith(res, "/admin/channels", "ok", "频道已创建");
+  }
+
+  const channelInstantiate = path.match(/^\/admin\/channels\/([^/]+)\/instantiate$/);
+  if (channelInstantiate) {
+    const input2 = await formBody(req);
+    const preset = db.prepare("SELECT * FROM channels WHERE id=? AND kind='preset'").get(channelInstantiate[1]);
+    if (!preset) return backWith(res, "/admin/channels", "error", "预设不存在");
+    const target = input2.userId || preset.user_id;
+    try {
+      const newId = instantiatePreset(db, preset.id, target);
+      audit(user.id, "channel.instantiate", "channel", newId, { presetId: preset.id });
+      return backWith(res, "/admin/channels", "ok", `已从预设「${preset.name}」创建频道`);
+    } catch (e) {
+      return backWith(res, "/admin/channels", "error", e.message);
+    }
   }
 
   const channelEdit = path.match(/^\/admin\/channels\/([^/]+)\/edit$/);
   if (channelEdit) {
     const row = db.prepare("SELECT * FROM channels WHERE id=?").get(channelEdit[1]);
     if (!row) return backWith(res, "/admin/channels", "error", "频道不存在");
+    const editModal = `modal-ch-${row.id}`;
+    const editDraft = { name: input.name || "", prompt: input.prompt || "", tone: input.tone || "", connectorIds: readConnectorIds(input) };
     if (db.prepare("SELECT count(*) c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(row.id).c) {
-      return backWith(res, `/admin/channels/${row.id}`, "error", "运行进行中，频道暂不可编辑");
+      return backWithDraft(res, `/admin/channels/${row.id}`, "error", "运行进行中，频道暂不可编辑", user.id, editModal, editDraft);
     }
-    const schedule = {};
-    for (const day of ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]) {
-      const value = (input[`sched_${day}`] || "").trim();
-      if (!value) continue;
-      schedule[day] = value.split(",").map(v => v.trim()).filter(v => /^\d{2}:\d{2}$/.test(v));
-    }
-    const ids = input.connectorIds ? [].concat(input.connectorIds) : [];
-    db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, schedule_json=?, connector_ids_json=?, updated_at=? WHERE id=?")
-      .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, JSON.stringify(schedule), JSON.stringify(ids), now(), row.id);
+    const schedule = readSchedule(input);
+    if (schedule === null) return backWithDraft(res, `/admin/channels/${row.id}`, "error", "采集时间格式不正确，应为 00:00–23:59 的 HH:MM", user.id, editModal, editDraft);
+    const ids = readConnectorIds(input);
+    const kind = ["channel", "follow", "preset"].includes(input.kind) ? input.kind : row.kind;
+    db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, kind=?, schedule_json=?, connector_ids_json=?, updated_at=? WHERE id=?")
+      .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, JSON.stringify(schedule), JSON.stringify(ids), now(), row.id);
     audit(user.id, "channel.update", "channel", row.id);
     return backWith(res, `/admin/channels/${row.id}`, "ok", "配置已保存");
   }
@@ -138,8 +357,24 @@ async function adminPost(req, res, path, query) {
     const row = db.prepare("SELECT * FROM channels WHERE id=?").get(channelRun[1]);
     if (!row) return backWith(res, "/admin/channels", "error", "频道不存在");
     const started = runEngine.start(row.id, "manual");
+    if (started.rejected === "busy") return backWith(res, `/admin/channels/${row.id}`, "error", `该频道已有 ${started.active} 个运行未结束`);
     audit(user.id, "run.manual", "channel", row.id, started);
     return backWith(res, `/admin/channels/${row.id}`, "ok", "已触发一期运行，稍后刷新查看状态");
+  }
+
+  const channelDelete = path.match(/^\/admin\/channels\/([^/]+)\/delete$/);
+  if (channelDelete) {
+    const row = db.prepare("SELECT * FROM channels WHERE id=?").get(channelDelete[1]);
+    if (!row) return backWith(res, "/admin/channels", "error", "频道不存在");
+    const briefs = db.prepare("SELECT count(*) c FROM briefs WHERE channel_id=?").get(row.id).c;
+    const runs = db.prepare("SELECT count(*) c FROM runs WHERE channel_id=?").get(row.id).c;
+    try {
+      softDeleteChannel(db, row.id);
+      audit(user.id, "channel.delete", "channel", row.id, { briefs, runs });
+      return backWith(res, "/admin/channels", "ok", `已删除频道「${row.name}」；其 ${runs} 次运行与 ${briefs} 篇日报仍保留可追溯`);
+    } catch (e) {
+      return backWith(res, `/admin/channels/${row.id}`, "error", e.message);
+    }
   }
 
   const resume = path.match(/^\/admin\/runs\/([^/]+)\/resume$/);
@@ -164,17 +399,19 @@ async function adminPost(req, res, path, query) {
     return backWith(res, `/admin/channels/${row.channel_id}`, "ok", "已触发重新生成，将产出新的一期");
   }
 
-  if (path === "/admin/connectors") {
-    if (!input.name) return backWith(res, "/admin/connectors", "error", "名称必填");
-    const id = crypto.randomUUID();
-    const config = input.url ? { url: input.url } : {};
-    db.prepare("INSERT INTO connectors(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)").run(id, input.name, input.kind || "rss", JSON.stringify(config), now());
-    audit(user.id, "connector.create", "connector", id);
-    return backWith(res, "/admin/connectors", "ok", "连接器已添加");
+  const connectorToggle = path.match(/^\/admin\/connectors\/([^/]+)\/toggle$/);
+  if (connectorToggle) {
+    const row = db.prepare("SELECT * FROM connectors WHERE id=?").get(connectorToggle[1]);
+    if (!row) return backWith(res, "/admin/connectors", "error", "连接器不存在");
+    if (row.removed) return backWith(res, "/admin/connectors", "error", "该连接器已从代码移除，只能修改代码后重启");
+    const next = row.enabled ? 0 : 1;
+    db.prepare("UPDATE connectors SET enabled=? WHERE id=?").run(next, row.id);
+    audit(user.id, next ? "connector.enable" : "connector.disable", "connector", row.id);
+    return backWith(res, "/admin/connectors", "ok", next ? `${row.name} 已启用` : `${row.name} 已停用`);
   }
 
   if (path === "/admin/providers") {
-    if (!input.name) return backWith(res, "/admin/providers", "error", "名称必填");
+    if (!input.name) return backWithDraft(res, "/admin/providers", "error", "名称必填", user.id, "modal-provider", { name: "", baseUrl: input.baseUrl || "", kind: input.kind || "" });
     const id = crypto.randomUUID();
     const config = input.baseUrl ? { baseUrl: input.baseUrl } : {};
     db.prepare("INSERT INTO model_providers(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)").run(id, input.name, input.kind || "openai-compatible", JSON.stringify(config), now());
@@ -185,15 +422,16 @@ async function adminPost(req, res, path, query) {
   if (path === "/admin/users") {
     const name = (input.name || "").trim();
     const password = input.password || "";
-    if (!name) return backWith(res, "/admin/users", "error", "用户名必填");
-    if (password.length < 8) return backWith(res, "/admin/users", "error", "密码至少 8 位");
-    if (db.prepare("SELECT 1 FROM users WHERE name=?").get(name)) return backWith(res, "/admin/users", "error", "用户名已存在");
+    const draftValues = { name, modalId: "modal-user" };
+    if (!name) return backWithDraft(res, "/admin/users", "error", "用户名必填", user.id, "modal-user", draftValues);
+    if (password.length < 8) return backWithDraft(res, "/admin/users", "error", "密码至少 8 位", user.id, "modal-user", draftValues);
+    if (db.prepare("SELECT 1 FROM users WHERE name=?").get(name)) return backWithDraft(res, "/admin/users", "error", "用户名已存在", user.id, "modal-user", draftValues);
     const created = createUser(db, { name, password });
     // 手机端 Token 只在这里显示一次；后台登录用密码，不依赖该 Token。
     audit(user.id, "user.create", "user", created.id);
     const page = usersPage(buildContext(db, { user }), {
       ok: `账号 ${created.name} 已创建`,
-      created: { name: created.name, token: created.token },
+      created: { name: created.name },
     });
     return html(res, 201, page);
   }
@@ -201,22 +439,14 @@ async function adminPost(req, res, path, query) {
   if (path === "/admin/users/password") {
     const name = (input.name || "").trim();
     const password = input.password || "";
-    if (password.length < 8) return backWith(res, "/admin/users", "error", "密码至少 8 位");
+    if (password.length < 8) return backWithDraft(res, "/admin/users", "error", "密码至少 8 位", user.id, "modal-reset-password", { name });
     const target = db.prepare("SELECT id FROM users WHERE name=? ORDER BY created_at LIMIT 1").get(name);
-    if (!target) return backWith(res, "/admin/users", "error", "用户不存在");
+    if (!target) return backWithDraft(res, "/admin/users", "error", "用户不存在", user.id, "modal-reset-password", { name });
     setPassword(db, target.id, password);
     // 重置密码后失效该用户全部旧会话。
     db.prepare("DELETE FROM admin_sessions WHERE user_id=?").run(target.id);
     audit(user.id, "user.password.reset", "user", target.id);
     return backWith(res, "/admin/users", "ok", "密码已重置，旧会话已失效");
-  }
-
-  if (path === "/admin/presets") {
-    if (!input.name || !input.prompt) return backWith(res, "/admin/presets", "error", "名称和提示词必填");
-    const id = crypto.randomUUID();
-    db.prepare("INSERT INTO presets(id,name,prompt,tone,schedule_json,connector_ids_json,created_at) VALUES(?,?,?,?,?,?,?)").run(id, input.name, input.prompt, input.tone || "", "{}", "[]", now());
-    audit(user.id, "preset.create", "preset", id);
-    return backWith(res, "/admin/presets", "ok", "预设已保存");
   }
 
   const pending = path.match(/^\/admin\/pending\/([^/]+)\/(approve|reject)$/);
@@ -235,8 +465,14 @@ async function adminPost(req, res, path, query) {
       const value = Math.max(1, Math.min(max, Number(input[key]) || 1));
       db.prepare("INSERT INTO admin_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").run(key, String(value), now());
     }
-    audit(user.id, "settings.update", "settings", "runtime");
-    return backWith(res, "/admin/settings", "ok", "配置已保存，服务重启后生效");
+    // 时区是字符串配置：先校验 IANA 名，非法就拒绝并保留上一个有效值。
+    if (input.timeZone !== undefined) {
+      const zone = validTimeZone(input.timeZone);
+      if (!zone) return backWith(res, "/admin/settings", "error", `时区「${input.timeZone}」无效，请填 IANA 名称，如 Asia/Shanghai`);
+      db.prepare("INSERT INTO admin_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").run("timeZone", zone, now());
+    }
+    audit(user.id, "settings.update", "settings", "runtime", { timeZone: input.timeZone });
+    return backWith(res, "/admin/settings", "ok", "配置已保存；时区下一轮调度即生效，并发上限需重启服务");
   }
 
   return error(res, 404, "not_found", "Admin form endpoint not found");
@@ -254,13 +490,26 @@ async function adminGet(req, res, path, query) {
   const wrap = markup => html(res, 200, markup);
 
   if (path === "/" || path === "/admin" || path === "/admin/") return wrap(overviewPage(ctx));
-  if (path === "/admin/channels") return wrap(channelsPage(ctx, { ok, bad }));
+  if (path === "/admin/channels") {
+    const draft = takeFormDraft(query.searchParams.get("draft"));
+    ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
+    return wrap(channelsPage(ctx, { ok, bad, draft, query: Object.fromEntries(query.searchParams) }));
+  }
   if (path === "/admin/briefs") return wrap(briefsPage(ctx, { ok, bad }));
   if (path === "/admin/runs") return wrap(runsPage(ctx, { query: Object.fromEntries(query.searchParams) }));
   if (path === "/admin/connectors") return wrap(connectorsPage(ctx, { ok, bad }));
-  if (path === "/admin/providers") return wrap(providersPage(ctx, { ok, bad }));
-  if (path === "/admin/users") return wrap(usersPage(ctx, { ok, bad }));
-  if (path === "/admin/presets") return wrap(presetsPage(ctx, { ok, bad }));
+  if (path === "/admin/providers") {
+    const draft = takeFormDraft(query.searchParams.get("draft"));
+    ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
+    return wrap(providersPage(ctx, { ok, bad, draft }));
+  }
+  if (path === "/admin/users") {
+    const draft = takeFormDraft(query.searchParams.get("draft"));
+    ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
+    return wrap(usersPage(ctx, { ok, bad, draft }));
+  }
+  // 预设已并入频道（kind=preset），旧入口重定向到频道页。
+  if (path === "/admin/presets") return redirect(res, "/admin/channels", {}, 302);
   if (path === "/admin/pending") return wrap(pendingPage(ctx, { ok, bad }));
   if (path === "/admin/audit") return wrap(auditPage(ctx));
   if (path === "/admin/settings") return wrap(settingsPage(ctx, { ok, bad }));
@@ -269,7 +518,9 @@ async function adminGet(req, res, path, query) {
   if (channelMatch) {
     const row = db.prepare("SELECT * FROM channels WHERE id=?").get(channelMatch[1]);
     if (!row) return html(res, 404, loginPage("频道不存在").replace("登录管理后台", "找不到这个频道"));
-    return wrap(channelDetailPage(ctx, { channel: row, ok, bad }));
+    // 编辑失败后回到详情页时，编辑器弹窗要重开并回填，因此把草稿直接交给 channelDetailPage。
+    ctx.reopen = query.searchParams.get("reopen") || null;
+    return wrap(channelDetailPage(ctx, { channel: row, ok, bad, draft: takeFormDraft(query.searchParams.get("draft")) }));
   }
 
   const briefMatch = path.match(/^\/admin\/briefs\/([^/]+)$/);
@@ -286,6 +537,16 @@ async function adminGet(req, res, path, query) {
     return wrap(runDetailPage(ctx, { run: row, ok, bad }));
   }
 
+  const agentMatch = path.match(/^\/admin\/runs\/([^/]+)\/agents\/([^/]+)$/);
+  if (agentMatch) {
+    const runRow = db.prepare("SELECT * FROM runs WHERE id=?").get(agentMatch[1]);
+    if (!runRow) return html(res, 404, loginPage("运行不存在"));
+    const { trace, roots } = traceById(db, agentMatch[2]);
+    if (!trace || trace.runId !== runRow.id) return html(res, 404, loginPage("这个 agent 不存在"));
+    const channelRow = db.prepare("SELECT * FROM channels WHERE id=?").get(runRow.channel_id);
+    return wrap(agentTracePage(ctx, { trace, run: runRow, channel: channelRow, roots }));
+  }
+
   return html(res, 404, loginPage("页面不存在"));
 }
 
@@ -300,9 +561,20 @@ async function route(req, res) {
 
   if (path === "/admin/login" && method === "POST") {
     const input = await formBody(req);
-    const user = verifyCredentials(db, input.username || "", input.password || "");
+    const username = (input.username || "").trim();
+    const ip = req.socket?.remoteAddress ?? null;
+    const throttle = loginThrottleState(username);
+    if (throttle.throttled) {
+      recordLoginAttempt(username, ip, false);
+      return html(res, 429, loginPage(`尝试次数过多，请 ${throttle.retryAfterSeconds} 秒后再试`), { "retry-after": String(throttle.retryAfterSeconds) });
+    }
+    const user = verifyCredentials(db, username, input.password || "");
     // 失败响应不区分「用户不存在」与「密码错误」，避免账号枚举。
-    if (!user) return html(res, 401, loginPage("用户名或密码不正确"));
+    if (!user) {
+      recordLoginAttempt(username, ip, false);
+      return html(res, 401, loginPage("用户名或密码不正确"));
+    }
+    recordLoginAttempt(username, ip, true);
     const session = createAdminSession(user.id);
     audit(user.id, "admin.login", "user", user.id);
     return redirect(res, "/admin", { "set-cookie": sessionCookie(session) });
@@ -313,7 +585,7 @@ async function route(req, res) {
     if (!admin) return error(res, 401, "unauthorized", "Admin session required");
     try {
       if (method === "GET" && path === "/admin/api/users") return json(res, 200, pageFrom(req, listRows("SELECT id,name,created_at AS createdAt FROM users ORDER BY created_at DESC")));
-      if (method === "GET" && path === "/admin/api/channels") return json(res, 200, pageFrom(req, listRows("SELECT * FROM channels ORDER BY created_at DESC").map(channel)));
+      if (method === "GET" && path === "/admin/api/channels") return json(res, 200, pageFrom(req, listRows("SELECT * FROM channels WHERE deleted_at IS NULL ORDER BY created_at DESC").map(channel)));
       if (method === "POST" && path === "/admin/api/channels") { const input = await body(req); if (!input.userId || !input.name || !input.prompt) return error(res, 400, "invalid_input", "userId, name and prompt are required"); const owner = db.prepare("SELECT id FROM users WHERE id=?").get(input.userId); if (!owner) return error(res, 404, "not_found", "User not found"); const id = createChannel(db, input.userId, input); audit(admin.id, "channel.create", "channel", id, input); return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(id))); }
       if (method === "POST" && path === "/admin/api/users") {
         const input = await body(req);
@@ -323,12 +595,25 @@ async function route(req, res) {
         if (db.prepare("SELECT 1 FROM users WHERE name=?").get(name)) return error(res, 409, "conflict", "username already exists");
         const created = createUser(db, { name, password });
         audit(admin.id, "user.create", "user", created.id);
-        return json(res, 201, { id: created.id, name: created.name, token: created.token, note: "token 仅用于手机 API，后台登录用密码" });
+        return json(res, 201, { id: created.id, name: created.name, note: "手机端用同一账号密码登录 /api/v1/login 换取会话凭证" });
       }
       if (method === "GET" && path === "/admin/api/connectors") return json(res, 200, pageFrom(req, listRows("SELECT * FROM connectors ORDER BY created_at DESC").map(connector)));
-      if (method === "POST" && path === "/admin/api/connectors") { const input = await body(req); if (!input.name || !input.kind) return error(res, 400, "invalid_input", "name and kind are required"); const connectorId = crypto.randomUUID(); db.prepare("INSERT INTO connectors(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)").run(connectorId, input.name, input.kind, JSON.stringify(input.config || {}), now()); audit(admin.id, "connector.create", "connector", connectorId); return json(res, 201, connector(db.prepare("SELECT * FROM connectors WHERE id=?").get(connectorId))); }
-      if (method === "GET" && path === "/admin/api/presets") return json(res, 200, pageFrom(req, listRows("SELECT * FROM presets ORDER BY created_at DESC").map(x => ({ id: x.id, name: x.name, prompt: x.prompt, tone: x.tone, schedule: parseJson(x.schedule_json, {}), connectorIds: parseJson(x.connector_ids_json, []) }))));
-      if (method === "POST" && path === "/admin/api/presets") { const input = await body(req); if (!input.name || !input.prompt) return error(res, 400, "invalid_input", "name and prompt are required"); const presetId = crypto.randomUUID(); db.prepare("INSERT INTO presets(id,name,prompt,tone,schedule_json,connector_ids_json,created_at) VALUES(?,?,?,?,?,?,?)").run(presetId, input.name, input.prompt, input.tone || "", JSON.stringify(input.schedule || {}), JSON.stringify(input.connectorIds || []), now()); audit(admin.id, "preset.create", "preset", presetId); return json(res, 201, { id: presetId }); }
+      // 连接器由代码声明，管理 API 不提供新建或删除；只允许启用/禁用。
+      if (method === "POST" && path === "/admin/api/connectors") return error(res, 405, "method_not_allowed", "Connectors are declared in code; use PATCH /admin/api/connectors/:id to enable or disable");
+      const connectorApi = path.match(/^\/admin\/api\/connectors\/([^/]+)$/);
+      if (connectorApi && method === "PATCH") {
+        const input = await body(req);
+        const row = db.prepare("SELECT * FROM connectors WHERE id=?").get(connectorApi[1]);
+        if (!row) return error(res, 404, "not_found", "Connector not found");
+        if (row.removed) return error(res, 409, "connector_removed", "This connector is no longer declared in code; change the code and restart");
+        if (typeof input.enabled !== "boolean") return error(res, 400, "invalid_input", "enabled must be a boolean");
+        db.prepare("UPDATE connectors SET enabled=? WHERE id=?").run(input.enabled ? 1 : 0, row.id);
+        audit(admin.id, input.enabled ? "connector.enable" : "connector.disable", "connector", row.id);
+        return json(res, 200, connector(db.prepare("SELECT * FROM connectors WHERE id=?").get(row.id)));
+      }
+      if (connectorApi && method === "DELETE") return error(res, 405, "method_not_allowed", "Connectors are declared in code and cannot be deleted from the admin API");
+      if (method === "GET" && path === "/admin/api/presets") return json(res, 200, pageFrom(req, listRows("SELECT * FROM channels WHERE kind='preset' AND deleted_at IS NULL ORDER BY created_at DESC").map(channel)));
+      if (method === "POST" && path === "/admin/api/presets") { const input = await body(req); if (!input.name || !input.prompt) return error(res, 400, "invalid_input", "name and prompt are required"); const owner = db.prepare("SELECT id FROM users WHERE password_hash IS NOT NULL ORDER BY created_at LIMIT 1").get(); if (!owner) return error(res, 409, "no_owner", "创建预设需要至少一个有密码的账号"); const presetId = createChannel(db, owner.id, { name: input.name, prompt: input.prompt, tone: input.tone || "", schedule: input.schedule || {}, connectorIds: input.connectorIds || [], kind: "preset" }); audit(admin.id, "preset.create", "channel", presetId); return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(presetId))); }
       if (method === "GET" && path === "/admin/api/providers") return json(res, 200, pageFrom(req, listRows("SELECT * FROM model_providers ORDER BY created_at DESC").map(safeProvider)));
       if (method === "POST" && path === "/admin/api/providers") { const input = await body(req); if (!input.name || !input.kind) return error(res, 400, "invalid_input", "name and kind are required"); const providerId = crypto.randomUUID(); db.prepare("INSERT INTO model_providers(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)").run(providerId, input.name, input.kind, JSON.stringify(input.config || {}), now()); audit(admin.id, "provider.create", "provider", providerId); return json(res, 201, safeProvider(db.prepare("SELECT * FROM model_providers WHERE id=?").get(providerId))); }
       if (method === "GET" && path === "/admin/api/runs") return json(res, 200, pageFrom(req, listRows("SELECT r.*,c.name AS channelName FROM runs r JOIN channels c ON c.id=r.channel_id ORDER BY r.created_at DESC").map(row => ({ ...runDto(row), channelName: row.channelName }))));
@@ -347,32 +632,260 @@ async function route(req, res) {
         return json(res, 200, { id: pending[1], status: approved ? "applied" : "rejected" });
       }
       return error(res, 404, "not_found", "Admin endpoint not found");
-    } catch (e) { return error(res, 500, "internal_error", e.message); }
+    } catch (e) {
+      // 与 /api/v1/* 一致：请求体无法解析是客户端错误。
+      if (e instanceof InvalidBodyError) return error(res, 400, "invalid_input", e.message);
+      return error(res, 500, "internal_error", e.message);
+    }
   }
 
   if (path.startsWith("/api/v1/")) {
+    // 登录接口本身不需要凭证。
+    if (method === "POST" && path === "/api/v1/login") {
+      const input = await body(req);
+      const username = typeof input.username === "string" ? input.username.trim() : "";
+      const password = typeof input.password === "string" ? input.password : "";
+      const ip = req.socket?.remoteAddress ?? null;
+      if (!username || !password) return error(res, 400, "invalid_input", "username and password are required");
+
+      const throttle = loginThrottleState(username);
+      if (throttle.throttled) {
+        recordLoginAttempt(username, ip, false);
+        return json(res, 429,
+          { error: { code: "too_many_attempts", message: "Too many failed login attempts; try again later" }, retryAfterSeconds: throttle.retryAfterSeconds },
+          { "retry-after": String(throttle.retryAfterSeconds) });
+      }
+
+      const account = verifyCredentials(db, username, password);
+      if (!account) {
+        recordLoginAttempt(username, ip, false);
+        // 统一返回，不区分「用户不存在」与「密码错误」，避免账号枚举。
+        return error(res, 401, "unauthorized", "Invalid username or password");
+      }
+      recordLoginAttempt(username, ip, true);
+      const session = createSession(account.id, "mobile");
+      audit(account.id, "mobile.login", "user", account.id);
+      return json(res, 200, { token: session.token, expiresAt: session.expiresAt, user: { id: account.id, name: account.name } });
+    }
+
+    if (method === "POST" && path === "/api/v1/logout") {
+      const removed = clearMobileSession(req);
+      return removed ? json(res, 200, { ok: true }) : error(res, 401, "unauthorized", "Bearer session required");
+    }
+
     const user = bearerUser(req);
-    if (!user) return error(res, 401, "unauthorized", "Bearer token required");
+    if (!user) return error(res, 401, "unauthorized", "Bearer session required; POST /api/v1/login to get one");
     try {
-      if (method === "GET" && path === "/api/v1/channels") return json(res, 200, pageFrom(req, listRows("SELECT * FROM channels WHERE user_id=? ORDER BY created_at DESC", [user.id]).map(channel)));
+      if (method === "GET" && path === "/api/v1/channels") return json(res, 200, pageFrom(req, listRows("SELECT * FROM channels WHERE user_id=? AND deleted_at IS NULL ORDER BY created_at DESC", [user.id]).map(channel)));
+
+      // 用户自建频道：没有预设也能用。kind 固定 channel——不允许自建 preset。
+      if (method === "POST" && path === "/api/v1/channels") {
+        const input = await body(req);
+        const name = typeof input.name === "string" ? input.name.trim() : "";
+        const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+        if (!name || !prompt) return error(res, 400, "invalid_input", "name and prompt are required");
+
+        if (input.connectorIds !== undefined) {
+          if (!Array.isArray(input.connectorIds)) return error(res, 400, "invalid_input", "connectorIds must be an array");
+          const unknown = validateConnectorIds(input.connectorIds);
+          if (unknown.length) return error(res, 400, "invalid_connector", `Unknown or disabled connector: ${unknown.join(", ")}`);
+        }
+        const schedule = validateSchedule(input.schedule);
+        if (schedule === null) return error(res, 400, "invalid_input", "schedule must be { day: [\"HH:MM\", ...] } with day in mon..sun");
+
+        const channelId = createChannel(db, user.id, {
+          name,
+          prompt,
+          tone: typeof input.tone === "string" ? input.tone : "",
+          schedule,
+          connectorIds: input.connectorIds || [],
+          enabled: input.enabled !== false,
+          kind: "channel",
+        });
+        audit(user.id, "channel.create", "channel", channelId);
+        return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(channelId)));
+      }
+
+      // 只读配置：客户端要显示「时间按哪个时区解释」。
+      if (method === "GET" && path === "/api/v1/settings") {
+        const raw = settingRaw("timeZone", DEFAULT_TIME_ZONE);
+        return json(res, 200, { timeZone: validTimeZone(raw) ? raw : DEFAULT_TIME_ZONE });
+      }
+
+      // 跨频道全量日报：一次取回，避免客户端按频道 fan-out。
+      // ORDER BY 必须带 id 兜底——同一毫秒内 created_at 会打平，只按时间排序会重复/漏项。
+      if (method === "GET" && path === "/api/v1/briefs") {
+        const rows = listRows(
+          `SELECT b.*, c.name AS channel_name, c.kind AS channel_kind
+             FROM briefs b JOIN channels c ON c.id = b.channel_id
+            WHERE c.user_id = ? AND c.deleted_at IS NULL
+            ORDER BY b.created_at DESC, b.id DESC`,
+          [user.id]
+        );
+        const page = pageFrom(req, rows);
+        return json(res, 200, {
+          ...page,
+          items: page.items.map(row => ({ ...brief(row), channelName: row.channel_name, channelKind: row.channel_kind })),
+        });
+      }
+
+      // 连接器枚举：只暴露 id/name/kind。绝不返回 config——里面可能含 headers 等凭证。
+      if (method === "GET" && path === "/api/v1/connectors") {
+        const rows = listRows("SELECT id, name, kind FROM connectors WHERE enabled = 1 AND removed = 0 ORDER BY name");
+        return json(res, 200, { items: rows, nextCursor: null });
+      }
+
+      // 预设模板：供客户端新建频道时选择，可实例化为自己的频道。
+      if (method === "GET" && path === "/api/v1/presets") {
+        const rows = listRows(
+          "SELECT id, name, prompt, tone, schedule_json, connector_ids_json FROM channels WHERE kind='preset' AND deleted_at IS NULL ORDER BY created_at"
+        ).map(row => ({
+          id: row.id,
+          name: row.name,
+          prompt: row.prompt,
+          tone: row.tone,
+          schedule: parseJson(row.schedule_json, {}),
+          connectorIds: parseJson(row.connector_ids_json, []),
+        }));
+        return json(res, 200, { items: rows, nextCursor: null });
+      }
+
+      const presetInstantiate = path.match(/^\/api\/v1\/presets\/([^/]+)\/instantiate$/);
+      if (method === "POST" && presetInstantiate) {
+        try {
+          const newId = instantiatePreset(db, presetInstantiate[1], user.id);
+          audit(user.id, "channel.instantiate", "channel", newId, { presetId: presetInstantiate[1] });
+          return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(newId)));
+        } catch (e) {
+          return error(res, 404, "not_found", e.message);
+        }
+      }
       const cm = path.match(/^\/api\/v1\/channels\/([^/]+)$/);
-      if (method === "GET" && cm) { const row = db.prepare("SELECT * FROM channels WHERE id=? AND user_id=?").get(cm[1], user.id); return row ? json(res, 200, channel(row)) : error(res, 404, "not_found", "Channel not found"); }
-      if (method === "PATCH" && cm) { const input = await body(req); const row = db.prepare("SELECT * FROM channels WHERE id=? AND user_id=?").get(cm[1], user.id); if (!row) return error(res, 404, "not_found", "Channel not found"); if (db.prepare("SELECT count(*) AS c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(cm[1]).c) return error(res, 409, "busy", "Channel is not idle"); const fields = ["name", "prompt", "tone", "enabled"]; const sets = [], args = []; for (const key of fields) if (input[key] !== undefined) { sets.push(`${key}=?`); args.push(key === "enabled" ? (input[key] ? 1 : 0) : input[key]); } if (input.schedule) { sets.push("schedule_json=?"); args.push(JSON.stringify(input.schedule)); } if (input.connectorIds) { sets.push("connector_ids_json=?"); args.push(JSON.stringify(input.connectorIds)); } if (sets.length) { sets.push("updated_at=?"); args.push(now(), cm[1]); db.prepare(`UPDATE channels SET ${sets.join(",")} WHERE id=?`).run(...args); audit(user.id, "channel.update", "channel", cm[1], input); } return json(res, 200, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(cm[1]))); }
-      const briefs = path.match(/^\/api\/v1\/channels\/([^/]+)\/briefs$/); if (method === "GET" && briefs) { const owner = db.prepare("SELECT id FROM channels WHERE id=? AND user_id=?").get(briefs[1], user.id); if (!owner) return error(res, 404, "not_found", "Channel not found"); return json(res, 200, pageFrom(req, listRows("SELECT * FROM briefs WHERE channel_id=? ORDER BY created_at DESC", [briefs[1]]).map(brief))); }
+      if (method === "GET" && cm) { const row = db.prepare("SELECT * FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(cm[1], user.id); return row ? json(res, 200, channel(row)) : error(res, 404, "not_found", "Channel not found"); }
+      // 删除自己的频道：软删除，历史数据保留。
+      if (method === "DELETE" && cm) {
+        const row = db.prepare("SELECT id, name FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(cm[1], user.id);
+        if (!row) return error(res, 404, "not_found", "Channel not found");
+        const active = db.prepare("SELECT count(*) c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(row.id).c;
+        if (active) return error(res, 409, "busy", `Channel has ${active} active run(s); wait or cancel first`);
+        try {
+          softDeleteChannel(db, row.id);
+          audit(user.id, "channel.delete", "channel", row.id, { via: "mobile" });
+          return json(res, 200, { id: row.id, deleted: true });
+        } catch (e) {
+          return error(res, 409, "busy", e.message);
+        }
+      }
+
+      if (method === "PATCH" && cm) { const input = await body(req); const row = db.prepare("SELECT * FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(cm[1], user.id); if (!row) return error(res, 404, "not_found", "Channel not found"); if (row.kind === "preset") return error(res, 409, "preset_read_only", "预设是模板，不能直接修改；请实例化后再改"); if (db.prepare("SELECT count(*) AS c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(cm[1]).c) return error(res, 409, "busy", "Channel is not idle"); const fields = ["name", "prompt", "tone", "enabled"]; const sets = [], args = []; for (const key of fields) if (input[key] !== undefined) { sets.push(`${key}=?`); args.push(key === "enabled" ? (input[key] ? 1 : 0) : input[key]); } if (input.schedule !== undefined) {
+    // 与 POST 共用同一套校验：形状、日期键、时刻范围都要过，否则越界值会从 PATCH 绕过。
+    const schedule = validateSchedule(input.schedule);
+    if (schedule === null) return error(res, 400, "invalid_input", "schedule must be { day: [\"HH:MM\", ...] } with day in mon..sun and time in 00:00-23:59");
+    sets.push("schedule_json=?"); args.push(JSON.stringify(schedule));
+  } if (input.connectorIds !== undefined) {
+    if (!Array.isArray(input.connectorIds)) return error(res, 400, "invalid_input", "connectorIds must be an array");
+    const unknown = validateConnectorIds(input.connectorIds);
+    if (unknown.length) return error(res, 400, "invalid_connector", `Unknown or disabled connector: ${unknown.join(", ")}`);
+    sets.push("connector_ids_json=?"); args.push(JSON.stringify(input.connectorIds));
+  } if (sets.length) { sets.push("updated_at=?"); args.push(now(), cm[1]); db.prepare(`UPDATE channels SET ${sets.join(",")} WHERE id=?`).run(...args); audit(user.id, "channel.update", "channel", cm[1], input); } return json(res, 200, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(cm[1]))); }
+      const briefs = path.match(/^\/api\/v1\/channels\/([^/]+)\/briefs$/); if (method === "GET" && briefs) { const owner = db.prepare("SELECT id FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(briefs[1], user.id); if (!owner) return error(res, 404, "not_found", "Channel not found"); return json(res, 200, pageFrom(req, listRows("SELECT * FROM briefs WHERE channel_id=? ORDER BY created_at DESC", [briefs[1]]).map(brief))); }
       const run = path.match(/^\/api\/v1\/channels\/([^/]+)\/run$/);
-      if (method === "POST" && run) { const c = db.prepare("SELECT id FROM channels WHERE id=? AND user_id=?").get(run[1], user.id); if (!c) return error(res, 404, "not_found", "Channel not found"); const result = runEngine.start(c.id, "manual"); audit(user.id, "run.manual", "channel", c.id, result); return json(res, 202, result); }
-      const runs = path.match(/^\/api\/v1\/channels\/([^/]+)\/runs$/); if (method === "GET" && runs) { const owner = db.prepare("SELECT id FROM channels WHERE id=? AND user_id=?").get(runs[1], user.id); if (!owner) return error(res, 404, "not_found", "Channel not found"); return json(res, 200, pageFrom(req, listRows("SELECT * FROM runs WHERE channel_id=? ORDER BY created_at DESC", [runs[1]]).map(runDto))); }
-      const runStatus = path.match(/^\/api\/v1\/runs\/([^/]+)$/); if (method === "GET" && runStatus) { const row = db.prepare("SELECT r.* FROM runs r JOIN channels c ON c.id=r.channel_id WHERE r.id=? AND c.user_id=?").get(runStatus[1], user.id); return row ? json(res, 200, runDto(row)) : error(res, 404, "not_found", "Run not found"); }
-      const item = path.match(/^\/api\/v1\/briefs\/([^/]+)\/items\/([^/]+)$/); if (method === "GET" && item) { const row = db.prepare("SELECT i.* FROM items i JOIN briefs b ON b.run_id=i.run_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND i.id=? AND c.user_id=?").get(item[1], item[2], user.id); if (!row) return error(res, 404, "not_found", "Item not found"); return json(res, 200, { id: row.id, title: row.title, url: row.url, publishedAt: row.published_at, metadata: parseJson(row.metadata_json, {}), content: await readFile(row.content_path, "utf8") }); }
-      const briefMatch = path.match(/^\/api\/v1\/briefs\/([^/]+)$/); if (method === "GET" && briefMatch) { const row = db.prepare("SELECT b.* FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND c.user_id=?").get(briefMatch[1], user.id); return row ? json(res, 200, brief(row)) : error(res, 404, "not_found", "Brief not found"); }
-      const asks = path.match(/^\/api\/v1\/briefs\/([^/]+)\/ask$/); if (asks && (method === "GET" || method === "POST")) { const owner = db.prepare("SELECT s.id FROM sessions s JOIN briefs b ON b.id=s.brief_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND c.user_id=?").get(asks[1], user.id); if (!owner) return error(res, 404, "not_found", "Brief not found"); if (method === "POST") { const input = await body(req); if (!input.message) return error(res, 400, "invalid_input", "message is required"); db.prepare("INSERT INTO asks(id,session_id,role,message,created_at) VALUES(?,?,'user',?,?)").run(crypto.randomUUID(), owner.id, input.message, now()); const context = db.prepare("SELECT b.title,b.memory_summary FROM briefs b JOIN sessions s ON s.brief_id=b.id WHERE s.id=?").get(owner.id); const answer = `已基于「${context?.title || "本期 Brief"}」的归档摘要记录问题：${input.message}。当前可用摘要：${context?.memory_summary || "暂无摘要"}`; db.prepare("INSERT INTO asks(id,session_id,role,message,created_at) VALUES(?,?,'assistant',?,?)").run(crypto.randomUUID(), owner.id, answer, now()); return json(res, 201, { message: input.message, answer }); } return json(res, 200, pageFrom(req, listRows("SELECT id,role,message,created_at FROM asks WHERE session_id=? ORDER BY created_at", [owner.id]))); }
-      if (method === "POST" && path === "/api/v1/follows") { const input = await body(req); if (input.sourceBriefId) { const id = createFollowFromBrief(db, user.id, input.sourceBriefId, input); audit(user.id, "follow.create", "channel", id, { sourceBriefId: input.sourceBriefId }); return json(res, 201, { id, kind: "follow" }); } if (!input.prompt) return error(res, 400, "invalid_input", "prompt is required"); const id = createChannel(db, user.id, { ...input, name: input.name || "Follow", kind: "follow" }); audit(user.id, "follow.create", "channel", id); return json(res, 201, { id, kind: "follow" }); }
-      const retry = path.match(/^\/api\/v1\/runs\/([^/]+)\/retry$/); if (method === "POST" && retry) { const owner = db.prepare("SELECT r.id FROM runs r JOIN channels c ON c.id=r.channel_id WHERE r.id=? AND c.user_id=?").get(retry[1], user.id); if (!owner) return error(res, 404, "not_found", "Run not found"); const newRunId = createRetryRun(db, retry[1]); const result = runEngine.drain(1); return json(res, 202, { runId: newRunId, state: "queued", queued: result }); }
-      const resume = path.match(/^\/api\/v1\/runs\/([^/]+)\/resume$/); if (method === "POST" && resume) { const owner = db.prepare("SELECT r.id FROM runs r JOIN channels c ON c.id=r.channel_id WHERE r.id=? AND c.user_id=?").get(resume[1], user.id); if (!owner) return error(res, 404, "not_found", "Run not found"); return json(res, 202, runEngine.resume(resume[1])); }
-      const regenerate = path.match(/^\/api\/v1\/briefs\/([^/]+)\/regenerate$/); if (method === "POST" && regenerate) { const source = db.prepare("SELECT b.channel_id FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND c.user_id=?").get(regenerate[1], user.id); if (!source) return error(res, 404, "not_found", "Brief not found"); const runId = createRun(db, source.channel_id, "regenerate"); runEngine.drain(1); return json(res, 202, { sourceBriefId: regenerate[1], runId, state: "queued" }); }
-      if (method === "GET" && path === "/api/v1/cursor") { const since = u.searchParams.get("since") || "1970-01-01T00:00:00.000Z"; return json(res, 200, { briefs: listRows("SELECT b.id,b.channel_id,b.title,b.created_at FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE c.user_id=? AND b.created_at>? ORDER BY b.created_at", [user.id, since]), channels: listRows("SELECT id,name,enabled,updated_at FROM channels WHERE user_id=? AND updated_at>? ORDER BY updated_at", [user.id, since]) }); }
+      if (method === "POST" && run) {
+        const c = db.prepare("SELECT id, kind FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(run[1], user.id);
+        if (!c) return error(res, 404, "not_found", "Channel not found");
+        if (c.kind === "preset") return error(res, 409, "preset_read_only", "预设是模板，不参与运行；请实例化后再触发");
+        // 去重由 runEngine.start 的写事务保证，这里只按结果分支。
+        const result = runEngine.start(c.id, "manual");
+        if (result.rejected === "busy") return error(res, 409, "busy", `Channel already has ${result.active} active run(s)`);
+        audit(user.id, "run.manual", "channel", c.id, result);
+        return json(res, 202, result);
+      }
+      const runs = path.match(/^\/api\/v1\/channels\/([^/]+)\/runs$/); if (method === "GET" && runs) { const owner = db.prepare("SELECT id FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(runs[1], user.id); if (!owner) return error(res, 404, "not_found", "Channel not found"); return json(res, 200, pageFrom(req, listRows("SELECT * FROM runs WHERE channel_id=? ORDER BY created_at DESC", [runs[1]]).map(runDto))); }
+      const runStatus = path.match(/^\/api\/v1\/runs\/([^/]+)$/); if (method === "GET" && runStatus) { const row = liveRun(db, runStatus[1], user.id); return row ? json(res, 200, runDto(row)) : error(res, 404, "not_found", "Run not found"); }
+      const item = path.match(/^\/api\/v1\/briefs\/([^/]+)\/items\/([^/]+)$/); if (method === "GET" && item) { const row = db.prepare("SELECT i.* FROM items i JOIN briefs b ON b.run_id=i.run_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND i.id=? AND c.user_id=? AND c.deleted_at IS NULL").get(item[1], item[2], user.id); if (!row) return error(res, 404, "not_found", "Item not found"); return json(res, 200, { id: row.id, title: row.title, url: row.url, publishedAt: row.published_at, metadata: parseJson(row.metadata_json, {}), content: await readFile(row.content_path, "utf8") }); }
+      const briefMatch = path.match(/^\/api\/v1\/briefs\/([^/]+)$/); if (method === "GET" && briefMatch) { const row = liveBrief(db, briefMatch[1], user.id); return row ? json(res, 200, brief(row)) : error(res, 404, "not_found", "Brief not found"); }
+      const asks = path.match(/^\/api\/v1\/briefs\/([^/]+)\/ask$/);
+      if (asks && (method === "GET" || method === "POST")) {
+        const owner = db.prepare("SELECT s.id, b.sections_json FROM sessions s JOIN briefs b ON b.id=s.brief_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND c.user_id=? AND c.deleted_at IS NULL").get(asks[1], user.id);
+        if (!owner) return error(res, 404, "not_found", "Brief not found");
+        if (method === "POST") {
+          const input = await body(req);
+          if (!input.message) return error(res, 400, "invalid_input", "message is required");
+          db.prepare("INSERT INTO asks(id,session_id,role,message,created_at) VALUES(?,?,'user',?,?)").run(crypto.randomUUID(), owner.id, input.message, now());
+          const context = db.prepare("SELECT b.title,b.memory_summary FROM briefs b JOIN sessions s ON s.brief_id=b.id WHERE s.id=?").get(owner.id);
+          const answer = `已基于「${context?.title || "本期 Brief"}」的归档摘要记录问题：${input.message}。当前可用摘要：${context?.memory_summary || "暂无摘要"}`;
+          db.prepare("INSERT INTO asks(id,session_id,role,message,created_at) VALUES(?,?,'assistant',?,?)").run(crypto.randomUUID(), owner.id, answer, now());
+          // 引用素材：本期 sections 里所有 itemIds 汇总去重，客户端据此渲染引用卡。
+          const citedItemIds = [...new Set(parseJson(owner.sections_json, []).flatMap(section => (section.items || []).flatMap(item => item.itemIds || [])))];
+          return json(res, 201, { message: input.message, answer, citedItemIds, deterministic: true });
+        }
+        return json(res, 200, pageFrom(req, listRows("SELECT id,role,message,created_at FROM asks WHERE session_id=? ORDER BY created_at, id", [owner.id])
+          .map(row => ({ id: row.id, role: row.role, message: row.message, createdAt: row.created_at }))));
+      }
+      if (method === "POST" && path === "/api/v1/follows") {
+        const input = await body(req);
+
+        // 连接器必须是真实可用集合里的：否则建出来的频道每次运行都会 missed。
+        if (input.connectorIds !== undefined) {
+          if (!Array.isArray(input.connectorIds)) return error(res, 400, "invalid_input", "connectorIds must be an array");
+          const unknown = validateConnectorIds(input.connectorIds);
+          if (unknown.length) return error(res, 400, "invalid_connector", `Unknown or disabled connector: ${unknown.join(", ")}`);
+        }
+
+        if (input.sourceBriefId) {
+          const source = liveBrief(db, input.sourceBriefId, user.id);
+          if (!source) return error(res, 404, "not_found", "Source brief not found");
+          const id = createFollowFromBrief(db, user.id, input.sourceBriefId, input);
+          audit(user.id, "follow.create", "channel", id, { sourceBriefId: input.sourceBriefId });
+          return json(res, 201, { id, kind: "follow" });
+        }
+        if (!input.prompt) return error(res, 400, "invalid_input", "prompt is required");
+        const id = createChannel(db, user.id, { ...input, name: input.name || "Follow", kind: "follow" });
+        audit(user.id, "follow.create", "channel", id);
+        return json(res, 201, { id, kind: "follow" });
+      }
+      const retry = path.match(/^\/api\/v1\/runs\/([^/]+)\/retry$/);
+      if (method === "POST" && retry) {
+        const owner = liveRun(db, retry[1], user.id);
+        if (!owner) return error(res, 404, "not_found", "Run not found");
+        const newRunId = createRetryRun(db, retry[1]);
+        await runEngine.drain(1);
+        // 不返回 drain 的内部结果：它是 Promise，未 await 会被序列化成 {}。
+        return json(res, 202, { runId: newRunId, state: "queued" });
+      }
+      const resume = path.match(/^\/api\/v1\/runs\/([^/]+)\/resume$/);
+      if (method === "POST" && resume) {
+        const owner = liveRun(db, resume[1], user.id);
+        if (!owner) return error(res, 404, "not_found", "Run not found");
+        return json(res, 202, runEngine.resume(resume[1]));
+      }
+      const regenerate = path.match(/^\/api\/v1\/briefs\/([^/]+)\/regenerate$/);
+      if (method === "POST" && regenerate) {
+        const source = liveBrief(db, regenerate[1], user.id);
+        if (!source) return error(res, 404, "not_found", "Brief not found");
+        const runId = createRun(db, source.channel_id, "regenerate");
+        await runEngine.drain(1);
+        return json(res, 202, { sourceBriefId: regenerate[1], runId, state: "queued" });
+      }
+      if (method === "GET" && path === "/api/v1/cursor") {
+        const since = u.searchParams.get("since") || "1970-01-01T00:00:00.000Z";
+        // 两个子查询都必须排除已删除频道，否则客户端会拿到找不到频道的孤儿数据。
+        const briefs = listRows(
+          "SELECT b.id,b.channel_id,b.title,b.created_at FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE c.user_id=? AND c.deleted_at IS NULL AND b.created_at>? ORDER BY b.created_at, b.id",
+          [user.id, since]
+        ).map(row => ({ id: row.id, channelId: row.channel_id, title: row.title, createdAt: row.created_at }));
+        const channels = listRows(
+          "SELECT id,name,enabled,updated_at FROM channels WHERE user_id=? AND deleted_at IS NULL AND updated_at>? ORDER BY updated_at",
+          [user.id, since]
+        ).map(row => ({ id: row.id, name: row.name, enabled: Boolean(row.enabled), updatedAt: row.updated_at }));
+        return json(res, 200, { briefs, channels });
+      }
       return error(res, 404, "not_found", "Endpoint not found");
-    } catch (e) { return error(res, 400, "bad_request", e.message); }
+    } catch (e) {
+      // 请求体无法解析是客户端错误，统一用 invalid_input，便于客户端按 code 分支。
+      if (e instanceof InvalidBodyError) return error(res, 400, "invalid_input", e.message);
+      return error(res, 400, "bad_request", e.message);
+    }
   }
 
   if (path === "/admin" || path === "/admin/" || path.startsWith("/admin/")) {
@@ -390,5 +903,9 @@ async function route(req, res) {
   return error(res, 404, "not_found", "Endpoint not found");
 }
 
-createServer((req, res) => route(req, res).catch(e => error(res, 500, "internal_error", e.message)))
+createServer((req, res) => route(req, res).catch(e => {
+  // 请求体无法解析属于客户端错误，不能兜成 500。
+  if (e instanceof InvalidBodyError) return error(res, 400, "invalid_input", e.message);
+  return error(res, 500, "internal_error", e.message);
+}))
   .listen(port, () => console.log(JSON.stringify({ service: "reach-news", port })));

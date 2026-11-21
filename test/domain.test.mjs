@@ -27,3 +27,41 @@ test("run transition rejects unknown state", () => {
   assert.throws(() => transitionRun(db, "missing", "nope"), /invalid run state/);
   db.close();
 });
+
+/* ------------------- cursorPage 真值表（前端清单要求） */
+
+test("cursorPage clamps negative and invalid cursors", async () => {
+  const { cursorPage } = await import("../src/domain.mjs");
+  const rows = Array.from({ length: 40 }, (_, i) => `row-${i}`);
+
+  // 负游标不得从尾部返回数据
+  for (const cursor of ["-1", "-5", "-100", "-0"]) {
+    const page = cursorPage(rows, cursor, 20);
+    assert.deepEqual(page.items, rows.slice(0, 20), `负游标 ${cursor} 应从头部开始`);
+    assert.equal(page.nextCursor, "20");
+  }
+
+  // 负数 + 小 limit 不得吐出末尾数据
+  const tail = cursorPage(rows, "-5", 2);
+  assert.deepEqual(tail.items, ["row-0", "row-1"], "不应读到尾部");
+  assert.equal(tail.nextCursor, "2", "nextCursor 不得为负");
+
+  // 非法输入按 0 处理
+  for (const cursor of [null, undefined, "", "abc"]) {
+    assert.deepEqual(cursorPage(rows, cursor, 2).items, ["row-0", "row-1"]);
+  }
+
+  // limit 边界
+  assert.equal(cursorPage(rows, "0", 0).items.length, 20, "limit=0 回落到 20");
+  assert.equal(cursorPage(rows, "0", -5).items.length, 20, "负 limit 回落到 20");
+  assert.equal(cursorPage(rows, "0", 1000).items.length, 40, "limit 上限 100 但不足则全给");
+
+  // 正常翻页
+  const second = cursorPage(rows, "20", 10);
+  assert.deepEqual(second.items, rows.slice(20, 30));
+  assert.equal(second.nextCursor, "30");
+
+  // 最后一页 nextCursor 为 null
+  assert.equal(cursorPage(rows, "38", 10).nextCursor, null);
+  assert.equal(cursorPage([], "0", 10).nextCursor, null);
+});

@@ -12,10 +12,12 @@ let child, base, token, channelId;
 test.before(async () => {
   const root = mkdtempSync(join(tmpdir(), "reach-api-"));
   const setup = openDatabase(join(root, "api.sqlite"));
-  const user = createUser(setup, { name: "test", token: "test-token" }); token = user.token;
+  const user = createUser(setup, { name: "test", password: "test-secret" });
   channelId = createChannel(setup, user.id, { name: "AI", prompt: "news" }); setup.close();
   child = spawn(process.execPath, ["src/server.mjs"], { cwd: process.cwd(), env: { ...process.env, DB_PATH: join(root, "api.sqlite"), PORT: "5199", ITEM_ROOT: join(root, "items") }, stdio: ["ignore", "pipe", "inherit"] });
   await once(child.stdout, "data"); base = "http://127.0.0.1:5199";
+  const loginRes = await fetch(`${base}/api/v1/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: "test", password: "test-secret" }) });
+  token = (await loginRes.json()).token;
 });
 test.after(() => child?.kill());
 

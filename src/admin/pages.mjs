@@ -1,4 +1,14 @@
-import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtTime, shortId, initials, dataTable } from "./layout.mjs";
+import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtTime, shortId, initials, dataTable, modal, modalButton } from "./layout.mjs";
+import { CONNECTOR_KINDS, connectorChannels } from "../connector-catalog.mjs";
+import { CHANNEL_KINDS, CHANNEL_KIND_LABEL } from "../domain.mjs";
+import { loadTraces, traceById } from "../trace.mjs";
+
+const connectorCatalog = () => CONNECTOR_KINDS;
+
+/** 当前配置的时区，供界面显示。 */
+function currentTimeZone(ctx) {
+  return ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai";
+}
 
 export function buildContext(db, extras = {}) {
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -20,6 +30,11 @@ function pageShell(ctx, opts) {
   return layout({ ...opts, user: ctx.user, counts: ctx.counts });
 }
 
+/** 从查询参数取出需要自动重开的弹窗 id。 */
+function reopenFrom(ctx) {
+  return ctx.reopen || null;
+}
+
 /* ---------------------------------------------------------------- overview */
 
 export function overviewPage(ctx) {
@@ -27,73 +42,84 @@ export function overviewPage(ctx) {
   const published = get("SELECT count(*) c FROM briefs").c;
   const runs = get("SELECT count(*) c FROM runs").c;
   const failed = get("SELECT count(*) c FROM runs WHERE state IN ('failed','missed')").c;
-  const activeChannels = get("SELECT count(*) c FROM channels WHERE enabled=1").c;
+  const activeChannels = get("SELECT count(*) c FROM channels WHERE enabled=1 AND deleted_at IS NULL").c;
 
   const recentRuns = all(`SELECT r.*, c.name AS channel_name FROM runs r JOIN channels c ON c.id=r.channel_id ORDER BY r.created_at DESC LIMIT 6`);
   const recentBriefs = all(`SELECT b.*, c.name AS channel_name FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC LIMIT 5`);
 
   const body = `
     <div class="metrics">
-      <div class="metric"><div class="k">已发布日报</div><div class="v">${published}</div><div class="d">全部频道累计</div></div>
-      <div class="metric"><div class="k">运行次数</div><div class="v">${runs}</div><div class="d">${failed} 次失败或 Missed</div></div>
-      <div class="metric"><div class="k">启用频道</div><div class="v">${activeChannels}</div><div class="d">共 ${ctx.counts.channels} 个</div></div>
-      <div class="metric"><div class="k">待确认变更</div><div class="v">${ctx.counts.pending}</div><div class="d">来自对话的配置修改</div></div>
+      <div class="metric">
+        <div class="k">已发布日报<span class="chip neutral">累计</span></div>
+        <div class="v">${published}</div>
+        <div class="d">全部频道累计</div>
+      </div>
+      <div class="metric">
+        <div class="k">运行次数<span class="chip ${failed ? "down" : "up"}">${failed ? `${failed} 异常` : "全部正常"}</span></div>
+        <div class="v">${runs}</div>
+        <div class="d">其中 ${failed} 次失败或 Missed</div>
+      </div>
+      <div class="metric">
+        <div class="k">启用频道<span class="chip up">运行中</span></div>
+        <div class="v">${activeChannels}</div>
+        <div class="d">共 ${ctx.counts.channels} 个频道</div>
+      </div>
+      <div class="metric">
+        <div class="k">待确认变更<span class="chip ${ctx.counts.pending ? "flat" : "neutral"}">${ctx.counts.pending ? "待处理" : "无"}</span></div>
+        <div class="v">${ctx.counts.pending}</div>
+        <div class="d">来自对话的配置修改</div>
+      </div>
     </div>
 
-    <div class="cols-main">
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>最近运行</h2><a class="btn sm quiet" href="/admin/runs">全部运行 →</a></div>
-          ${
-            dataTable({
-              columns: [
-                { label: "状态", cell: r => stateBadge(r.state) },
-                { label: "频道", cell: r => `<a class="cell-link" href="/admin/channels/${esc(r.channel_id)}">${esc(r.channel_name)}</a>` },
-                { label: "触发", cell: r => `<span class="pill">${esc(r.trigger)}</span>` },
-                { label: "开始", cls: "nowrap", cell: r => fmtTime(r.started_at || r.created_at) },
-                { label: "操作", cls: "nowrap", cell: r => `<a class="btn sm quiet" href="/admin/runs/${esc(r.id)}">查看</a>` },
-              ],
-              rows: recentRuns,
-              empty: emptyBlock("还没有运行记录", "在频道详情页可以立即触发一期。"),
-            })
-          }
-        </section>
+    <section class="card" style="margin-bottom:16px">
+      <div class="card-head"><h2>最近运行</h2><a class="btn sm quiet" href="/admin/runs">全部运行 →</a></div>
+      ${
+        dataTable({
+          columns: [
+            { label: "状态", cell: r => stateBadge(r.state) },
+            { label: "频道", cell: r => `<a class="cell-link truncate" href="/admin/channels/${esc(r.channel_id)}" title="${esc(r.channel_name)}">${esc(r.channel_name)}</a>` },
+            { label: "触发", cell: r => `<span class="pill">${esc(r.trigger)}</span>` },
+            { label: "开始", cls: "nowrap", cell: r => fmtTime(r.started_at || r.created_at) },
+            { label: "操作", cls: "nowrap", cell: r => `<a class="btn sm quiet" href="/admin/runs/${esc(r.id)}">查看</a>` },
+          ],
+          rows: recentRuns,
+          empty: emptyBlock("还没有运行记录", "在频道详情页可以立即触发一期。"),
+        })
+      }
+    </section>
 
-        <section class="card">
-          <div class="card-head"><h2>最近日报</h2><a class="btn sm quiet" href="/admin/briefs">全部日报 →</a></div>
-          ${
-            recentBriefs.length
-              ? `<div class="rows">${recentBriefs.map(b => `<div class="row">
-                  <div class="t"><b>${esc(b.title)}</b><small>${esc(b.channel_name)} · ${fmtTime(b.created_at)}</small></div>
-                  <a class="btn sm" href="/admin/briefs/${esc(b.id)}">阅读</a>
-                </div>`).join("")}</div>`
-              : emptyBlock("还没有日报", "运行一次成功后会生成第一期。")
-          }
-        </section>
-      </div>
+    <div class="cols-2">
+      <section class="card">
+        <div class="card-head"><h2>最近日报</h2><a class="btn sm quiet" href="/admin/briefs">全部日报 →</a></div>
+        ${
+          recentBriefs.length
+            ? `<div class="rows">${recentBriefs.map(b => `<div class="row">
+                <div class="t"><b class="truncate" title="${esc(b.title)}">${esc(b.title)}</b><small>${esc(b.channel_name)} · ${fmtTime(b.created_at)}</small></div>
+                <a class="btn sm" href="/admin/briefs/${esc(b.id)}">阅读</a>
+              </div>`).join("")}</div>`
+            : emptyBlock("还没有日报", "运行一次成功后会生成第一期。")
+        }
+      </section>
 
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>快捷入口</h2></div>
-          <div class="card-pad stack" style="gap:8px">
-            <a class="btn block" href="/admin/channels">管理频道</a>
-            <a class="btn block" href="/admin/connectors">配置连接器</a>
-            <a class="btn block" href="/admin/providers">查看模型</a>
-            <a class="btn block" href="/admin/audit">审计日志</a>
-          </div>
-        </section>
-        <section class="card">
-          <div class="card-head"><h2>运行状态分布</h2></div>
-          <div class="card-pad stack" style="gap:8px">
+      <section class="card">
+        <div class="card-head"><h2>运行状态分布</h2><span class="meta">共 ${runs} 次</span></div>
+        <div class="card-body">
+          <div class="status-grid">
             ${["published", "writing", "collecting", "queued", "failed", "missed"]
               .map(state => {
                 const c = get("SELECT count(*) c FROM runs WHERE state=?", state).c;
-                return `<div class="row" style="padding:4px 0;border:0"><span>${stateBadge(state)}</span><b style="font-variant-numeric:tabular-nums">${c}</b></div>`;
+                return `<div class="status-cell"><span>${stateBadge(state)}</span><b>${c}</b></div>`;
               })
               .join("")}
           </div>
-        </section>
-      </div>
+          <div class="quick-links">
+            <a class="btn sm" href="/admin/channels">管理频道</a>
+            <a class="btn sm" href="/admin/connectors">配置连接器</a>
+            <a class="btn sm" href="/admin/providers">查看模型</a>
+            <a class="btn sm" href="/admin/audit">审计日志</a>
+          </div>
+        </div>
+      </section>
     </div>`;
 
   return pageShell(ctx, {
@@ -107,82 +133,180 @@ export function overviewPage(ctx) {
 
 /* ----------------------------------------------------------------- channels */
 
-export function channelsPage(ctx, { ok = "", bad = "" } = {}) {
+export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} } = {}) {
+  const kindFilter = ["channel", "follow", "preset"].includes(query.kind) ? query.kind : "";
   const rows = ctx.all(`SELECT c.*, (SELECT count(*) FROM briefs b WHERE b.channel_id=c.id) AS brief_count,
       (SELECT count(*) FROM runs r WHERE r.channel_id=c.id) AS run_count
-    FROM channels c ORDER BY c.created_at DESC`);
-  const users = ctx.all("SELECT id,name FROM users ORDER BY created_at");
-  const connectors = ctx.all("SELECT id,name,kind FROM connectors ORDER BY created_at");
+    FROM channels c WHERE c.deleted_at IS NULL ${kindFilter ? "AND c.kind=?" : ""} ORDER BY c.created_at DESC`,
+    ...(kindFilter ? [kindFilter] : []));
+  const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
+  const connectors = ctx.all("SELECT id,name,kind FROM connectors WHERE removed=0 ORDER BY name");
 
   const body = `
     ${flashes(ok, bad)}
-    <div class="cols-main">
-      <section class="card">
-        <div class="card-head"><h2>频道列表</h2><span class="meta">${rows.length} 个</span></div>
-        ${
-          rows.length
-            ? dataTable({
-              columns: [
-                { label: "名称", cell: c => `<a class="cell-link" href="/admin/channels/${esc(c.id)}">${esc(c.name)}</a><div class="mono">${esc(c.id.slice(0, 14))}…</div>` },
-                { label: "类型", cell: c => `<span class="pill">${esc(c.kind)}</span>` },
-                { label: "状态", cell: c => enabledBadge(c.enabled) },
-                { label: "日报", cell: c => String(c.brief_count) },
-                { label: "运行", cell: c => String(c.run_count) },
-                { label: "最近更新", cls: "nowrap", cell: c => fmtTime(c.updated_at, { short: true }) },
-              ],
-              rows,
-              empty: emptyBlock("还没有频道", "从右侧新建一个，或直接实例化预设模板。"),
-            })
-            : emptyBlock("还没有频道", "从右侧新建一个，或直接实例化预设模板。")
-        }
-      </section>
+    <div class="searchbar">
+      <a class="btn sm${kindFilter === "" ? " primary" : ""}" href="/admin/channels">全部</a>
+      ${[["channel", "用户频道"], ["follow", "用户跟踪"], ["preset", "预设"]]
+        .map(([k, label]) => `<a class="btn sm${kindFilter === k ? " primary" : ""}" href="/admin/channels?kind=${k}">${label}</a>`).join("")}
+    </div>
+    <section class="card">
+      <div class="card-head"><h2>频道列表</h2><span class="meta">${rows.length} 个</span></div>
+      ${
+        rows.length
+          ? dataTable({
+            columns: [
+              { label: "名称", cell: c => `<a class="cell-link truncate" href="/admin/channels/${esc(c.id)}" title="${esc(c.name)}">${esc(c.name)}</a>` },
+              { label: "类型", cell: c => `<span class="pill">${esc(CHANNEL_KIND_LABEL[c.kind] || c.kind)}</span>` },
+              { label: "状态", cell: c => enabledBadge(c.enabled) },
+              { label: "日报", cls: "num", cell: c => String(c.brief_count) },
+              { label: "运行", cls: "num", cell: c => String(c.run_count) },
+              { label: "最近更新", cls: "nowrap", cell: c => fmtTime(c.updated_at, { short: true }) },
+              { label: "操作", cls: "nowrap", cell: c => `<span class="row-actions">
+                <button type="button" class="btn sm quiet" data-modal-open="${esc(channelModalId(c.id))}">编辑</button>
+                ${c.kind === "preset" ? `<form method="post" action="/admin/channels/${esc(c.id)}/instantiate" style="display:inline"><button class="btn sm">实例化</button></form>` : ""}
+                <button type="button" class="btn sm danger" data-modal-open="modal-del-${esc(c.id)}">删除</button>
+              </span>` },
+            ],
+            rows,
+            empty: emptyBlock("还没有频道", "点右上角新建一个。"),
+          })
+          : emptyBlock("还没有频道", "点右上角新建一个。")
+      }
+    </section>
 
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>新建频道</h2></div>
-          <div class="card-pad">
-            ${
-              users.length
-                ? `<form method="post" action="/admin/channels" class="form">
-                    <div class="field"><label for="ch-name">名称</label><input class="inp" id="ch-name" name="name" required placeholder="AI 前沿"></div>
-                    <div class="field"><label for="ch-user">归属用户</label><select class="inp" id="ch-user" name="userId">${users.map(u => `<option value="${esc(u.id)}">${esc(u.name)}</option>`).join("")}</select></div>
-                    <div class="field"><label for="ch-prompt">提示词</label><textarea class="inp" id="ch-prompt" name="prompt" required placeholder="希望追踪什么信息？"></textarea></div>
-                    <div class="field"><label for="ch-tone">口吻（可选）</label><input class="inp" id="ch-tone" name="tone" placeholder="冷静、具体"></div>
-                    <button class="btn primary block">创建频道</button>
-                  </form>`
-                : emptyBlock("先创建用户", "频道需要归属到某个用户。")
-            }
-          </div>
-        </section>
-        <section class="card">
-          <div class="card-head"><h2>可用连接器</h2><a class="btn sm quiet" href="/admin/connectors">管理 →</a></div>
-          ${connectors.length ? `<div class="rows">${connectors.map(c => `<div class="row"><div class="t"><b>${esc(c.name)}</b><small>${esc(c.kind)}</small></div></div>`).join("")}</div>` : emptyBlock("还没有连接器")}
-        </section>
-      </div>
-    </div>`;
+    ${rows.map(c => channelEditorModal({ id: channelModalId(c.id), users, connectors, channel: c, timeZone: currentTimeZone(ctx) })).join("")}
+    ${rows.map(c => deleteChannelModal(c)).join("")}
+    ${channelEditorModal({ id: "modal-channel-new", users, connectors, channel: null, timeZone: currentTimeZone(ctx), draft: draft?.modalId === "modal-channel-new" ? draft.values : null })}`;
 
   return pageShell(ctx, {
     active: "channels",
     title: "频道",
-    eyebrow: "Content",
+    eyebrow: "数据",
     description: "频道是一段提示词、一个口吻、一张时间表和一组连接器。",
+    actions: users.length ? modalButton({ id: "modal-channel-new", label: "新建频道" }) : "",
+    reopen: ctx.reopen || null,
     body,
   });
 }
 
-export function channelDetailPage(ctx, { channel, ok = "", bad = "" } = {}) {
-  const connectors = ctx.all("SELECT * FROM connectors ORDER BY created_at");
+
+/* ------------------------------------------------------- 频道编辑器（共用） */
+
+const channelModalId = id => `modal-ch-${id}`;
+const WEEK = [["mon", "周一"], ["tue", "周二"], ["wed", "周三"], ["thu", "周四"], ["fri", "周五"], ["sat", "周六"], ["sun", "周日"]];
+
+/** 新建与编辑共用的同一个表单：字段完全一致。 */
+export function channelEditorModal({ id, users, connectors, channel = null, timeZone = "Asia/Shanghai", draft = null }) {
+  const isNew = !channel;
+  // 草稿优先：提交失败后回填用户刚填的内容。
+  const schedule = draft?.schedule ?? (isNew ? {} : JSON.parse(channel.schedule_json || "{}"));
+  const selected = new Set(draft?.connectorIds ?? (isNew ? [] : JSON.parse(channel.connector_ids_json || "[]")));
+  const kind = draft?.kind || channel?.kind || "channel";
+  const valueOf = (key, fallback) => draft ? (draft[key] ?? "") : fallback;
+
+  const timeRows = WEEK.map(([key, label]) => {
+    // 有值就渲染已有时刻；全空时给一个空输入框作为起点，避免需要先点「添加」才能输入。
+    const times = schedule[key] && schedule[key].length ? schedule[key] : [""];
+    return `<div class="time-row">
+      <label>${label}</label>
+      <div class="time-list" data-day="${key}">
+        ${times.map(t => channelTimeInput(key, t)).join("")}
+      </div>
+      <button type="button" class="btn sm quiet" data-add-time="${key}">+ 添加</button>
+    </div>`;
+  }).join("");
+
+  const options = connectors.map(c => `<option value="${esc(c.id)}"${selected.has(c.id) ? " selected" : ""}>${esc(c.name)}（${esc(c.kind)}）</option>`).join("");
+
+  return `<dialog class="modal modal-wide" id="${esc(id)}" aria-labelledby="${esc(id)}-title">
+    <form method="post" action="${isNew ? "/admin/channels" : `/admin/channels/${esc(channel.id)}/edit`}" class="modal-form">
+      <div class="modal-head">
+        <h2 id="${esc(id)}-title">${isNew ? "新建频道" : `编辑频道 · ${esc(channel.name)}`}</h2>
+        <button type="button" class="modal-close" data-modal-close aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="field-row">
+          <div class="field"><label for="${esc(id)}-name">名称</label><input class="inp" id="${esc(id)}-name" name="name" required value="${esc(valueOf("name", isNew ? "" : channel.name))}" placeholder="安全频道"></div>
+          <div class="field"><label for="${esc(id)}-kind">类型</label>
+            <select class="inp" id="${esc(id)}-kind" name="kind">
+              ${CHANNEL_KINDS.map(k => `<option value="${k}"${kind === k ? " selected" : ""}>${CHANNEL_KIND_LABEL[k]}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+        <div class="field"><label for="${esc(id)}-user">归属用户</label>
+          <select class="inp" id="${esc(id)}-user" name="userId">
+            ${users.map(u => `<option value="${esc(u.id)}"${(draft ? draft.userId === u.id : (!isNew && channel.user_id === u.id)) ? " selected" : ""}>${esc(u.name)}</option>`).join("")}
+          </select>
+          <span class="hint">预设实例化时会复制到所选用户名下。</span>
+        </div>
+        <div class="field"><label for="${esc(id)}-prompt">提示词</label><textarea class="inp" id="${esc(id)}-prompt" name="prompt" required placeholder="希望追踪什么信息？">${esc(valueOf("prompt", isNew ? "" : channel.prompt))}</textarea></div>
+        <div class="field"><label for="${esc(id)}-tone">口吻（可选）</label><input class="inp" id="${esc(id)}-tone" name="tone" value="${esc(valueOf("tone", isNew ? "" : channel.tone))}" placeholder="冷静、具体"></div>
+        <div class="field">
+          <label for="${esc(id)}-connectors">连接器（可多选）</label>
+          ${selected.size
+            ? `<div class="chosen-tags" data-chosen-for="${esc(id)}-connectors">${connectors.filter(c => selected.has(c.id)).map(c => `<span class="connector-tag">${esc(c.name)}<button type="button" class="tag-remove" data-remove-connector="${esc(c.id)}" aria-label="移除 ${esc(c.name)}">×</button></span>`).join("")}</div>`
+            : `<div class="chosen-tags" data-chosen-for="${esc(id)}-connectors"><span class="meta">未选择连接器</span></div>`}
+          <select class="inp multi" id="${esc(id)}-connectors" name="connectorIds" multiple size="${Math.min(Math.max(connectors.length, 3), 4)}">
+            ${options}
+          </select>
+          <span class="hint">按住 Ctrl / Cmd 多选；点上方标签的 × 可移除。</span>
+        </div>
+        <div class="field">
+          <label>采集时间（${esc(timeZone)}）</label>
+          <div class="time-grid">${timeRows}</div>
+          <span class="hint">每天可添加多个时刻；留空表示该天不采集。</span>
+        </div>
+        ${isNew ? "" : `<div class="field"><label for="${esc(id)}-enabled">启用</label>
+          <select class="inp" id="${esc(id)}-enabled" name="enabled"><option value="1"${channel.enabled ? " selected" : ""}>启用</option><option value="0"${channel.enabled ? "" : " selected"}>停用</option></select></div>`}
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-modal-close>取消</button>
+        <button class="btn primary">${isNew ? "创建频道" : "保存"}</button>
+      </div>
+    </form>
+  </dialog>`;
+}
+
+function channelTimeInput(day, value = "") {
+  return `<span class="time-chip"><input class="inp time" type="time" name="sched_${day}" value="${esc(value)}"><button type="button" class="time-remove" data-remove-time="${esc(day)}" aria-label="删除">×</button></span>`;
+}
+
+function deleteChannelModal(c) {
+  return `<dialog class="modal" id="modal-del-${esc(c.id)}" aria-labelledby="modal-del-${esc(c.id)}-title">
+    <form method="post" action="/admin/channels/${esc(c.id)}/delete" class="modal-form">
+      <div class="modal-head">
+        <h2 id="modal-del-${esc(c.id)}-title">删除频道</h2>
+        <button type="button" class="modal-close" data-modal-close aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0">确定要删除频道 <b>${esc(c.name)}</b> 吗？</p>
+        <div class="note">该频道现有 <b>${c.brief_count}</b> 篇日报、<b>${c.run_count}</b> 次运行。删除后频道会从列表与手机端 API 消失，但运行、日报和素材记录会保留以便追溯。</div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-modal-close>取消</button>
+        <button class="btn danger">确认删除</button>
+      </div>
+    </form>
+  </dialog>`;
+}
+
+export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = null } = {}) {
+  const allConnectors = ctx.all("SELECT * FROM connectors ORDER BY name");
   const enabledIds = new Set(JSON.parse(channel.connector_ids_json || "[]"));
   const runs = ctx.all(`SELECT * FROM runs WHERE channel_id=? ORDER BY created_at DESC LIMIT 10`, channel.id);
   const briefs = ctx.all(`SELECT * FROM briefs WHERE channel_id=? ORDER BY created_at DESC LIMIT 10`, channel.id);
   const schedule = JSON.parse(channel.schedule_json || "{}");
   const dayNames = [["mon", "周一"], ["tue", "周二"], ["wed", "周三"], ["thu", "周四"], ["fri", "周五"], ["sat", "周六"], ["sun", "周日"]];
   const busy = runs.some(r => ["queued", "collecting", "writing"].includes(r.state));
+  const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
+  const selectable = allConnectors.filter(row => !row.removed);
 
   const scheduleText = dayNames
     .filter(([k]) => Array.isArray(schedule[k]) && schedule[k].length)
     .map(([k, label]) => `${label} ${schedule[k].join(" / ")}`)
     .join("，") || "未设置时间表";
+
+  const editModalId = channelModalId(channel.id);
 
   const body = `
     ${flashes(ok, bad)}
@@ -210,7 +334,7 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "" } = {}) {
           ${
             briefs.length
               ? `<div class="rows">${briefs.map(b => `<div class="row">
-                  <div class="t"><b>${esc(b.title)}</b><small>${fmtTime(b.created_at)}</small></div>
+                  <div class="t"><b class="truncate" title="${esc(b.title)}">${esc(b.title)}</b><small>${fmtTime(b.created_at)}</small></div>
                   <a class="btn sm" href="/admin/briefs/${esc(b.id)}">阅读</a>
                 </div>`).join("")}</div>`
               : emptyBlock("还没有日报")
@@ -220,52 +344,43 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "" } = {}) {
 
       <div class="stack">
         <section class="card">
-          <div class="card-head"><h2>配置</h2></div>
+          <div class="card-head"><h2>配置</h2><button type="button" class="btn sm" data-modal-open="${esc(editModalId)}"${busy ? " disabled" : ""}>编辑</button></div>
           <div class="card-body">
             <dl class="kv">
               <dt>频道 ID</dt><dd>${shortId(channel.id, 12)}</dd>
-              <dt>类型</dt><dd><span class="pill">${esc(channel.kind)}</span></dd>
+              <dt>类型</dt><dd><span class="pill">${esc(CHANNEL_KIND_LABEL[channel.kind] || channel.kind)}</span></dd>
               <dt>状态</dt><dd>${enabledBadge(channel.enabled)}</dd>
               <dt>时间表</dt><dd>${esc(scheduleText)}</dd>
-              <dt>时区</dt><dd>Asia/Shanghai</dd>
-              <dt>连接器</dt><dd>${[...enabledIds].length ? [...enabledIds].map(id => `<span class="pill">${esc(connectors.find(c => c.id === id)?.name || id.slice(0, 8))}</span>`).join(" ") : "未启用"}</dd>
+              <dt>时区</dt><dd>${esc(ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai")}</dd>
+              <dt>连接器</dt><dd>${[...enabledIds].length ? [...enabledIds].map(id => {
+                  const row = allConnectors.find(c => c.id === id);
+                  if (!row) return `<span class="pill">${esc(id.slice(0, 8))}（未知）</span>`;
+                  return row.removed
+                    ? `<span class="badge warn">${esc(row.name)} · 已从代码移除</span>`
+                    : `<span class="pill">${esc(row.name)}</span>`;
+                }).join(" ") : "未启用"}</dd>
               <dt>创建</dt><dd>${fmtTime(channel.created_at)}</dd>
             </dl>
             <div class="form-actions" style="margin-top:16px;justify-content:flex-start">
               <form method="post" action="/admin/channels/${esc(channel.id)}/run"><button class="btn accent sm" ${busy ? "disabled" : ""}>立即运行一期</button></form>
             </div>
+            ${busy ? `<div class="note" style="margin-top:12px">运行进行中，频道暂时不可编辑。</div>` : ""}
           </div>
         </section>
 
         <section class="card">
           <div class="card-head"><h2>提示词与口吻</h2></div>
           <div class="card-body">
-            <div class="field"><label>提示词</label><textarea class="inp" name="prompt" form="ch-edit">${esc(channel.prompt)}</textarea></div>
-            <div class="field" style="margin-top:12px"><label>口吻</label><input class="inp" name="tone" form="ch-edit" value="${esc(channel.tone)}"></div>
-            <form id="ch-edit" method="post" action="/admin/channels/${esc(channel.id)}/edit" class="form" style="margin-top:12px">
-              <div class="field-row">
-                <div class="field"><label for="ch-ename">名称</label><input class="inp" id="ch-ename" name="name" value="${esc(channel.name)}"></div>
-                <div class="field"><label for="ch-eenabled">启用</label><select class="inp" id="ch-eenabled" name="enabled"><option value="1"${channel.enabled ? " selected" : ""}>启用</option><option value="0"${channel.enabled ? "" : " selected"}>停用</option></select></div>
-              </div>
-              <div class="field"><label>连接器</label>
-                <div style="display:grid;gap:6px">
-                  ${connectors.length
-                    ? connectors.map(c => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;font-size:13px"><input type="checkbox" name="connectorIds" value="${esc(c.id)}"${enabledIds.has(c.id) ? " checked" : ""}> ${esc(c.name)} <span class="pill">${esc(c.kind)}</span></label>`).join("")
-                    : `<span class="hint">还没有连接器</span>`}
-                </div>
-              </div>
-              <div class="field"><label>采集时间（Asia/Shanghai，逗号分隔 HH:MM）</label>
-                <div style="display:grid;gap:6px">
-                  ${dayNames.map(([k, label]) => `<div style="display:flex;gap:8px;align-items:center"><span style="width:38px;font-size:12px;color:var(--muted)">${label}</span><input class="inp" name="sched_${k}" placeholder="08:00" value="${esc((schedule[k] || []).join(","))}"></div>`).join("")}
-                </div>
-              </div>
-              <button class="btn primary block" ${busy ? "disabled" : ""}>保存修改</button>
-              ${busy ? `<div class="note">运行进行中，频道暂时不可编辑（409）。</div>` : ""}
-            </form>
+            <dl class="kv">
+              <dt>提示词</dt><dd style="white-space:pre-wrap">${esc(channel.prompt)}</dd>
+              <dt>口吻</dt><dd>${esc(channel.tone || "—")}</dd>
+            </dl>
           </div>
         </section>
       </div>
-    </div>`;
+    </div>
+
+    ${channelEditorModal({ id: editModalId, users, connectors: selectable, channel, timeZone: currentTimeZone(ctx), draft: draft?.modalId === editModalId ? draft.values : null })}`;
 
   return pageShell(ctx, {
     active: "channels",
@@ -273,351 +388,14 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "" } = {}) {
     eyebrow: "频道详情",
     description: channel.prompt.slice(0, 130),
     crumbs: `<a href="/admin/channels">频道</a> <span>/</span> <span>${esc(channel.name)}</span>`,
-    body,
-  });
-}
-
-/* ------------------------------------------------------------------ briefs */
-
-export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
-  const rows = ctx.all(`SELECT b.*, c.name AS channel_name FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC`);
-  const body = `
-    ${flashes(ok, bad)}
-    <section class="card">
-      <div class="card-head"><h2>全部日报</h2><span class="meta">${rows.length} 份</span></div>
-      ${
-        dataTable({
-          columns: [
-            { label: "标题", cell: b => `<a class="cell-link" href="/admin/briefs/${esc(b.id)}">${esc(b.title)}</a>` },
-            { label: "频道", cell: b => `<a href="/admin/channels/${esc(b.channel_id)}">${esc(b.channel_name)}</a>` },
-            { label: "条目", cell: b => {
-                const sections = JSON.parse(b.sections_json || "[]");
-                const items = sections.reduce((n, s) => n + (s.items?.length || 0), 0);
-                return `${sections.length} 节 / ${items} 条`;
-              } },
-            { label: "发布", cls: "nowrap", cell: b => fmtTime(b.created_at) },
-            { label: "操作", cell: b => `<a class="btn sm quiet" href="/admin/briefs/${esc(b.id)}">阅读</a>` },
-          ],
-          rows,
-          empty: emptyBlock("还没有日报", "完成一次成功运行后会出现。"),
-        })
-      }
-    </section>`;
-  return pageShell(ctx, {
-    active: "briefs",
-    title: "日报",
-    eyebrow: "Content",
-    description: "每一期日报都引用当时的素材原文，可追溯、可重读。",
-    body,
-  });
-}
-
-export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
-  const channel = ctx.get("SELECT * FROM channels WHERE id=?", brief.channel_id);
-  const run = ctx.get("SELECT * FROM runs WHERE id=?", brief.run_id);
-  const sections = JSON.parse(brief.sections_json || "[]");
-  const itemIds = [...new Set(sections.flatMap(s => (s.items || []).flatMap(i => i.itemIds || [])))];
-  const items = itemIds.length
-    ? ctx.all(`SELECT * FROM items WHERE id IN (${itemIds.map(() => "?").join(",")})`, ...itemIds)
-    : [];
-  const itemMap = new Map(items.map(i => [i.id, i]));
-
-  const body = `
-    ${flashes(ok, bad)}
-    <div class="cols-main">
-      <section class="card">
-        <div class="card-head"><h2>正文</h2><span class="meta">${sections.length} 节</span></div>
-        <div class="card-body">
-          <div class="section-list">
-            ${sections.map((s, si) => `<div class="sec">
-              <div class="sec-head">${esc(s.title || `第 ${si + 1} 节`)}</div>
-              ${(s.items || []).map(it => `<div class="sec-item">
-                <h4>${esc(it.title || "未命名条目")}</h4>
-                <p>${esc(it.summary || "")}</p>
-                ${(it.itemIds || []).length ? `<div class="ids">${it.itemIds.map(id => `<a class="pill" href="#item-${esc(id)}">${esc(id.slice(0, 12))}…</a>`).join("")}</div>` : ""}
-              </div>`).join("") || `<div class="sec-item"><p class="mono">本节没有条目</p></div>`}
-            </div>`).join("") || emptyBlock("这一期没有结构化分节")}
-          </div>
-        </div>
-      </section>
-
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>元信息</h2></div>
-          <div class="card-body">
-            <dl class="kv">
-              <dt>日报 ID</dt><dd>${shortId(brief.id, 14)}</dd>
-              <dt>频道</dt><dd><a href="/admin/channels/${esc(brief.channel_id)}">${esc(channel?.name || "—")}</a></dd>
-              <dt>运行</dt><dd><a href="/admin/runs/${esc(brief.run_id)}">${shortId(brief.run_id, 12)}</a></dd>
-              <dt>发布</dt><dd>${fmtTime(brief.created_at)}</dd>
-              <dt>素材</dt><dd>${itemIds.length} 条引用</dd>
-            </dl>
-            ${brief.memory_summary ? `<div class="note" style="margin-top:14px">${esc(brief.memory_summary)}</div>` : ""}
-            <div class="form-actions" style="justify-content:flex-start;margin-top:14px">
-              <form method="post" action="/admin/briefs/${esc(brief.id)}/regenerate"><button class="btn sm">重新生成一期</button></form>
-            </div>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2>引用素材</h2><span class="meta">${items.length} 条</span></div>
-          ${items.length ? `<div class="rows">${items.map(i => `<div class="row" id="item-${esc(i.id)}">
-              <div class="t"><b>${esc(i.title)}</b><small>${esc(i.url)}</small></div>
-              <span class="pill">${esc(i.connector_id.slice(0, 8))}</span>
-            </div>`).join("")}</div>` : emptyBlock("没有引用素材")}
-        </section>
-      </div>
-    </div>`;
-
-  return pageShell(ctx, {
-    active: "briefs",
-    title: brief.title,
-    eyebrow: "日报详情",
-    description: `${channel?.name || ""} · ${fmtTime(brief.created_at)}`,
-    crumbs: `<a href="/admin/briefs">日报</a> <span>/</span> <span>${esc(brief.title)}</span>`,
-    body,
-  });
-}
-
-/* -------------------------------------------------------------------- runs */
-
-export function runsPage(ctx, { query = {} } = {}) {
-  const state = query.state || "";
-  const rows = ctx.all(
-    `SELECT r.*, c.name AS channel_name FROM runs r JOIN channels c ON c.id=r.channel_id
-      ${state ? "WHERE r.state=?" : ""} ORDER BY r.created_at DESC`,
-    ...(state ? [state] : [])
-  );
-  const page = pager({ items: rows, nextCursor: null }, "/admin/runs", state ? { state } : {});
-  const states = ["", "queued", "collecting", "writing", "published", "failed", "missed"];
-  const body = `
-    <div class="searchbar">
-      ${states.map(s => `<a class="btn sm${s === state ? " primary" : ""}" href="/admin/runs${s ? `?state=${s}` : ""}">${s ? esc(s) : "全部"}</a>`).join("")}
-    </div>
-    <section class="card">
-      <div class="card-head"><h2>运行记录</h2><span class="meta">${rows.length} 条</span></div>
-      ${
-        dataTable({
-          columns: [
-            { label: "状态", cell: r => stateBadge(r.state) },
-            { label: "频道", cell: r => `<a class="cell-link" href="/admin/channels/${esc(r.channel_id)}">${esc(r.channel_name)}</a>` },
-            { label: "触发", cell: r => `<span class="pill">${esc(r.trigger)}</span>` },
-            { label: "开始", cls: "nowrap", cell: r => fmtTime(r.started_at) },
-            { label: "结束", cls: "nowrap", cell: r => fmtTime(r.finished_at) },
-            { label: "备注", cls: "mono", optional: true, cell: r => esc(r.missed_reason || "") },
-            { label: "操作", cell: r => `<a class="btn sm quiet" href="/admin/runs/${esc(r.id)}">详情</a>` },
-          ],
-          rows,
-          empty: emptyBlock("没有匹配的运行记录"),
-        }) + page
-      }
-    </section>`;
-  return pageShell(ctx, {
-    active: "runs",
-    title: "运行记录",
-    eyebrow: "Runtime",
-    description: "每次调度、手动触发或重跑都会留下一条运行记录。",
-    body,
-  });
-}
-
-export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
-  const channel = ctx.get("SELECT * FROM channels WHERE id=?", run.channel_id);
-  const items = ctx.all("SELECT * FROM items WHERE run_id=? ORDER BY created_at", run.id);
-  const events = ctx.all("SELECT * FROM events WHERE run_id=? ORDER BY id", run.id);
-  const briefRow = ctx.get("SELECT * FROM briefs WHERE run_id=? ORDER BY created_at DESC LIMIT 1", run.id);
-  const resumable = run.state === "failed" && run.resume_count < 1;
-
-  const body = `
-    ${flashes(ok, bad)}
-    <div class="cols-main">
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>事件流</h2><span class="meta">${events.length} 条</span></div>
-          ${
-            events.length
-              ? `<div class="timeline">${events
-                  .slice()
-                  .reverse()
-                  .map(e => `<div class="tl-item accent"><div class="bar"></div><div>
-                    <div class="what"><b>${esc(e.type)}</b> ${e.payload_json && e.payload_json !== "{}" ? `<span class="mono">${esc(e.payload_json.slice(0, 120))}</span>` : ""}</div>
-                    <div class="when">${fmtTime(e.created_at)}</div>
-                  </div></div>`)
-                  .join("")}</div>`
-              : emptyBlock("没有事件记录")
-          }
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2>采集素材</h2><span class="meta">${items.length} 条原文</span></div>
-          ${
-            items.length
-              ? `<div class="rows">${items
-                  .map(i => `<div class="row">
-                    <div class="t"><b>${esc(i.title)}</b><small>${esc(i.url)}</small></div>
-                    <span class="pill">${esc(i.connector_id.slice(0, 8))}</span>
-                  </div>`)
-                  .join("")}</div>`
-              : emptyBlock("这次运行没有采集到素材", "可能是连接器没有返回内容。")
-          }
-        </section>
-      </div>
-
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>运行信息</h2></div>
-          <div class="card-body">
-            <dl class="kv">
-              <dt>状态</dt><dd>${stateBadge(run.state)}</dd>
-              <dt>频道</dt><dd><a href="/admin/channels/${esc(run.channel_id)}">${esc(channel?.name || "—")}</a></dd>
-              <dt>触发</dt><dd><span class="pill">${esc(run.trigger)}</span></dd>
-              <dt>开始</dt><dd>${fmtTime(run.started_at)}</dd>
-              <dt>结束</dt><dd>${fmtTime(run.finished_at)}</dd>
-              <dt>续跑次数</dt><dd>${run.resume_count}</dd>
-              <dt>原因</dt><dd>${esc(run.missed_reason || "—")}</dd>
-            </dl>
-            ${
-              briefRow
-                ? `<div class="note" style="margin-top:14px">本期日报：<a href="/admin/briefs/${esc(briefRow.id)}">${esc(briefRow.title)}</a></div>`
-                : ""
-            }
-            <div class="form-actions" style="justify-content:flex-start;margin-top:14px">
-              ${resumable ? `<form method="post" action="/admin/runs/${esc(run.id)}/resume"><button class="btn sm">续跑写作</button></form>` : ""}
-              ${["failed", "missed"].includes(run.state) ? `<form method="post" action="/admin/runs/${esc(run.id)}/retry"><button class="btn sm">重跑一次</button></form>` : ""}
-            </div>
-          </div>
-        </section>
-      </div>
-    </div>`;
-
-  return pageShell(ctx, {
-    active: "runs",
-    title: "运行详情",
-    eyebrow: channel?.name || "运行",
-    description: `开始于 ${fmtTime(run.started_at || run.created_at)}`,
-    crumbs: `<a href="/admin/runs">运行记录</a> <span>/</span> <span>${esc(run.id.slice(0, 12))}…</span>`,
-    body,
-  });
-}
-
-/* -------------------------------------------------------------- connectors */
-
-export function connectorsPage(ctx, { ok = "", bad = "" } = {}) {
-  const rows = ctx.all("SELECT * FROM connectors ORDER BY created_at DESC");
-  const body = `
-    ${flashes(ok, bad)}
-    <div class="cols-main">
-      <section class="card">
-        <div class="card-head"><h2>连接器</h2><span class="meta">${rows.length} 个</span></div>
-        ${
-          dataTable({
-            columns: [
-              { label: "名称", cell: c => `<b>${esc(c.name)}</b>` },
-              { label: "类型", cell: c => `<span class="pill">${esc(c.kind)}</span>` },
-              { label: "状态", cell: c => enabledBadge(c.enabled) },
-              { label: "配置", cls: "mono", optional: true, cell: c => {
-                  const cfg = JSON.parse(c.config_json || "{}");
-                  return cfg.url ? esc(cfg.url) : Object.keys(cfg).length ? "已配置（已隐藏）" : "无配置";
-                } },
-              { label: "创建", cls: "nowrap", cell: c => fmtTime(c.created_at, { short: true }) },
-            ],
-            rows,
-            empty: emptyBlock("还没有连接器", "RSS / GitHub / HN 是最常用的三种。"),
-          })
-        }
-      </section>
-
-      <section class="card">
-        <div class="card-head"><h2>新建连接器</h2></div>
-        <div class="card-pad">
-          <form method="post" action="/admin/connectors" class="form">
-            <div class="field"><label for="cn-name">名称</label><input class="inp" id="cn-name" name="name" required placeholder="HN 首页"></div>
-            <div class="field"><label for="cn-kind">类型</label><select class="inp" id="cn-kind" name="kind"><option value="rss">RSS / Atom</option><option value="hn">Hacker News</option><option value="github">GitHub</option></select></div>
-            <div class="field"><label for="cn-url">Feed URL</label><input class="inp" id="cn-url" name="url" type="url" placeholder="https://hnrss.org/frontpage"><span class="hint">留空则使用该类型的默认地址。</span></div>
-            <button class="btn primary block">添加连接器</button>
-          </form>
-        </div>
-      </section>
-    </div>`;
-  return pageShell(ctx, {
-    active: "connectors",
-    title: "连接器",
-    eyebrow: "Infrastructure",
-    description: "连接器是一份凭证加一份用法说明；频道启用它只是表示允许从这里取信息。",
-    body,
-  });
-}
-
-/* --------------------------------------------------------------- providers */
-
-export function providersPage(ctx, { ok = "", bad = "" } = {}) {
-  const rows = ctx.all("SELECT * FROM model_providers ORDER BY created_at DESC");
-  const envReady = Boolean(process.env.LLM_BASE_URL && process.env.LLM_API_KEY);
-  const protocol = process.env.LLM_PROTOCOL === "anthropic" ? "anthropic" : "openai-compatible";
-  const model = process.env.LLM_MODEL || "—";
-  const body = `
-    ${flashes(ok, bad)}
-    <div class="cols-main">
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>运行环境模型</h2><span class="meta">来自 systemd 环境</span></div>
-          <div class="card-body">
-            <dl class="kv">
-              <dt>状态</dt><dd>${envReady ? `<span class="badge ok">已配置</span>` : `<span class="badge warn">未配置</span>`}</dd>
-              <dt>协议</dt><dd><span class="pill">${esc(protocol)}</span></dd>
-              <dt>模型</dt><dd class="mono">${esc(model)}</dd>
-              <dt>API Key</dt><dd>${envReady ? "•••••••• 已隐藏" : "—"}</dd>
-            </dl>
-            <div class="note" style="margin-top:14px">生产模型直接从服务环境读取；后台不保存、不回显、不落库 API Key。</div>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2>已登记 Provider</h2><span class="meta">${rows.length} 个</span></div>
-          ${
-            dataTable({
-              columns: [
-                { label: "名称", cell: p => `<b>${esc(p.name)}</b>` },
-                { label: "协议", cell: p => `<span class="pill">${esc(p.kind)}</span>` },
-                { label: "配置", cls: "mono", optional: true, cell: p => {
-                    const cfg = JSON.parse(p.config_json || "{}");
-                    const safe = Object.fromEntries(Object.entries(cfg).filter(([k]) => !/key|token|secret|password/i.test(k)));
-                    return Object.keys(safe).length ? esc(JSON.stringify(safe)) : "—";
-                  } },
-                { label: "状态", cell: p => enabledBadge(p.enabled) },
-              ],
-              rows,
-              empty: emptyBlock("还没有登记 Provider", "运行环境已配置时不会影响生产写作。"),
-            })
-          }
-        </section>
-      </div>
-
-      <section class="card">
-        <div class="card-head"><h2>登记 Provider</h2></div>
-        <div class="card-pad">
-          <form method="post" action="/admin/providers" class="form">
-            <div class="field"><label for="pv-name">名称</label><input class="inp" id="pv-name" name="name" required placeholder="CommandCode"></div>
-            <div class="field"><label for="pv-kind">协议</label><select class="inp" id="pv-kind" name="kind"><option>openai-compatible</option><option>anthropic</option></select></div>
-            <div class="field"><label for="pv-url">Base URL</label><input class="inp" id="pv-url" name="baseUrl" type="url" placeholder="https://provider.example/v1"></div>
-            <div class="note">不要在后台填写 API Key；生产 Key 由服务环境注入。</div>
-            <button class="btn primary block">保存</button>
-          </form>
-        </div>
-      </section>
-    </div>`;
-  return pageShell(ctx, {
-    active: "providers",
-    title: "模型",
-    eyebrow: "Infrastructure",
-    description: "生产写作使用服务环境中的模型凭证；此页只做登记与状态核对。",
+    reopen: ctx.reopen || null,
     body,
   });
 }
 
 /* ------------------------------------------------------------------ users */
 
-export function usersPage(ctx, { ok = "", bad = "", created = null } = {}) {
+export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null } = {}) {
   const rows = ctx.all(`SELECT u.id, u.name, u.created_at, u.last_login_at, (u.password_hash IS NOT NULL) AS has_password, (SELECT count(*) FROM channels c WHERE c.user_id=u.id) AS channel_count FROM users u ORDER BY u.created_at DESC`);
   const body = `
     ${flashes(ok, bad)}
@@ -626,21 +404,21 @@ export function usersPage(ctx, { ok = "", bad = "", created = null } = {}) {
         ? `<section class="card" style="margin-bottom:16px;border-color:#cfe6da">
             <div class="card-head" style="background:var(--ok-soft);border-color:#cfe6da"><h2>新用户已创建 · Token 只显示一次</h2></div>
             <div class="card-pad">
-              <dl class="kv"><dt>用户</dt><dd>${esc(created.name)}</dd><dt>Token</dt><dd class="mono" style="word-break:break-all">${esc(created.token)}</dd></dl>
-              <div class="note" style="margin-top:12px">请立刻复制并通过安全渠道交给使用者；关闭页面后无法再次查看。</div>
+              <dl class="kv"><dt>用户</dt><dd>${esc(created.name)}</dd></dl>
+              <div class="note" style="margin-top:12px">手机端用同一套账号密码登录 <code>POST /api/v1/login</code> 换取会话凭证，无需另外分发 Token。密码已用 bcrypt 哈希保存，创建后无法查看。</div>
             </div>
           </section>`
         : ""
     }
-    <div class="cols-main">
+    <div class="stack">
       <section class="card">
         <div class="card-head"><h2>用户</h2><span class="meta">${rows.length} 个</span></div>
         ${dataTable({
           columns: [
-            { label: "用户", cell: u => `<span style="display:flex;align-items:center;gap:8px"><span class="avatar">${initials(u.name)}</span><b>${esc(u.name)}</b></span>` },
+            { label: "用户", cell: u => `<span class="cell-id"><span class="avatar">${initials(u.name)}</span><b title="${esc(u.name)}">${esc(u.name)}</b></span>` },
             { label: "后台登录", cell: u => (u.has_password ? `<span class="badge ok">已设置密码</span>` : `<span class="badge neutral">未设密码</span>`) },
             { label: "最近登录", cls: "nowrap", optional: true, cell: u => (u.last_login_at ? fmtTime(u.last_login_at) : "—") },
-            { label: "频道", cell: u => String(u.channel_count) },
+            { label: "频道", cls: "num", cell: u => String(u.channel_count) },
             { label: "注册", cls: "nowrap", cell: u => fmtTime(u.created_at, { short: true }) },
           ],
           rows,
@@ -648,28 +426,24 @@ export function usersPage(ctx, { ok = "", bad = "", created = null } = {}) {
         })}
       </section>
 
-      <section class="card">
-        <div class="card-head"><h2>创建用户</h2></div>
-        <div class="card-pad">
-          <form method="post" action="/admin/users" class="form">
-            <div class="field"><label for="u-name">用户名</label><input class="inp" id="u-name" name="name" required placeholder="例如：admin"></div>
-            <div class="field"><label for="u-pass">初始密码</label><input class="inp" id="u-pass" name="password" type="password" minlength="8" required autocomplete="new-password" placeholder="至少 8 位"><span class="hint">密码以 bcrypt 哈希保存，创建后无法查看。</span></div>
-            <div class="note">只有设置了密码的用户才能登录管理后台。</div>
-            <button class="btn primary block">创建账号</button>
-          </form>
-        </div>
-      </section>
+      ${modal({
+        id: "modal-user",
+        title: "创建用户",
+        submitLabel: "创建账号",
+        formAction: "/admin/users",
+        body: `<div class="field"><label for="u-name">用户名</label><input class="inp" id="u-name" name="name" required placeholder="例如：admin" value="${esc(draft?.values?.name || "")}"></div>
+          <div class="field"><label for="u-pass">初始密码</label><input class="inp" id="u-pass" name="password" type="password" minlength="8" required autocomplete="new-password" placeholder="至少 8 位"><span class="hint">密码以 bcrypt 哈希保存，创建后无法查看。</span></div>
+          <div class="note">只有设置了密码的用户才能登录管理后台。</div>`,
+      })}
 
-      <section class="card">
-        <div class="card-head"><h2>重置密码</h2></div>
-        <div class="card-pad">
-          <form method="post" action="/admin/users/password" class="form">
-            <div class="field"><label for="rp-name">用户名</label><input class="inp" id="rp-name" name="name" required placeholder="已存在的用户名"></div>
-            <div class="field"><label for="rp-pass">新密码</label><input class="inp" id="rp-pass" name="password" type="password" minlength="8" required autocomplete="new-password" placeholder="至少 8 位"></div>
-            <button class="btn block">重置密码</button>
-          </form>
-        </div>
-      </section>
+      ${modal({
+        id: "modal-reset-password",
+        title: "重置密码",
+        submitLabel: "重置密码",
+        formAction: "/admin/users/password",
+        body: `<div class="field"><label for="rp-name">用户名</label><input class="inp" id="rp-name" name="name" required placeholder="已存在的用户名" value="${esc(draft?.modalId === "modal-reset-password" ? (draft.values?.name || "") : "")}"></div>
+          <div class="field"><label for="rp-pass">新密码</label><input class="inp" id="rp-pass" name="password" type="password" minlength="8" required autocomplete="new-password" placeholder="至少 8 位"></div>`,
+      })}
     </div>`;
   return pageShell(ctx, {
     active: "users",
@@ -677,6 +451,8 @@ export function usersPage(ctx, { ok = "", bad = "", created = null } = {}) {
     eyebrow: "Governance",
     description: "每个用户拥有独立的频道与 Bearer Token。",
     body,
+    actions: `${modalButton({ id: "modal-user", label: "创建用户" })}${modalButton({ id: "modal-reset-password", label: "重置密码", variant: "btn" })}`,
+    reopen: ctx.reopen || null,
   });
 }
 
@@ -686,7 +462,7 @@ export function presetsPage(ctx, { ok = "", bad = "" } = {}) {
   const rows = ctx.all("SELECT * FROM presets ORDER BY created_at DESC");
   const body = `
     ${flashes(ok, bad)}
-    <div class="cols-main">
+    <div class="stack">
       <section class="card">
         <div class="card-head"><h2>预设模板</h2><span class="meta">${rows.length} 个</span></div>
         ${
@@ -699,23 +475,22 @@ export function presetsPage(ctx, { ok = "", bad = "" } = {}) {
         }
       </section>
 
-      <section class="card">
-        <div class="card-head"><h2>新建预设</h2></div>
-        <div class="card-pad">
-          <form method="post" action="/admin/presets" class="form">
-            <div class="field"><label for="ps-name">名称</label><input class="inp" id="ps-name" name="name" required placeholder="AI 前沿"></div>
-            <div class="field"><label for="ps-tone">口吻</label><input class="inp" id="ps-tone" name="tone" placeholder="冷静、具体、不吹不黑"></div>
-            <div class="field"><label for="ps-prompt">提示词</label><textarea class="inp" id="ps-prompt" name="prompt" required placeholder="追踪过去 24 小时内…"></textarea></div>
-            <button class="btn primary block">保存预设</button>
-          </form>
-        </div>
-      </section>
+      ${modal({
+        id: "modal-preset",
+        title: "新建预设",
+        submitLabel: "保存预设",
+        formAction: "/admin/presets",
+        body: `<div class="field"><label for="ps-name">名称</label><input class="inp" id="ps-name" name="name" required placeholder="AI 前沿"></div>
+          <div class="field"><label for="ps-tone">口吻</label><input class="inp" id="ps-tone" name="tone" placeholder="冷静、具体、不吹不黑"></div>
+          <div class="field"><label for="ps-prompt">提示词</label><textarea class="inp" id="ps-prompt" name="prompt" required placeholder="追踪过去 24 小时内…"></textarea></div>`,
+      })}
     </div>`;
   return pageShell(ctx, {
     active: "presets",
     title: "预设模板",
     eyebrow: "Content",
     description: "用户实例化预设时会一次性拷贝，之后各改各的。",
+    actions: modalButton({ id: "modal-preset", label: "新建预设" }),
     body,
   });
 }
@@ -794,9 +569,10 @@ export function settingsPage(ctx, { ok = "", bad = "" } = {}) {
   };
   const maxTotal = get("maxTotal", 8);
   const maxCollectors = get("maxCollectors", 4);
+  const timeZone = ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai";
   const body = `
     ${flashes(ok, bad)}
-    <div class="cols-main">
+    <div class="cols-2">
       <section class="card">
         <div class="card-head"><h2>并发与运行配置</h2></div>
         <div class="card-pad">
@@ -805,7 +581,12 @@ export function settingsPage(ctx, { ok = "", bad = "" } = {}) {
               <div class="field"><label for="st-total">Agent 总并发</label><input class="inp" id="st-total" name="maxTotal" type="number" min="1" max="64" value="${maxTotal}"><span class="hint">采集 + 生成 + Ask 的 agent 总数上限。</span></div>
               <div class="field"><label for="st-col">采集并发</label><input class="inp" id="st-col" name="maxCollectors" type="number" min="1" max="32" value="${maxCollectors}"><span class="hint">同时运行的采集子 agent 上限。</span></div>
             </div>
-            <div class="note">保存在数据库中，服务重启后生效；不会中断正在进行的运行。</div>
+            <div class="field">
+              <label for="st-tz">时区</label>
+              <input class="inp" id="st-tz" name="timeZone" value="${esc(timeZone)}" placeholder="Asia/Shanghai">
+              <span class="hint">IANA 时区名；决定采集时间表里的 HH:MM 按哪个时区解释。保存后调度下一轮即生效，无需重启。</span>
+            </div>
+            <div class="note">并发上限保存在数据库中，服务重启后生效；时区即时生效。都不会中断正在进行的运行。</div>
             <button class="btn primary">保存配置</button>
           </form>
         </div>
@@ -816,7 +597,7 @@ export function settingsPage(ctx, { ok = "", bad = "" } = {}) {
         <div class="card-body">
           <dl class="kv">
             <dt>Node</dt><dd class="mono">${esc(process.version)}</dd>
-            <dt>时区</dt><dd>Asia/Shanghai</dd>
+            <dt>时区</dt><dd>${esc(ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai")}</dd>
             <dt>模型协议</dt><dd><span class="pill">${esc(process.env.LLM_PROTOCOL === "anthropic" ? "anthropic" : "openai-compatible")}</span></dd>
             <dt>模型</dt><dd class="mono">${esc(process.env.LLM_MODEL || "—")}</dd>
             <dt>数据库</dt><dd class="mono">${esc(process.env.DB_PATH || "data/reach-news.sqlite")}</dd>
@@ -832,3 +613,537 @@ export function settingsPage(ctx, { ok = "", bad = "" } = {}) {
     body,
   });
 }
+
+export function connectorsPage(ctx, { ok = "", bad = "" } = {}) {
+  const rows = ctx.all("SELECT * FROM connectors ORDER BY removed, name");
+  const removed = rows.filter(row => row.removed);
+  const active = rows.filter(row => !row.removed);
+  const catalog = connectorCatalog();
+  const channelsOf = row => connectorChannels(ctx.db, row.id);
+
+  const body = `
+    ${flashes(ok, bad)}
+    <section class="card">
+      <div class="card-head"><h2>连接器</h2><span class="meta">${active.length} 个</span></div>
+      <div class="card-body">
+        <div class="note">连接器的种类与实例由代码声明，后台只能启用或禁用。新增、删除或修改定义请改代码后重启服务。</div>
+      </div>
+      ${
+        dataTable({
+          columns: [
+            { label: "名称", cell: c => `<b class="truncate" title="${esc(c.name)}">${esc(c.name)}</b>` },
+            { label: "类型", cell: c => {
+                const kind = catalog[c.kind];
+                return `<span class="pill">${esc(kind?.label || c.kind)}</span>`;
+              } },
+            { label: "状态", cell: c => enabledBadge(c.enabled) },
+            { label: "定义", cls: "mono", optional: true, cell: c => {
+                const cfg = JSON.parse(c.config_json || "{}");
+                return cfg.url ? esc(cfg.url) : Object.keys(cfg).length ? "已配置（只读）" : "无配置";
+              } },
+            { label: "被引用", optional: true, cell: c => {
+                const uses = channelsOf(c);
+                return uses.length ? uses.map(ch => `<span class="pill">${esc(ch.name)}</span>`).join(" ") : `<span class="meta">未被引用</span>`;
+              } },
+            { label: "操作", cls: "nowrap", cell: c => `
+                <form method="post" action="/admin/connectors/${esc(c.id)}/toggle" style="display:inline">
+                  <button class="btn sm${c.enabled ? "" : " primary"}">${c.enabled ? "停用" : "启用"}</button>
+                </form>` },
+          ],
+          rows: active,
+          empty: emptyBlock("代码里还没有声明任何连接器", "在 src/connector-catalog.mjs 中添加实例后重启服务。"),
+        })
+      }
+    </section>
+
+    ${
+      removed.length
+        ? `<section class="card">
+            <div class="card-head"><h2>已从代码移除</h2><span class="meta">${removed.length} 个</span></div>
+            <div class="card-body"><div class="note">这些连接器已不在代码清单里，记录只为保留引用关系，不能启用。仍被频道引用的条目需要改频道或恢复代码定义。</div></div>
+            ${
+              dataTable({
+                columns: [
+                  { label: "名称", cell: c => `<b>${esc(c.name)}</b>` },
+                  { label: "类型", cell: c => `<span class="pill">${esc(c.kind)}</span>` },
+                  { label: "状态", cell: () => `<span class="badge warn">已移除</span>` },
+                  { label: "被引用", optional: true, cell: c => {
+                      const uses = channelsOf(c);
+                      return uses.length ? uses.map(ch => `<span class="pill">${esc(ch.name)}</span>`).join(" ") : `<span class="meta">未被引用，可安全清理</span>`;
+                    } },
+                ],
+                rows: removed,
+                empty: "",
+              })
+            }
+          </section>`
+        : ""
+    }
+
+    <section class="card">
+      <div class="card-head"><h2>可用类型</h2><span class="meta">${Object.keys(catalog).length} 种</span></div>
+      <div class="card-body">
+        <dl class="kv">
+          ${Object.entries(catalog).map(([kind, meta]) => `<dt>${esc(meta.label)}</dt><dd><span class="pill">${esc(kind)}</span> ${esc(meta.description)}</dd>`).join("")}
+        </dl>
+      </div>
+    </section>`;
+  return pageShell(ctx, {
+    active: "connectors",
+    title: "连接器",
+    eyebrow: "Infrastructure",
+    description: "连接器的种类与实例由代码声明；频道启用它只是表示允许从这里取信息，管理员只负责启停。",
+    body,
+  });
+}
+
+/* --------------------------------------------------------------- providers */
+
+
+export function providersPage(ctx, { ok = "", bad = "", draft = null } = {}) {
+  const rows = ctx.all("SELECT * FROM model_providers ORDER BY created_at DESC");
+  const envReady = Boolean(process.env.LLM_BASE_URL && process.env.LLM_API_KEY);
+  const protocol = process.env.LLM_PROTOCOL === "anthropic" ? "anthropic" : "openai-compatible";
+  const model = process.env.LLM_MODEL || "—";
+  const body = `
+    ${flashes(ok, bad)}
+    <div class="stack">
+      <section class="card">
+        <div class="card-head"><h2>运行环境模型</h2><span class="meta">来自 systemd 环境</span></div>
+        <div class="card-body">
+          <dl class="kv">
+            <dt>状态</dt><dd>${envReady ? `<span class="badge ok">已配置</span>` : `<span class="badge warn">未配置</span>`}</dd>
+            <dt>协议</dt><dd><span class="pill">${esc(protocol)}</span></dd>
+            <dt>模型</dt><dd class="mono">${esc(model)}</dd>
+            <dt>API Key</dt><dd>${envReady ? "•••••••• 已隐藏" : "—"}</dd>
+          </dl>
+          <div class="note" style="margin-top:16px">生产模型直接从服务环境读取；后台不保存、不回显、不落库 API Key。</div>
+        </div>
+      </section>
+
+      <section class="card">
+          <div class="card-head"><h2>已登记 Provider</h2><span class="meta">${rows.length} 个</span></div>
+          ${
+            dataTable({
+              columns: [
+                { label: "名称", cell: p => `<b class="truncate" title="${esc(p.name)}">${esc(p.name)}</b>` },
+                { label: "协议", cell: p => `<span class="pill">${esc(p.kind)}</span>` },
+                { label: "配置", cls: "mono", optional: true, cell: p => {
+                    const cfg = JSON.parse(p.config_json || "{}");
+                    const safe = Object.fromEntries(Object.entries(cfg).filter(([k]) => !/key|token|secret|password/i.test(k)));
+                    return Object.keys(safe).length ? esc(JSON.stringify(safe)) : "—";
+                  } },
+                { label: "状态", cell: p => enabledBadge(p.enabled) },
+              ],
+              rows,
+              empty: emptyBlock("还没有登记 Provider", "运行环境已配置时不会影响生产写作。"),
+            })
+          }
+      </section>
+
+      ${modal({
+        id: "modal-provider",
+        title: "登记 Provider",
+        submitLabel: "保存",
+        formAction: "/admin/providers",
+        body: `<div class="field"><label for="pv-name">名称</label><input class="inp" id="pv-name" name="name" required placeholder="CommandCode" value="${esc(draft?.modalId === "modal-provider" ? (draft.values?.name || "") : "")}"></div>
+          <div class="field"><label for="pv-kind">协议</label><select class="inp" id="pv-kind" name="kind"><option>openai-compatible</option><option>anthropic</option></select></div>
+          <div class="field"><label for="pv-url">Base URL</label><input class="inp" id="pv-url" name="baseUrl" type="url" placeholder="https://provider.example/v1" value="${esc(draft?.modalId === "modal-provider" ? (draft.values?.baseUrl || "") : "")}"></div>
+          <div class="note">不要在后台填写 API Key；生产 Key 由服务环境注入。</div>`,
+      })}
+    </div>`;
+  return pageShell(ctx, {
+    active: "providers",
+    title: "模型",
+    eyebrow: "Infrastructure",
+    description: "生产写作使用服务环境中的模型凭证；此页只做登记与状态核对。",
+    actions: modalButton({ id: "modal-provider", label: "登记 Provider" }),
+    reopen: ctx.reopen || null,
+    body,
+  });
+}
+
+/* ------------------------------------------------------------------ users */
+
+
+export function runsPage(ctx, { query = {} } = {}) {
+  const state = query.state || "";
+  const rows = ctx.all(
+    `SELECT r.*, c.name AS channel_name FROM runs r JOIN channels c ON c.id=r.channel_id
+      ${state ? "WHERE r.state=?" : ""} ORDER BY r.created_at DESC`,
+    ...(state ? [state] : [])
+  );
+  const page = pager({ items: rows, nextCursor: null }, "/admin/runs", state ? { state } : {});
+  const states = ["", "queued", "collecting", "writing", "published", "failed", "missed"];
+  const body = `
+    <div class="searchbar">
+      ${states.map(s => `<a class="btn sm${s === state ? " primary" : ""}" href="/admin/runs${s ? `?state=${s}` : ""}">${s ? esc(s) : "全部"}</a>`).join("")}
+    </div>
+    <section class="card">
+      <div class="card-head"><h2>运行记录</h2><span class="meta">${rows.length} 条</span></div>
+      ${
+        dataTable({
+          columns: [
+            { label: "状态", cell: r => stateBadge(r.state) },
+            { label: "频道", cell: r => `<a class="cell-link" href="/admin/channels/${esc(r.channel_id)}">${esc(r.channel_name)}</a>` },
+            { label: "触发", cell: r => `<span class="pill">${esc(r.trigger)}</span>` },
+            { label: "开始", cls: "nowrap", cell: r => fmtTime(r.started_at) },
+            { label: "结束", cls: "nowrap", cell: r => fmtTime(r.finished_at) },
+            { label: "备注", cls: "mono", optional: true, cell: r => esc(r.missed_reason || "") },
+            { label: "操作", cell: r => `<a class="btn sm quiet" href="/admin/runs/${esc(r.id)}">详情</a>` },
+          ],
+          rows,
+          empty: emptyBlock("没有匹配的运行记录"),
+        }) + page
+      }
+    </section>`;
+  return pageShell(ctx, {
+    active: "runs",
+    title: "运行记录",
+    eyebrow: "Runtime",
+    description: "每次调度、手动触发或重跑都会留下一条运行记录。",
+    body,
+  });
+}
+
+
+export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
+  const channel = ctx.get("SELECT * FROM channels WHERE id=?", run.channel_id);
+  const items = ctx.all("SELECT * FROM items WHERE run_id=? ORDER BY created_at", run.id);
+  const events = ctx.all("SELECT * FROM events WHERE run_id=? ORDER BY id", run.id);
+  const briefRow = ctx.get("SELECT * FROM briefs WHERE run_id=? ORDER BY created_at DESC LIMIT 1", run.id);
+  const resumable = run.state === "failed" && run.resume_count < 1;
+  const traces = loadTraces(ctx.db, run.id);
+  const traceCount = traces.all.length;
+
+  const body = `
+    ${flashes(ok, bad)}
+    <div class="cols-main">
+      <div class="stack">
+        <section class="card">
+          <div class="card-head"><h2>Agent 轨迹</h2><span class="meta">${traceCount} 个 agent</span></div>
+          ${traces.roots.length
+              ? `<div class="card-body">${traces.roots.map(node => renderAgentCard(node, run.id)).join("")}</div>`
+              : emptyBlock("这次运行没有 agent 轨迹", "轨迹在执行时写入；旧运行或运行时不可用时不会补造。")}
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>事件流</h2><span class="meta">${events.length} 条</span></div>
+          ${
+            events.length
+              ? `<div class="timeline">${events
+                  .slice()
+                  .reverse()
+                  .map(e => `<div class="tl-item accent"><div class="bar"></div><div>
+                    <div class="what"><b>${esc(e.type)}</b> ${e.payload_json && e.payload_json !== "{}" ? `<span class="mono">${esc(e.payload_json.slice(0, 120))}</span>` : ""}</div>
+                    <div class="when">${fmtTime(e.created_at)}</div>
+                  </div></div>`)
+                  .join("")}</div>`
+              : emptyBlock("没有事件记录")
+          }
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>采集素材</h2><span class="meta">${items.length} 条原文</span></div>
+          ${
+            items.length
+              ? `<div class="rows">${items
+                  .map(i => `<div class="row">
+                    <div class="t"><b>${esc(i.title)}</b><small>${esc(i.url)}</small></div>
+                    <span class="pill">${esc(i.connector_id.slice(0, 8))}</span>
+                  </div>`)
+                  .join("")}</div>`
+              : emptyBlock("这次运行没有采集到素材", "可能是连接器没有返回内容。")
+          }
+        </section>
+      </div>
+
+      <div class="stack">
+        <section class="card">
+          <div class="card-head"><h2>运行信息</h2></div>
+          <div class="card-body">
+            <dl class="kv">
+              <dt>状态</dt><dd>${stateBadge(run.state)}</dd>
+              <dt>频道</dt><dd><a href="/admin/channels/${esc(run.channel_id)}">${esc(channel?.name || "—")}</a></dd>
+              <dt>触发</dt><dd><span class="pill">${esc(run.trigger)}</span></dd>
+              <dt>开始</dt><dd>${fmtTime(run.started_at)}</dd>
+              <dt>结束</dt><dd>${fmtTime(run.finished_at)}</dd>
+              <dt>续跑次数</dt><dd>${run.resume_count}</dd>
+              <dt>原因</dt><dd>${esc(run.missed_reason || "—")}</dd>
+            </dl>
+            ${
+              briefRow
+                ? `<div class="note" style="margin-top:14px">本期日报：<a href="/admin/briefs/${esc(briefRow.id)}">${esc(briefRow.title)}</a></div>`
+                : ""
+            }
+            <div class="form-actions" style="justify-content:flex-start;margin-top:14px">
+              ${resumable ? `<form method="post" action="/admin/runs/${esc(run.id)}/resume"><button class="btn sm">续跑写作</button></form>` : ""}
+              ${["failed", "missed"].includes(run.state) ? `<form method="post" action="/admin/runs/${esc(run.id)}/retry"><button class="btn sm">重跑一次</button></form>` : ""}
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>`;
+
+  return pageShell(ctx, {
+    active: "runs",
+    title: "运行详情",
+    eyebrow: channel?.name || "运行",
+    description: `开始于 ${fmtTime(run.started_at || run.created_at)}`,
+    crumbs: `<a href="/admin/runs">运行记录</a> <span>/</span> <span>${esc(run.id.slice(0, 12))}…</span>`,
+    body,
+  });
+}
+
+/* -------------------------------------------------------------- connectors */
+
+
+export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
+  const rows = ctx.all(`SELECT b.*, c.name AS channel_name FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC`);
+  const body = `
+    ${flashes(ok, bad)}
+    <section class="card">
+      <div class="card-head"><h2>全部日报</h2><span class="meta">${rows.length} 份</span></div>
+      ${
+        dataTable({
+          columns: [
+            { label: "标题", cell: b => `<a class="cell-link" href="/admin/briefs/${esc(b.id)}">${esc(b.title)}</a>` },
+            { label: "频道", cell: b => `<a href="/admin/channels/${esc(b.channel_id)}">${esc(b.channel_name)}</a>` },
+            { label: "条目", cell: b => {
+                const sections = JSON.parse(b.sections_json || "[]");
+                const items = sections.reduce((n, s) => n + (s.items?.length || 0), 0);
+                return `${sections.length} 节 / ${items} 条`;
+              } },
+            { label: "发布", cls: "nowrap", cell: b => fmtTime(b.created_at) },
+            { label: "操作", cell: b => `<a class="btn sm quiet" href="/admin/briefs/${esc(b.id)}">阅读</a>` },
+          ],
+          rows,
+          empty: emptyBlock("还没有日报", "完成一次成功运行后会出现。"),
+        })
+      }
+    </section>`;
+  return pageShell(ctx, {
+    active: "briefs",
+    title: "日报",
+    eyebrow: "Content",
+    description: "每一期日报都引用当时的素材原文，可追溯、可重读。",
+    body,
+  });
+}
+
+
+export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
+  const channel = ctx.get("SELECT * FROM channels WHERE id=?", brief.channel_id);
+  const run = ctx.get("SELECT * FROM runs WHERE id=?", brief.run_id);
+  const sections = JSON.parse(brief.sections_json || "[]");
+  const itemIds = [...new Set(sections.flatMap(s => (s.items || []).flatMap(i => i.itemIds || [])))];
+  const items = itemIds.length
+    ? ctx.all(`SELECT * FROM items WHERE id IN (${itemIds.map(() => "?").join(",")})`, ...itemIds)
+    : [];
+  const itemMap = new Map(items.map(i => [i.id, i]));
+  const connectors = new Map(ctx.all("SELECT id, name, kind FROM connectors").map(row => [row.id, row]));
+  const connectorTitle = section => {
+    if (section.connectorId && connectors.has(section.connectorId)) return connectors.get(section.connectorId).name;
+    return section.title || "未标注来源";
+  };
+
+  const body = `
+    ${flashes(ok, bad)}
+    <div class="cols-main">
+      <section class="card">
+        <div class="card-head"><h2>正文</h2><span class="meta">${sections.length} 个来源连接器</span></div>
+        <div class="card-body">
+          <div class="note" style="margin-bottom:14px">频道本身就是分类，正文按来源连接器分组，列出每个连接器本期采集到的信息。</div>
+          <div class="section-list">
+            ${sections.map(section => {
+              const connector = section.connectorId ? connectors.get(section.connectorId) : null;
+              return `<div class="sec">
+              <div class="sec-head">
+                ${esc(connectorTitle(section))}
+                ${connector ? `<span class="pill">${esc(connector.kind)}</span>` : ""}
+                <span class="meta">${(section.items || []).length} 条</span>
+              </div>
+              ${(section.items || []).map(it => `<div class="sec-item">
+                <h4>${esc(it.title || "未命名条目")}</h4>
+                <p>${esc(it.summary || "")}</p>
+                ${(it.itemIds || []).length ? `<div class="ids">${it.itemIds.map(id => `<a class="pill" href="#item-${esc(id)}">${esc(id.slice(0, 12))}…</a>`).join("")}</div>` : ""}
+              </div>`).join("") || `<div class="sec-item"><p class="mono">这个连接器本期没有条目</p></div>`}
+            </div>`;
+            }).join("") || emptyBlock("这一期没有结构化分节")}
+          </div>
+        </div>
+      </section>
+
+      <div class="stack">
+        <section class="card">
+          <div class="card-head"><h2>元信息</h2></div>
+          <div class="card-body">
+            <dl class="kv">
+              <dt>日报 ID</dt><dd>${shortId(brief.id, 14)}</dd>
+              <dt>频道</dt><dd><a href="/admin/channels/${esc(brief.channel_id)}">${esc(channel?.name || "—")}</a></dd>
+              <dt>运行</dt><dd><a href="/admin/runs/${esc(brief.run_id)}">${shortId(brief.run_id, 12)}</a></dd>
+              <dt>发布</dt><dd>${fmtTime(brief.created_at)}</dd>
+              <dt>素材</dt><dd>${itemIds.length} 条引用</dd>
+            </dl>
+            ${brief.memory_summary ? `<div class="note" style="margin-top:14px">${esc(brief.memory_summary)}</div>` : ""}
+            <div class="form-actions" style="justify-content:flex-start;margin-top:14px">
+              <form method="post" action="/admin/briefs/${esc(brief.id)}/regenerate"><button class="btn sm">重新生成一期</button></form>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>引用素材</h2><span class="meta">${items.length} 条</span></div>
+          ${items.length ? `<div class="rows">${items.map(i => `<div class="row" id="item-${esc(i.id)}">
+              <div class="t"><b>${esc(i.title)}</b><small>${esc(i.url)}</small></div>
+              <span class="pill">${esc(i.connector_id.slice(0, 8))}</span>
+            </div>`).join("")}</div>` : emptyBlock("没有引用素材")}
+        </section>
+      </div>
+    </div>`;
+
+  return pageShell(ctx, {
+    active: "briefs",
+    title: brief.title,
+    eyebrow: "日报详情",
+    description: `${channel?.name || ""} · ${fmtTime(brief.created_at)}`,
+    crumbs: `<a href="/admin/briefs">日报</a> <span>/</span> <span>${esc(brief.title)}</span>`,
+    body,
+  });
+}
+
+
+/* ----------------------------------------------------------------- traces */
+
+const TRACE_ROLE_LABEL = {
+  channel: "主 agent",
+  collector: "采集子 agent",
+  writer: "生成子 agent",
+};
+
+const TRACE_STATUS_BADGE = {
+  running: ["warn", "运行中"],
+  succeeded: ["ok", "已完成"],
+  failed: ["bad", "失败"],
+  aborted: ["neutral", "已中断"],
+};
+
+function traceStatusBadge(status) {
+  const [tone, label] = TRACE_STATUS_BADGE[status] || ["neutral", status || "未知"];
+  return `<span class="badge ${tone}">${esc(label)}</span>`;
+}
+
+function humanDuration(ms) {
+  if (ms === null || ms === undefined) return "—";
+  if (ms < 1000) return `${ms} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+
+/** 长参数与长结果默认折叠，窄屏也不撑开页面。 */
+function collapsible(label, text, limit = 220) {
+  const value = String(text ?? "");
+  if (!value) return "";
+  if (value.length <= limit) return `<div class="tc-line"><span class="tc-k">${esc(label)}</span><span class="mono tc-v">${esc(value)}</span></div>`;
+  return `<details class="tc-more"><summary><span class="tc-k">${esc(label)}</span><span class="mono tc-v">${esc(value.slice(0, limit))}…</span></summary><pre class="mono tc-full">${esc(value)}</pre></details>`;
+}
+
+function renderToolCall(call) {
+  return `<div class="tc${call.isError ? " bad" : ""}">
+    <div class="tc-head">
+      <span class="pill">${esc(call.toolName)}</span>
+      ${call.isError ? `<span class="badge bad">失败</span>` : `<span class="badge ok">成功</span>`}
+      <span class="meta">${humanDuration(call.durationMs)}</span>
+    </div>
+    ${collapsible("入参", JSON.stringify(call.args), 200)}
+    ${collapsible("结果", call.resultText, 200)}
+  </div>`;
+}
+
+function renderStep(step) {
+  const calls = step.toolCalls || [];
+  return `<div class="step">
+    <div class="step-head">
+      <span class="step-seq">${step.seq}</span>
+      <b>${esc(step.title)}</b>
+      ${traceStatusBadge(step.status)}
+      <span class="meta">${humanDuration(step.durationMs)}</span>
+    </div>
+    ${step.detail?.output ? `<div class="step-out mono">${esc(String(step.detail.output).slice(0, 400))}</div>` : ""}
+    ${calls.map(renderToolCall).join("")}
+  </div>`;
+}
+
+function renderAgentCard(node, runId, { compact = false } = {}) {
+  const children = node.children || [];
+  const steps = compact ? node.steps.filter(step => step.toolCalls.length) : node.steps;
+  return `<div class="agent">
+    <div class="agent-head">
+      <div class="agent-title">
+        <span class="pill">${esc(TRACE_ROLE_LABEL[node.role] || node.role)}</span>
+        <b>${esc(node.label)}</b>
+        ${traceStatusBadge(node.status)}
+      </div>
+      <div class="agent-meta">
+        <span class="meta">${humanDuration(node.finishedAt ? Date.parse(node.finishedAt) - Date.parse(node.startedAt) : null)}</span>
+        ${compact ? `<a class="btn sm quiet" href="/admin/runs/${esc(runId)}/agents/${esc(node.id)}">进入子 agent 详情</a>` : ""}
+      </div>
+    </div>
+    ${node.error ? `<div class="flash bad">${esc(node.error)}</div>` : ""}
+    ${steps.length ? `<div class="steps">${steps.map(renderStep).join("")}</div>` : `<div class="meta" style="padding:0 4px 8px">没有步骤记录</div>`}
+    ${children.length ? `<div class="agent-children">${children.map(child => renderAgentCard(child, runId, { compact: true })).join("")}</div>` : ""}
+  </div>`;
+}
+
+/** 子 agent 详情：展示它自己的步骤与工具调用，并能回到主 agent。 */
+
+/** 子 agent 详情：展示它自己的步骤与工具调用，并能回到主 agent。 */
+export function agentTracePage(ctx, { trace, run, channel, roots } = {}) {
+  if (!trace) return null;
+  const parent = trace.parentTraceId ? findTrace(roots, trace.parentTraceId) : null;
+  const body = `
+    <section class="card">
+      <div class="card-head"><h2>${esc(TRACE_ROLE_LABEL[trace.role] || trace.role)}</h2>${traceStatusBadge(trace.status)}</div>
+      <div class="card-body">
+        <dl class="kv">
+          <dt>名称</dt><dd>${esc(trace.label)}</dd>
+          <dt>开始</dt><dd>${fmtTime(trace.startedAt)}</dd>
+          <dt>结束</dt><dd>${fmtTime(trace.finishedAt)}</dd>
+          <dt>耗时</dt><dd>${humanDuration(trace.finishedAt ? Date.parse(trace.finishedAt) - Date.parse(trace.startedAt) : null)}</dd>
+          <dt>步骤</dt><dd>${trace.steps.length} 步 / ${trace.steps.reduce((sum, step) => sum + step.toolCalls.length, 0)} 次工具调用</dd>
+          <dt>上级</dt><dd>${parent ? `<a href="/admin/runs/${esc(run.id)}/agents/${esc(parent.id)}">${esc(parent.label)}</a>` : `<a href="/admin/runs/${esc(run.id)}">主 agent（运行详情）</a>`}</dd>
+        </dl>
+        ${trace.error ? `<div class="flash bad" style="margin-top:12px">${esc(trace.error)}</div>` : ""}
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>步骤与工具调用</h2><span class="meta">${trace.steps.length} 步</span></div>
+      <div class="card-body">
+        ${trace.steps.length ? `<div class="steps">${trace.steps.map(renderStep).join("")}</div>` : emptyBlock("这个 agent 没有产生步骤")}
+      </div>
+    </section>
+
+    ${trace.children.length ? `<section class="card">
+      <div class="card-head"><h2>派生的子 agent</h2><span class="meta">${trace.children.length} 个</span></div>
+      <div class="card-body">${trace.children.map(child => renderAgentCard(child, run.id, { compact: true })).join("")}</div>
+    </section>` : ""}`;
+
+  return pageShell(ctx, {
+    active: "runs",
+    title: trace.label,
+    eyebrow: `${channel?.name || "运行"} · agent 详情`,
+    description: `运行 ${run.id.slice(0, 12)}… 的一次 agent 执行`,
+    crumbs: `<a href="/admin/runs">运行记录</a> <span>/</span> <a href="/admin/runs/${esc(run.id)}">${esc(run.id.slice(0, 12))}…</a> <span>/</span> <span>${esc(trace.label)}</span>`,
+    body,
+  });
+}
+
+function findTrace(roots, traceId) {
+  for (const node of roots) {
+    if (node.id === traceId) return node;
+    const found = findTrace(node.children || [], traceId);
+    if (found) return found;
+  }
+  return null;
+}
+

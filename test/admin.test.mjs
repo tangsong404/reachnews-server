@@ -11,7 +11,8 @@ import { addItem, createChannel, createRun, createUser, publishBrief, setPasswor
 let child;
 let dbFile;
 let base;
-let token;
+const USERNAME = "admin";
+const PASSWORD = "correct-horse-battery";
 let channelId;
 let briefId;
 let runId;
@@ -20,8 +21,7 @@ test.before(async () => {
   const root = mkdtempSync(join(tmpdir(), "reach-admin-"));
   dbFile = join(root, "admin.sqlite");
   const db = openDatabase(dbFile);
-  const user = createUser(db, { name: "admin", token: "admin-token", password: "correct-horse-battery" });
-  token = user.token;
+  const user = createUser(db, { name: "admin", password: "correct-horse-battery" });
   channelId = createChannel(db, user.id, { name: "AI 前沿", prompt: "追踪 AI 进展", tone: "冷静" });
   runId = createRun(db, channelId);
   transitionRun(db, runId, "collecting");
@@ -47,9 +47,6 @@ test.before(async () => {
 });
 
 test.after(() => child?.kill());
-
-const USERNAME = "admin";
-const PASSWORD = "correct-horse-battery";
 
 async function login(username = USERNAME, password = PASSWORD) {
   const res = await fetch(`${base}/admin/login`, {
@@ -117,6 +114,7 @@ test("a user without a password cannot log in", async () => {
 
 test("every admin page renders with navigation and correct active state", async () => {
   const { cookie } = await login();
+  // 预设已并入频道（kind=preset），不再有独立页面。
   const pages = [
     ["/admin", "总览", "overview"],
     ["/admin/channels", "频道", "channels"],
@@ -125,7 +123,6 @@ test("every admin page renders with navigation and correct active state", async 
     ["/admin/connectors", "连接器", "connectors"],
     ["/admin/providers", "模型", "providers"],
     ["/admin/users", "用户", "users"],
-    ["/admin/presets", "预设模板", "presets"],
     ["/admin/pending", "待确认变更", "pending"],
     ["/admin/audit", "审计", "audit"],
     ["/admin/settings", "设置", "settings"],
@@ -137,7 +134,9 @@ test("every admin page renders with navigation and correct active state", async 
     assert.match(markup, new RegExp(`<h1>${heading}</h1>`), `${path} should show its own h1`);
     assert.match(markup, /aria-current="page"/, `${path} should mark active nav`);
     assert.match(markup, /viewport/, `${path} should declare viewport`);
-    assert.match(markup, /@media\(max-width:760px\)/, `${path} should include mobile breakpoint`);
+    // Dashboard Layout 规范使用 768px 作为窄屏断点（1024px 为中等断点）。
+    assert.match(markup, /@media\(max-width:768px\)/, `${path} should include mobile breakpoint`);
+    assert.match(markup, /@media\(max-width:1024px\)/, `${path} should include tablet breakpoint`);
   }
 });
 
@@ -188,9 +187,10 @@ test("tables expose mobile card semantics", async () => {
   assert.match(html, /data-expandable="1"/, "rows must be expandable on mobile");
 });
 
-test("admin API requires a session, not just any bearer token", async () => {
+test("admin API rejects mobile session credentials", async () => {
+  const { token } = await (await mobileLogin()).json();
   const res = await fetch(`${base}/admin/api/users`, { headers: { authorization: `Bearer ${token}` } });
-  assert.equal(res.status, 401, "手机端 Bearer 不应能访问管理 API");
+  assert.equal(res.status, 401, "手机端会话凭证不应能访问管理 API");
 });
 
 test("page and responses never contain password hash or plaintext", async () => {
@@ -239,13 +239,26 @@ test("provider secrets never reach the page or admin API", async () => {
   assert.doesNotMatch(JSON.stringify(provider), /do-not-render-this/);
 });
 
-test("mobile API keeps Bearer-only authentication", async () => {
+test("mobile API accepts only mobile-scoped session credentials", async () => {
   const { cookie } = await login();
   const withCookie = await get("/api/v1/channels", cookie);
-  assert.equal(withCookie.status, 401);
-  const withBearer = await fetch(`${base}/api/v1/channels`, { headers: { authorization: `Bearer ${token}` } });
-  assert.equal(withBearer.status, 200);
+  assert.equal(withCookie.status, 401, "后台 Cookie 不能访问手机端 API");
+
+  // 重置密码等测试会清空该用户的全部会话；这里用当下有效的密码重新换取凭证。
+  const fresh = await mobileLogin();
+  assert.equal(fresh.status, 200, "手机端应能用账号密码登录");
+  const { token } = await fresh.json();
+  const withMobile = await fetch(`${base}/api/v1/channels`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(withMobile.status, 200, `手机端凭证应可访问；实际 ${withMobile.status}`);
 });
+
+/** 用当前有效密码登录手机端，返回原始响应。 */
+async function mobileLogin(password = PASSWORD) {
+  return fetch(`${base}/api/v1/login`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: USERNAME, password }),
+  });
+}
 
 test("logout clears the session", async () => {
   const { cookie } = await login();
@@ -253,4 +266,34 @@ test("logout clears the session", async () => {
   assert.equal(res.status, 303);
   const after = await get("/admin", cookie.replace(/reach_admin_session=[^;]*/, "reach_admin_session="));
   assert.equal(after.status, 302);
+});
+
+/* --------------------------- A44 设置页时区 */
+
+test("time zone can be saved as a string and rejects invalid names", async () => {
+  const { cookie } = await login();
+  const save = (tz) => fetch(`${base}/admin/settings`, {
+    method: "POST", redirect: "manual",
+    headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ maxTotal: "8", maxCollectors: "4", timeZone: tz }),
+  });
+
+  // 合法时区应保存并成为字符串
+  assert.equal((await save("Asia/Tokyo")).status, 303);
+  const probe = openDatabase(dbFile);
+  assert.equal(probe.prepare("SELECT value FROM admin_settings WHERE key='timeZone'").get().value, "Asia/Tokyo", "应存为字符串");
+  probe.close();
+
+  // 非法时区应被拒绝且保留上一个值
+  const bad = await save("Not/AZone");
+  assert.equal(bad.status, 303);
+  assert.match(decodeURIComponent(bad.headers.get("location") || ""), /error=/, "应带错误提示");
+  const probe2 = openDatabase(dbFile);
+  assert.equal(probe2.prepare("SELECT value FROM admin_settings WHERE key='timeZone'").get().value, "Asia/Tokyo", "非法值不应覆盖");
+  probe2.close();
+
+  // 界面显示当前值
+  const html = await (await get("/admin/settings", cookie)).text();
+  assert.match(html, /Asia\/Tokyo/, "设置页应显示当前时区");
+  assert.doesNotMatch(html, /<dt>时区<\/dt><dd>Asia\/Shanghai<\/dd>/, "不应再硬编码 Asia/Shanghai");
 });

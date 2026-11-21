@@ -9,8 +9,8 @@ export function openDatabase(file = process.env.DB_PATH || "data/reach-news.sqli
   db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON;");
   db.exec(`CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, prompt TEXT NOT NULL, tone TEXT NOT NULL DEFAULT '', schedule_json TEXT NOT NULL DEFAULT '{}', connector_ids_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'channel', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS connectors (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, prompt TEXT NOT NULL, tone TEXT NOT NULL DEFAULT '', schedule_json TEXT NOT NULL DEFAULT '{}', connector_ids_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'channel', deleted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS connectors (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, removed INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'unknown', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, channel_id TEXT NOT NULL REFERENCES channels(id), state TEXT NOT NULL, trigger TEXT NOT NULL, started_at TEXT, finished_at TEXT, missed_reason TEXT, resume_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), connector_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, published_at TEXT, content_path TEXT NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS briefs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), channel_id TEXT NOT NULL REFERENCES channels(id), title TEXT NOT NULL, sections_json TEXT NOT NULL, memory_summary TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
@@ -21,13 +21,29 @@ CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id 
 CREATE TABLE IF NOT EXISTS model_providers (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS presets (id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, tone TEXT NOT NULL DEFAULT '', schedule_json TEXT NOT NULL DEFAULT '{}', connector_ids_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT, payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS admin_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), token_hash TEXT UNIQUE NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS admin_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), token_hash TEXT UNIQUE NOT NULL, scope TEXT NOT NULL DEFAULT 'admin', expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admin_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+-- Agent 运行轨迹：一次运行下的 agent（主 agent 与其派生的子 agent）。
+CREATE TABLE IF NOT EXISTS agent_traces (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), parent_trace_id TEXT, role TEXT NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running', started_at TEXT NOT NULL, finished_at TEXT, error TEXT);
+-- 轨迹内的步骤：agent 的一次推理轮次或一次工具调用批次。
+CREATE TABLE IF NOT EXISTS agent_steps (id TEXT PRIMARY KEY, trace_id TEXT NOT NULL REFERENCES agent_traces(id), run_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, detail_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'running', started_at TEXT NOT NULL, finished_at TEXT, duration_ms INTEGER);
+-- 步骤内的工具调用：真实执行的入参、结果与成败。
+CREATE TABLE IF NOT EXISTS agent_tool_calls (id TEXT PRIMARY KEY, step_id TEXT NOT NULL REFERENCES agent_steps(id), trace_id TEXT NOT NULL, run_id TEXT NOT NULL, seq INTEGER NOT NULL, tool_name TEXT NOT NULL, args_json TEXT NOT NULL DEFAULT '{}', result_text TEXT NOT NULL DEFAULT '', is_error INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL, finished_at TEXT, duration_ms INTEGER);
 CREATE INDEX IF NOT EXISTS idx_channels_user ON channels(user_id);
+CREATE INDEX IF NOT EXISTS idx_channels_kind ON channels(kind);
+-- 登录失败计数：用于简单限流，避免暴力猜测密码。
+-- 弹窗表单的一次性草稿：提交失败后回填，读一次即删。
+CREATE TABLE IF NOT EXISTS form_drafts (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, modal_id TEXT NOT NULL, values_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_form_drafts_user ON form_drafts(user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS login_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, ip TEXT, succeeded INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_login_attempts ON login_attempts(username, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_channel_created ON runs(channel_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_items_run ON items(run_id);
 CREATE INDEX IF NOT EXISTS idx_briefs_channel_created ON briefs(channel_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);`);
+CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_agent_traces_run ON agent_traces(run_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_agent_steps_trace ON agent_steps(trace_id, seq);
+CREATE INDEX IF NOT EXISTS idx_agent_tool_calls_step ON agent_tool_calls(step_id, seq);`);
   migrate(db);
   db.prepare("INSERT OR REPLACE INTO schema_meta(key,value) VALUES ('version',?)").run(String(SCHEMA_VERSION));
   return db;
@@ -38,6 +54,19 @@ CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);`);
  * SQLite 不支持 ADD COLUMN IF NOT EXISTS，因此先读表结构再决定是否添加。
  */
 function migrate(db) {
+  // 连接器由代码声明：removed 标记代码已移除的定义，source 只记录来源。
+  const connectorColumns = new Set(db.prepare("PRAGMA table_info(connectors)").all().map(c => c.name));
+  if (!connectorColumns.has("removed")) db.exec("ALTER TABLE connectors ADD COLUMN removed INTEGER NOT NULL DEFAULT 0");
+  if (!connectorColumns.has("source")) db.exec("ALTER TABLE connectors ADD COLUMN source TEXT NOT NULL DEFAULT 'unknown'");
+
+  // 频道软删除：deleted_at 非空表示已删除，记录保留以便追溯。
+  const channelColumns = new Set(db.prepare("PRAGMA table_info(channels)").all().map(c => c.name));
+  if (!channelColumns.has("deleted_at")) db.exec("ALTER TABLE channels ADD COLUMN deleted_at TEXT");
+
+  // 会话按用途隔离：admin（后台页面）与 mobile（手机端 API）互不通用。
+  const sessionColumns = new Set(db.prepare("PRAGMA table_info(admin_sessions)").all().map(c => c.name));
+  if (!sessionColumns.has("scope")) db.exec("ALTER TABLE admin_sessions ADD COLUMN scope TEXT NOT NULL DEFAULT 'admin'");
+
   const columns = new Set(db.prepare("PRAGMA table_info(users)").all().map(c => c.name));
   if (!columns.has("password_hash")) db.exec("ALTER TABLE users ADD COLUMN password_hash TEXT");
   if (!columns.has("last_login_at")) db.exec("ALTER TABLE users ADD COLUMN last_login_at TEXT");

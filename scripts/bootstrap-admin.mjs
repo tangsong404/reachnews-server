@@ -32,8 +32,8 @@ if (existing) {
   action = "password-reset";
 } else {
   id = `usr_${crypto.randomUUID()}`;
-  // 手机端仍需要 Bearer Token；此处签发一个随机 Token 只为满足非空约束，
-  // 管理员用密码登录后台，不需要也不应拿到这个 Token。
+  // 系统不含长期 Token。token_hash 是历史列（非空约束），这里填一个不可用的占位哈希，
+  // 不签发任何凭证；登录一律走用户名 + 密码。
   db.prepare("INSERT INTO users(id,name,token_hash,password_hash,created_at) VALUES(?,?,?,?,?)")
     .run(id, name, hashToken(randomBytes(32).toString("base64url")), hashPassword(password), now());
   action = "created";

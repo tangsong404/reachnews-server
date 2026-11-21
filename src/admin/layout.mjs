@@ -43,37 +43,128 @@ export function initials(name = "?") {
 
 const NAV = [
   {
-    label: "概览",
-    items: [{ href: "/admin", key: "overview", label: "总览" }],
-  },
-  {
-    label: "内容",
+    label: "数据",
     items: [
       { href: "/admin/channels", key: "channels", label: "频道", count: "channels" },
       { href: "/admin/briefs", key: "briefs", label: "日报", count: "briefs" },
-      { href: "/admin/presets", key: "presets", label: "预设模板", count: "presets" },
-    ],
-  },
-  {
-    label: "运行",
-    items: [
       { href: "/admin/runs", key: "runs", label: "运行记录", count: "runs" },
-      { href: "/admin/connectors", key: "connectors", label: "连接器", count: "connectors" },
-      { href: "/admin/providers", key: "providers", label: "模型", count: "providers" },
+      { href: "/admin/users", key: "users", label: "用户", count: "users" },
     ],
   },
   {
-    label: "管理",
+    label: "配置",
     items: [
-      { href: "/admin/users", key: "users", label: "用户", count: "users" },
+      { href: "/admin/providers", key: "providers", label: "模型", count: "providers" },
+      { href: "/admin/connectors", key: "connectors", label: "连接器", count: "connectors" },
+      { href: "/admin/settings", key: "settings", label: "设置" },
       { href: "/admin/pending", key: "pending", label: "待确认", count: "pending" },
       { href: "/admin/audit", key: "audit", label: "审计" },
-      { href: "/admin/settings", key: "settings", label: "设置" },
     ],
   },
 ];
 
-export function layout({ user, active, title, eyebrow = "", description = "", actions = "", body, counts = {}, crumbs = "" }) {
+/**
+ * 模态框：用原生 <dialog> 承载表单，页面上只留触发按钮。
+ * 自带焦点管理、Esc 关闭、遮罩点击关闭；不依赖任何前端框架。
+ */
+export function modalButton({ id, label, variant = "primary" }) {
+  return `<button type="button" class="btn ${variant}" data-modal-open="${esc(id)}">${esc(label)}</button>`;
+}
+
+export function modal({ id, title, body, submitLabel = "保存", formAction, formMethod = "post" }) {
+  return `<dialog class="modal" id="${esc(id)}" aria-labelledby="${esc(id)}-title">
+    <form method="${esc(formMethod)}" action="${esc(formAction)}" class="modal-form">
+      <div class="modal-head">
+        <h2 id="${esc(id)}-title">${esc(title)}</h2>
+        <button type="button" class="modal-close" data-modal-close aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">${body}</div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-modal-close>取消</button>
+        <button class="btn primary">${esc(submitLabel)}</button>
+      </div>
+    </form>
+  </dialog>`;
+}
+
+/** 所有页面共用：打开/关闭、遮罩点击、Esc、焦点回位。 */
+const MODAL_SCRIPT = `<script>
+(function(){
+  function closeDialog(dialog){
+    if (dialog.open) dialog.close();
+    var trigger = dialog.__trigger;
+    if (trigger) { trigger.focus(); dialog.__trigger = null; }
+  }
+  document.querySelectorAll("[data-modal-open]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      var dialog = document.getElementById(btn.getAttribute("data-modal-open"));
+      if (!dialog) return;
+      dialog.__trigger = btn;
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.setAttribute("open", "");
+      var first = dialog.querySelector("input:not([type=hidden]), select, textarea");
+      if (first) first.focus();
+    });
+  });
+  document.querySelectorAll("dialog.modal").forEach(function(dialog){
+    dialog.querySelectorAll("[data-modal-close]").forEach(function(btn){
+      btn.addEventListener("click", function(){ closeDialog(dialog); });
+    });
+    // 点遮罩关闭：点击目标是 dialog 本身（面板之外）时关闭
+    dialog.addEventListener("click", function(e){
+      if (e.target === dialog) closeDialog(dialog);
+    });
+    dialog.addEventListener("cancel", function(e){ e.preventDefault(); closeDialog(dialog); });
+    dialog.addEventListener("close", function(){
+      var trigger = dialog.__trigger;
+      if (trigger) { trigger.focus(); dialog.__trigger = null; }
+    });
+  });
+  // 采集时间：按天增删 time 输入。
+  // 页面上可能有多个频道编辑器弹窗，必须从按钮所在的那一行就近取容器，不能全局 querySelector。
+  document.querySelectorAll("[data-add-time]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      var day = btn.getAttribute("data-add-time");
+      var row = btn.closest(".time-row");
+      var list = row ? row.querySelector('.time-list[data-day="' + day + '"]') : null;
+      if (!list) return;
+      var chip = document.createElement("span");
+      chip.className = "time-chip";
+      chip.innerHTML = '<input class="inp time" type="time" name="sched_' + day + '">' +
+        '<button type="button" class="time-remove" data-remove-time="' + day + '" aria-label="删除">×</button>';
+      list.appendChild(chip);
+      chip.querySelector("input").focus();
+    });
+  });
+  document.addEventListener("click", function(e){
+    var rmTime = e.target.closest("[data-remove-time]");
+    if (rmTime) {
+      var chip = rmTime.closest(".time-chip");
+      if (chip) chip.remove();
+      return;
+    }
+    // 移除已选连接器：同步取消 select 里对应 option 的选中，并移除标签。
+    var rmConn = e.target.closest("[data-remove-connector]");
+    if (rmConn) {
+      var connectorId = rmConn.getAttribute("data-remove-connector");
+      var dialog = rmConn.closest("dialog");
+      var select = dialog ? dialog.querySelector('select[name="connectorIds"]') : null;
+      if (select) {
+        var opt = select.querySelector('option[value="' + connectorId + '"]');
+        if (opt) opt.selected = false;
+      }
+      var tag = rmConn.closest(".connector-tag");
+      if (tag) tag.remove();
+      var wrapEl = dialog ? dialog.querySelector(".chosen-tags") : null;
+      if (wrapEl && !wrapEl.querySelector(".connector-tag")) {
+        wrapEl.innerHTML = '<span class="meta">未选择连接器</span>';
+      }
+    }
+  });
+})();
+</script>`;
+
+export function layout({ user, active, title, eyebrow = "", description = "", actions = "", body, counts = {}, crumbs = "", reopen = null }) {
   const nav = NAV.map(group => `
       <div class="nav-group">
         <div class="nav-label">${esc(group.label)}</div>
@@ -86,13 +177,15 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
         </div>
       </div>`).join("");
 
+  const activeLabel = NAV.flatMap(group => group.items).find(item => item.key === active)?.label || title;
+
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light">
-<meta name="theme-color" content="#f6f4ef">
+<meta name="theme-color" content="#111827">
 <title>${esc(title)} · Reach News</title>
 <style>${styles}</style>
 </head>
@@ -103,25 +196,45 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
       <span class="mark">Reach News</span>
       <span class="tag">Admin</span>
     </div>
-    <nav class="nav" aria-label="主导航">${nav}</nav>
+    <div class="nav-wrap">${nav}</div>
     <div class="side-foot">
       <div class="who"><span class="dot"></span>${esc(user.name)}</div>
       <form method="post" action="/admin/logout"><button class="btn quiet sm block">退出登录</button></form>
     </div>
   </aside>
   <main class="main">
-    ${crumbs ? `<div class="crumbs">${crumbs}</div>` : ""}
-    <header class="page-head">
-      <div>
-        ${eyebrow ? `<div class="eyebrow">${esc(eyebrow)}</div>` : ""}
-        <h1>${esc(title)}</h1>
-        ${description ? `<p>${esc(description)}</p>` : ""}
+    <div class="toolbar">
+      <div class="tb-title">${esc(activeLabel)}</div>
+      <div class="tb-right">
+        <span class="tb-user"><span class="avatar">${esc(initials(user.name))}</span>${esc(user.name)}</span>
       </div>
-      ${actions ? `<div class="head-actions">${actions}</div>` : ""}
-    </header>
-    ${body}
+    </div>
+    <div class="content">
+      ${crumbs ? `<div class="crumbs">${crumbs}</div>` : ""}
+      <header class="page-head">
+        <div>
+          ${eyebrow ? `<div class="eyebrow">${esc(eyebrow)}</div>` : ""}
+          <h1>${esc(title)}</h1>
+          ${description ? `<p>${esc(description)}</p>` : ""}
+        </div>
+        ${actions ? `<div class="head-actions">${actions}</div>` : ""}
+      </header>
+      ${body}
+    </div>
   </main>
 </div>
+${MODAL_SCRIPT}
+${reopen ? `<script>
+(function(){
+  // 表单提交失败后带回 reopen 参数：重新打开对应弹窗并聚焦第一个输入框。
+  var dialog = document.getElementById(${JSON.stringify(reopen)});
+  if (!dialog) return;
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else dialog.setAttribute("open", "");
+  var first = dialog.querySelector("input:not([type=hidden]), select, textarea");
+  if (first) { first.focus(); if (first.select && first.type === "text") first.select(); }
+})();
+</script>` : ""}
 </body>
 </html>`;
 }
@@ -199,7 +312,7 @@ export function loginPage(error = "", { needsBootstrap = false } = {}) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light">
-<meta name="theme-color" content="#f6f4ef">
+<meta name="theme-color" content="#111827">
 <title>登录 · Reach News 管理后台</title>
 <style>${styles}</style>
 </head>
@@ -208,13 +321,7 @@ export function loginPage(error = "", { needsBootstrap = false } = {}) {
     <div class="login-brand"><span class="mark">Reach News</span><span class="tag">Admin</span></div>
     <div class="card card-pad">
       <h1>登录管理后台</h1>
-      <p class="sub">使用管理员账号登录。密码以 bcrypt 哈希保存，不会在任何页面回显。</p>
       ${error ? `<div class="flash bad" role="alert">${esc(error)}</div>` : ""}
-      ${
-        needsBootstrap
-          ? `<div class="note" style="margin-bottom:14px">系统还没有可登录的账号。请先在服务器执行 <code>npm run bootstrap:admin</code> 创建管理员。</div>`
-          : ""
-      }
       <form method="post" action="/admin/login" class="form">
         <div class="field">
           <label for="username">用户名</label>
@@ -227,7 +334,6 @@ export function loginPage(error = "", { needsBootstrap = false } = {}) {
         <button class="btn primary block">进入后台</button>
       </form>
     </div>
-    <p class="login-foot">会话 7 天有效 · 手机 API 使用独立的 Bearer Token</p>
   </main>
 </body>
 </html>`;
