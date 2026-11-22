@@ -17,7 +17,10 @@
 ### 领域模型
 
 `Channel` 是命名配置单元（提示词 + 口吻 + 采集时间表 + 连接器集合）。`Follow` 是一种 Channel，可独立调度。
-用户从预设实例化时**复制**，管理员改模板不影响已有实例。
+
+频道可被管理员**公开**（`published`）；公开后其他用户可以**订阅**。订阅是「用户 × 频道」的关系，
+不是一种 Channel 类型——订阅者除自己的颜色外不能改任何配置，服务端只产出一期 Brief 服务全部订阅者。
+订阅者可 **fork** 成自己的一份（同时自动取消原订阅），也可随时取消订阅（立即不可见，数据不删）。
 
 会话与**一期 Brief** 绑定，与天数无关。运行期间有独立的运行记忆，结束后压缩归档，Ask 从归档重新开始（ADR 0005）。
 
@@ -82,14 +85,16 @@ Ask 是就某一期 Brief 与该期 agent 对话，可通过连接器补充内�
 |---|---|---|
 | 9 | Agent 轨迹在执行时落库，不由事后推断 | [0009](adr/0009-agent-traces-are-recorded-during-execution.md) |
 | 10 | 连接器由代码声明，后台只能启停 | [0010](adr/0010-connectors-are-declared-in-code.md) |
-| 11 | 预设是频道的第三种 `kind`，不再是独立表 | [0011](adr/0011-presets-are-a-channel-kind.md) |
+| 11 | ~~预设是频道的第三种 `kind`~~ → 已被 ADR 0014 取代 | [0011](adr/0011-presets-are-a-channel-kind.md) |
 | 12 | 手机端改为登录换会话，长期 Bearer Token 全部废弃 | [0012](adr/0012-mobile-auth-is-login-not-long-lived-token.md) |
 | 13 | 日报正文按来源连接器分组，模型只写摘要 | [0013](adr/0013-brief-sections-are-grouped-by-connector.md) |
+| 14 | 订阅是关系而非类型：频道公开 + 订阅 + fork | [0014](adr/0014-subscriptions-are-a-relation-not-a-channel-kind.md) |
 
 ## 与早期设计的偏离（实现后的事实）
 
 - **频道可被手机端创建与软删除**：早期只能由管理员建。现已由 `POST`/`DELETE /api/v1/channels` 提供。
-- **预设不再是独立管理页**：`presets` 表已被 `channels.kind='preset'` 取代，旧 `/admin/presets` 不再作为独立页面。
+- **预设彻底移除**：`kind='preset'` 已被 ADR 0014 取消，改为「频道公开 + 订阅」。旧 `/admin/presets` 仍重定向到频道页；
+  `/api/v1/presets` 返回 `404 presets_removed`。存量预设频道迁移为「已公开 + 停用」的普通频道。
 - **日报有跨频道端点** `GET /api/v1/briefs`，带 `channelName` / `channelKind`。
 - **时区可配**：由 `admin_settings.timeZone` 驱动，`GET /api/v1/settings` 对外暴露只读值，默认 `Asia/Shanghai`。
 

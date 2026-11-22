@@ -46,7 +46,7 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 
 | 方法 | 路径 | 实测 |
 |---|---|---|
-| GET | `/api/v1/channels` | `200`，游标分页，含 preset 与 follow |
+| GET | `/api/v1/channels` | `200`，游标分页；默认「自己的 + 已订阅的」，`?discover=1` 列全部已公开 |
 | POST | `/api/v1/channels` | `201`；缺 name/prompt → `400` |
 | GET | `/api/v1/channels/:id` | `200` / `404` |
 | PATCH | `/api/v1/channels/:id` | `200` / `400` / `404` / `409` |
@@ -68,16 +68,27 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
   ],
   "lastBriefAt": "2026-11-21T01:35:34.264Z",
   "kind": "channel",
+  "published": true,
+  "owner": "creator",
+  "subscribed": false,
+  "subscriptionColor": null,
+  "subscriptionId": null,
   "createdAt": "…",
   "updatedAt": "…"
 }
 ```
 
-- `kind` ∈ `channel` / `follow` / `preset`。
+- `kind` ∈ `channel` / `follow`（**已无 `preset`**：订阅是关系，不是类型）。
+- `published`：是否公开。只有管理员能切换；普通用户没有公开入口。
+- `owner` ∈ `creator` / `subscriber`：当前用户相对该频道是创建者还是订阅者。
+- `subscribed` / `subscriptionColor` / `subscriptionId`：订阅关系的现状；未订阅时为 `false` / `null` / `null`。
+  订阅时未给颜色则 `subscriptionColor` 为**空字符串**（不是 `null`），客户端需按「空 = 未设置」处理。
 - `schedule` 键 `mon`…`sun`，值 `"HH:MM"` 数组；未配置的星期不出现。
 - `connectors` 是 `connectorIds` 的**展开**（名字与类型），省掉客户端二次查询。
   连接器已从代码移除时 `removed: true`、`name`/`kind` 为 `null`（或用原名），客户端应显示为「已失效」。
-- `GET /api/v1/channels` **同时返回 preset**（`kind: "preset"`）。客户端需按 kind 过滤，不要假设列表里全是可运行频道。
+- `GET /api/v1/channels` 默认返回**自己创建的 + 已订阅的**频道。
+- `GET /api/v1/channels?discover=1` 返回**全部已公开频道**（含自己创建的），供客户端展示「可订阅」列表；
+  每条带 `subscribed` 与 `subscriptionColor`。未公开频道对非创建者完全不可见（详情也 404）。
 
 创建（`POST`）请求体：`{ name, prompt, tone?, schedule?, connectorIds?, enabled? }`。
 `schedule` 格式错误 → `400 invalid_input`；`connectorIds` 含未知或已停用 id → `400 invalid_connector`。
@@ -89,22 +100,43 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 | 触发 | code | message 示例 |
 |---|---|---|
 | 频道有 `queued`/`collecting`/`writing` 的运行 | `busy` | `Channel is not idle` |
-| 改的是预设模板 | `preset_read_only` | `预设是模板，不能直接修改；请实例化后再改` |
+| 订阅者改别人的频道 | `subscriber_read_only` | `订阅者不能修改频道；请先 fork 成自己的频道` |
 | 删除时有活跃运行 | `busy` | `Channel has 1 active run(s); wait or cancel first` |
 
 删除是**软删除**：频道从列表消失，历史日报与素材保留。
 
-### 预设模板
+### 订阅
+
+订阅是「用户 × 频道」上的一条关系，不是一个频道对象，也不是一种 `kind`。
+公开频道由服务端按创建者的时间表统一调度，**产出一期日报**，全部订阅者读同一份。
 
 | 方法 | 路径 | 实测 |
 |---|---|---|
-| GET | `/api/v1/presets` | `200`，不分页（`nextCursor: null`） |
-| POST | `/api/v1/presets/:id/instantiate` | `201` 返回新建频道 / `404` |
+| POST | `/api/v1/channels/:id/subscribe` | `201` 新建 / `200` 已订阅（幂等） |
+| PATCH | `/api/v1/channels/:id/subscribe` | `200` 只改颜色 / `400` / `404` |
+| DELETE | `/api/v1/channels/:id/subscribe` | `200` / `404` |
+| POST | `/api/v1/channels/:id/fork` | `201` 返回自己的新频道 / `403` / `404` |
 
-预设是模板，**不能直接修改、不参与运行**（都返回 `409 preset_read_only`）。实例化会复制
-`name`/`prompt`/`tone`/`schedule`/`connectorIds`，新对象 `kind` 变为 `channel`。
+订阅体只有 `color` 一个字段（客户端自定义字符串，≤ 32 字符，服务端不维护色值枚举）。
+订阅响应：`{ id, channelId, color, createdAt, subscribed: true }`。
 
-预设项形状：`{ id, name, prompt, tone, schedule, connectorIds }`（无 `createdAt`、无展开的 `connectors`）。
+四条 `409`/`403`/`404` 要分别处理：
+
+| 触发 | 状态 | code |
+|---|---|---|
+| 频道不存在 | `404` | `not_found` |
+| 频道未公开（且不是自己的） | `403` | `not_published` |
+| 订阅自己的频道 | `409` | `own_channel` |
+| 订阅者去改频道 / 触发运行 | `403` | `subscriber_read_only` |
+
+- 订阅者只能改 `color`；提交 `prompt` / `tone` / `schedule` / `connectorIds` 会被忽略。
+- 订阅者能读到该频道**全部**已发布日报（含订阅之前的历史）。
+- 取消订阅后，该频道立即从列表、详情、日报与 `/cursor` 消失；频道与已发布日报**不删除**。
+- 管理员取消公开时同样立即对订阅者隐藏，但订阅记录保留——重新公开即自动恢复。
+- **fork** 复制 `name`/`prompt`/`tone`/`schedule`/`connectorIds` 生成自己的私有频道，
+  原频道不变，同时**自动取消原订阅**。
+- `GET /api/v1/presets` 与 `POST /api/v1/presets/:id/instantiate` 已下线，返回
+  `404 presets_removed`。
 
 ### 连接器
 
@@ -205,7 +237,7 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 
 - `state` ∈ `queued` `collecting` `writing` `published` `failed` `missed` `cancelled`。
 - `trigger` 实测值：`manual` `schedule` `regenerate` `retry` `resume` `failure-retry`。
-- 对预设频道触发运行 → `409 preset_read_only`。
+- 订阅者对自己的订阅频道触发运行 → `403 subscriber_read_only`（公开频道由服务端统一调度）。
 - 频道已有活跃运行 → `409 busy`（**实测确认生效**：手工插入 `queued` 运行后，run/PATCH/DELETE 三者都返回 409）。
 - `retry` 仅接受 `failed`/`missed`；`resume` 仅接受 `failed` 且未续跑过。
   对 `published` 运行调用两者都返回 `400 bad_request`（不是 409）。
@@ -260,16 +292,16 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 4. **`regenerate` 不保证复用素材。** 它创建 `trigger: "regenerate"` 的新运行并重新走整条流程；
    若频道当时无可用连接器，实测直接产出 `missed`（`no-material`），而不是复用原日报的素材。
    这与「复用同一批素材重写」的设计（Q54=A）不符。
-5. **预设与频道共用同一张表**，因此 `GET /channels` 会混入 `kind: "preset"` 的模板。
-   客户端必须自行按 `kind` 过滤，否则会把模板当成用户频道展示。
+5. **普通用户不能公开自己的频道。** 公开状态只有管理员能切换，本期不开放用户侧入口；
+   订阅他人公开频道的能力已经可用。
 
 ## 与上一版契约的主要差异
 
 | 上一版 | 现在 |
 |---|---|
 | 管理员预签发长期 Bearer Token | 用户 `POST /api/v1/login` 换 7 天会话凭证 |
-| 无 `/login`、`/logout`、`/presets`、`/connectors`、`/settings`、跨频道 `/briefs` | 全部存在 |
+| 无 `/login`、`/logout`、`/connectors`、`/settings`、跨频道 `/briefs` | 全部存在（`/presets` 已按新模型下线） |
 | 手机端不能建频道 | `POST`/`DELETE /api/v1/channels` 已可用 |
 | `sections` 由模型自造分类 | 按来源连接器分组，带 `connectorId` |
 | `/cursor` 与 `/ask` 历史为 snake_case，`enabled` 为整数 | 已统一 camelCase / 布尔 |
-| 无预设概念 | `GET /presets` + `POST /presets/:id/instantiate` |
+| 预设模板 + 实例化（复制一份自己的频道） | 频道公开 + 订阅（共用一份日报）+ fork（复制成自己的） |
