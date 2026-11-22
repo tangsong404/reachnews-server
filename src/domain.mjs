@@ -69,29 +69,103 @@ export function softDeleteChannel(db, channelId) {
   return { channelId };
 }
 
-/** 频道类型：用户自建频道、从日报派生的跟踪、以及可复用的预设模板。 */
-export const CHANNEL_KINDS = Object.freeze(["channel", "follow", "preset"]);
-export const CHANNEL_KIND_LABEL = Object.freeze({ channel: "用户频道", follow: "用户跟踪", preset: "预设" });
+/**
+ * 频道类型：用户自建频道与从日报派生的跟踪。
+ *
+ * 「预设」不再是类型：订阅是「用户 × 频道」上的关系，公开由 `published` 表达。
+ */
+export const CHANNEL_KINDS = Object.freeze(["channel", "follow"]);
+export const CHANNEL_KIND_LABEL = Object.freeze({ channel: "用户频道", follow: "用户跟踪" });
 
-/** 从某个预设复制出一个新的用户频道；预设本身不变。 */
-export function instantiatePreset(db, presetId, userId, overrides = {}) {
-  const preset = db.prepare("SELECT * FROM channels WHERE id=? AND kind='preset' AND deleted_at IS NULL").get(presetId);
-  if (!preset) throw new Error("预设不存在");
-  if (!userId) throw new Error("实例化预设需要归属用户");
-  const newId = createChannel(db, userId, {
-    name: overrides.name || preset.name,
-    prompt: overrides.prompt ?? preset.prompt,
-    tone: overrides.tone ?? preset.tone,
-    schedule: overrides.schedule ?? JSON.parse(preset.schedule_json || "{}"),
-    connectorIds: overrides.connectorIds ?? JSON.parse(preset.connector_ids_json || "[]"),
-    kind: "channel",
-  });
-  return newId;
+/* ------------------------------------------------------------------ 订阅 */
+
+/** 订阅颜色的长度上限：服务端不维护色值枚举，只挡住明显异常的输入。 */
+export const SUBSCRIPTION_COLOR_MAX = 32;
+
+/** 规范化订阅颜色；非法返回 undefined（调用方决定是忽略还是报错）。 */
+export function normalizeSubscriptionColor(value) {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length > SUBSCRIPTION_COLOR_MAX) return null;
+  return trimmed;
+}
+
+/** 某用户对某频道的订阅记录，不存在返回 undefined。 */
+export function findSubscription(db, userId, channelId) {
+  return db.prepare("SELECT * FROM channel_subscriptions WHERE user_id=? AND channel_id=?").get(userId, channelId);
+}
+
+/**
+ * 订阅一个已公开频道。
+ *
+ * 幂等：重复订阅返回现有记录，不造第二条——客户端重试不该产生重复卡片。
+ * 私有频道与自己的频道不能订阅（自己创建的就是自己的，不需要订阅关系）。
+ */
+export function subscribeChannel(db, userId, channelId, color = "") {
+  const channel = db.prepare("SELECT id, user_id, published, deleted_at FROM channels WHERE id=?").get(channelId);
+  if (!channel || channel.deleted_at) throw Object.assign(new Error("频道不存在"), { code: "not_found" });
+  if (channel.user_id === userId) throw Object.assign(new Error("这是你自己的频道，不需要订阅"), { code: "own_channel" });
+  if (!channel.published) throw Object.assign(new Error("这个频道还没有公开"), { code: "not_published" });
+
+  const existing = findSubscription(db, userId, channelId);
+  if (existing) return { subscription: existing, created: false };
+
+  const subscriptionId = id("sub"), t = now();
+  db.prepare("INSERT INTO channel_subscriptions(id,user_id,channel_id,color,created_at) VALUES(?,?,?,?,?)")
+    .run(subscriptionId, userId, channelId, color || "", t);
+  return { subscription: db.prepare("SELECT * FROM channel_subscriptions WHERE id=?").get(subscriptionId), created: true };
+}
+
+/** 取消订阅；不存在返回 false。频道与已发布日报不受影响。 */
+export function unsubscribeChannel(db, userId, channelId) {
+  return db.prepare("DELETE FROM channel_subscriptions WHERE user_id=? AND channel_id=?").run(userId, channelId).changes > 0;
+}
+
+/** 只改颜色：订阅者唯一可写字段。 */
+export function updateSubscriptionColor(db, userId, channelId, color) {
+  const result = db.prepare("UPDATE channel_subscriptions SET color=? WHERE user_id=? AND channel_id=?").run(color, userId, channelId);
+  return result.changes > 0;
+}
+
+/** 某频道当前订阅人数。 */
+export function subscriptionCount(db, channelId) {
+  return db.prepare("SELECT count(*) AS c FROM channel_subscriptions WHERE channel_id=?").get(channelId).c;
+}
+
+/**
+ * fork 一个订阅频道，得到完全属于自己的频道。
+ *
+ * 复制提示词、口吻、时间表与连接器；原频道不变。fork 视为「接管」，
+ * 因此同时取消原订阅，避免同一份内容在本人的列表里出现两次。
+ */
+export function forkChannel(db, userId, channelId, overrides = {}) {
+  const source = db.prepare("SELECT * FROM channels WHERE id=? AND deleted_at IS NULL").get(channelId);
+  if (!source) throw Object.assign(new Error("频道不存在"), { code: "not_found" });
+  const own = source.user_id === userId;
+  if (!own && !source.published) throw Object.assign(new Error("这个频道还没有公开"), { code: "not_published" });
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const newId = createChannel(db, userId, {
+      name: overrides.name || source.name,
+      prompt: overrides.prompt ?? source.prompt,
+      tone: overrides.tone ?? source.tone,
+      schedule: overrides.schedule ?? JSON.parse(source.schedule_json || "{}"),
+      connectorIds: overrides.connectorIds ?? JSON.parse(source.connector_ids_json || "[]"),
+      kind: "channel",
+    });
+    if (!own) unsubscribeChannel(db, userId, channelId);
+    db.exec("COMMIT");
+    return newId;
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* 事务可能已结束 */ }
+    throw error;
+  }
 }
 
 export function createChannel(db, userId, input) {
   const channelId = id("chn"), t = now();
-  db.prepare("INSERT INTO channels(id,user_id,name,prompt,tone,schedule_json,connector_ids_json,enabled,kind,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(channelId, userId, input.name, input.prompt || "", input.tone || "", JSON.stringify(input.schedule || {}), JSON.stringify(input.connectorIds || []), input.enabled === false ? 0 : 1, input.kind || "channel", t, t);
+  db.prepare("INSERT INTO channels(id,user_id,name,prompt,tone,schedule_json,connector_ids_json,enabled,kind,published,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(channelId, userId, input.name, input.prompt || "", input.tone || "", JSON.stringify(input.schedule || {}), JSON.stringify(input.connectorIds || []), input.enabled === false ? 0 : 1, input.kind || "channel", input.published === true ? 1 : 0, t, t);
   return channelId;
 }
 export function createFollowFromBrief(db, userId, briefId, input = {}) {
@@ -149,24 +223,48 @@ export function transitionRun(db, runId, state, reason = null) {
   const t = now(); db.prepare("UPDATE runs SET state=?, missed_reason=COALESCE(?,missed_reason), started_at=CASE WHEN ?='collecting' AND started_at IS NULL THEN ? ELSE started_at END, finished_at=CASE WHEN ? IN ('failed','missed','cancelled','published') THEN ? ELSE finished_at END WHERE id=? AND state=?").run(state, reason, state, t, state, t, runId, row.state); event(db, runId, `run.${state}`, reason ? { reason } : {});
 }
 /**
+ * 「这个用户能看到哪些频道」的统一条件。
+ *
+ * 可见 = 自己创建的 + （频道仍公开 且 已订阅）。
+ * 订阅是关系而不是类型，所以这里必须看 channel_subscriptions，而不是看 kind。
+ * 订阅分支额外要求 published=1：管理员取消公开后，订阅者立即看不到，
+ * 但订阅记录本身保留——重新公开时关系自动恢复。
+ *
+ * 所有频道级读取路径都复用这一条，避免某个端点忘了过滤、把别人的私有频道漏出去。
+ */
+export const VISIBLE_CHANNELS_SQL = `
+  c.deleted_at IS NULL
+  AND (c.user_id = ? OR (c.published = 1 AND EXISTS (
+    SELECT 1 FROM channel_subscriptions s WHERE s.channel_id = c.id AND s.user_id = ?
+  )))
+`;
+
+/**
  * 判断某条日报是否属于该用户、且其频道未被软删除。
- * 日报级端点统一用它，避免已删除频道的历史数据继续可读。
+ * 频道可能是自己创建的，也可能只是订阅来的——两种都算可见。
  */
 export function liveBrief(db, briefId, userId) {
   return db.prepare(`
     SELECT b.* FROM briefs b
     JOIN channels c ON c.id = b.channel_id
-    WHERE b.id = ? AND c.user_id = ? AND c.deleted_at IS NULL
-  `).get(briefId, userId);
+    WHERE b.id = ? AND ${VISIBLE_CHANNELS_SQL}
+  `).get(briefId, userId, userId);
 }
 
-/** 同上，针对运行。 */
+/** 同上，针对运行。运行只属于创建者：订阅者不能重试或续跑别人的运行。 */
 export function liveRun(db, runId, userId) {
   return db.prepare(`
     SELECT r.* FROM runs r
     JOIN channels c ON c.id = r.channel_id
     WHERE r.id = ? AND c.user_id = ? AND c.deleted_at IS NULL
   `).get(runId, userId);
+}
+
+/** 频道级可见性：自己创建的或已订阅的。 */
+export function liveChannel(db, channelId, userId) {
+  return db.prepare(`
+    SELECT c.* FROM channels c WHERE c.id = ? AND ${VISIBLE_CHANNELS_SQL}
+  `).get(channelId, userId, userId);
 }
 
 /**

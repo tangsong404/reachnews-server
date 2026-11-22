@@ -29,8 +29,8 @@ const TABLES = [
   ["runs", null],
   ["pending_changes", null],
   ["audit_log", null],
+  ["channel_subscriptions", null],
   ["channels", null],
-  ["presets", null],
 ];
 
 function count(db, table) {
@@ -83,8 +83,9 @@ function main() {
     db.exec("DELETE FROM runs");
     db.exec("DELETE FROM pending_changes");
     db.exec("DELETE FROM audit_log");
+    // 订阅关系先于频道删除：预设类型已取消，订阅是「用户 × 频道」的关系表。
+    try { db.exec("DELETE FROM channel_subscriptions"); } catch { /* 旧库可能还没有这张表 */ }
     db.exec("DELETE FROM channels");
-    try { db.exec("DELETE FROM presets"); } catch { /* 表可能已不存在 */ }
     db.exec("COMMIT");
     db.exec("PRAGMA foreign_keys = ON");
   } catch (error) {

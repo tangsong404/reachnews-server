@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, instantiatePreset, liveBrief, liveRun } from "./domain.mjs";
+import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, VISIBLE_CHANNELS_SQL, SUBSCRIPTION_COLOR_MAX } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { syncConnectors } from "./connector-catalog.mjs";
@@ -134,8 +134,11 @@ function pageFrom(req, rows) { const u = new URL(req.url, "http://localhost"); r
  *
  * 除 connectorIds（兼容旧调用）外，额外返回 connectors 的完整标识，
  * 否则客户端只能显示一屏 UUID。
+ *
+ * 传了 viewerId 时补上订阅关系：客户端要能区分「我创建的和「我订阅的」，
+ * 并把订阅者自选的颜色渲染出来。
  */
-function channel(row) {
+function channel(row, viewerId = null) {
   if (!row) return null;
   const schedule = parseJson(row.schedule_json, {}); const connectorIds = parseJson(row.connector_ids_json, []);
   const last = db.prepare("SELECT created_at FROM briefs WHERE channel_id=? ORDER BY created_at DESC LIMIT 1").get(row.id);
@@ -144,7 +147,16 @@ function channel(row) {
     // 已从代码移除的连接器仍给原名，客户端可据此提示「已失效」而不是显示裸 UUID。
     return c ? { id: c.id, name: c.name, kind: c.kind, removed: Boolean(c.removed) } : { id, name: null, kind: null, removed: true };
   });
-  return { id: row.id, name: row.name, prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), connectorIds, connectors, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
+  const dto = { id: row.id, name: row.name, prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), published: Boolean(row.published), connectorIds, connectors, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
+  if (viewerId) {
+    const mine = row.user_id === viewerId;
+    const subscription = mine ? null : db.prepare("SELECT id, color, created_at FROM channel_subscriptions WHERE user_id=? AND channel_id=?").get(viewerId, row.id);
+    dto.owner = mine ? "creator" : "subscriber";
+    dto.subscribed = Boolean(subscription);
+    dto.subscriptionColor = subscription?.color ?? null;
+    dto.subscriptionId = subscription?.id ?? null;
+  }
+  return dto;
 }
 function connector(row) { return row ? { id: row.id, name: row.name, kind: row.kind, config: parseJson(row.config_json, {}), enabled: Boolean(row.enabled), createdAt: row.created_at } : null; }
 function brief(row) { return row ? { id: row.id, channelId: row.channel_id, title: row.title, sections: parseJson(row.sections_json, []), memorySummary: row.memory_summary, createdAt: row.created_at } : null; }
@@ -310,7 +322,8 @@ async function adminPost(req, res, path, query) {
       name: input.name,
       prompt: input.prompt,
       tone: input.tone || "",
-      kind: input.kind || "channel",
+      kind: ["channel", "follow"].includes(input.kind) ? input.kind : "channel",
+      published: input.published === "1",
       schedule,
       connectorIds: readConnectorIds(input),
     });
@@ -318,19 +331,16 @@ async function adminPost(req, res, path, query) {
     return backWith(res, "/admin/channels", "ok", "频道已创建");
   }
 
-  const channelInstantiate = path.match(/^\/admin\/channels\/([^/]+)\/instantiate$/);
-  if (channelInstantiate) {
-    const input2 = await formBody(req);
-    const preset = db.prepare("SELECT * FROM channels WHERE id=? AND kind='preset'").get(channelInstantiate[1]);
-    if (!preset) return backWith(res, "/admin/channels", "error", "预设不存在");
-    const target = input2.userId || preset.user_id;
-    try {
-      const newId = instantiatePreset(db, preset.id, target);
-      audit(user.id, "channel.instantiate", "channel", newId, { presetId: preset.id });
-      return backWith(res, "/admin/channels", "ok", `已从预设「${preset.name}」创建频道`);
-    } catch (e) {
-      return backWith(res, "/admin/channels", "error", e.message);
-    }
+  // 公开状态只由管理员切换：普通用户没有公开入口，本期也不开放。
+  const channelPublish = path.match(/^\/admin\/channels\/([^/]+)\/publish$/);
+  if (channelPublish) {
+    const row = db.prepare("SELECT * FROM channels WHERE id=? AND deleted_at IS NULL").get(channelPublish[1]);
+    if (!row) return backWith(res, "/admin/channels", "error", "频道不存在");
+    // 请求体已在 adminPost 开头统一解析；这里不能再次读取，否则拿到的是空对象。
+    const publish = input.published === "1";
+    db.prepare("UPDATE channels SET published=?, updated_at=? WHERE id=?").run(publish ? 1 : 0, now(), row.id);
+    audit(user.id, publish ? "channel.publish" : "channel.unpublish", "channel", row.id, { subscribers: subscriptionCount(db, row.id) });
+    return backWith(res, `/admin/channels/${row.id}`, "ok", publish ? "已公开，其他用户可以订阅" : "已取消公开，现有订阅者不再可见");
   }
 
   const channelEdit = path.match(/^\/admin\/channels\/([^/]+)\/edit$/);
@@ -345,9 +355,11 @@ async function adminPost(req, res, path, query) {
     const schedule = readSchedule(input);
     if (schedule === null) return backWithDraft(res, `/admin/channels/${row.id}`, "error", "采集时间格式不正确，应为 00:00–23:59 的 HH:MM", user.id, editModal, editDraft);
     const ids = readConnectorIds(input);
-    const kind = ["channel", "follow", "preset"].includes(input.kind) ? input.kind : row.kind;
-    db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, kind=?, schedule_json=?, connector_ids_json=?, updated_at=? WHERE id=?")
-      .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, JSON.stringify(schedule), JSON.stringify(ids), now(), row.id);
+    const kind = ["channel", "follow"].includes(input.kind) ? input.kind : row.kind;
+    // published 未出现在表单里（如旧页面）时保持原值，避免编辑器把它悄悄关掉。
+    const published = input.published === undefined ? row.published : (input.published === "1" ? 1 : 0);
+    db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, kind=?, published=?, schedule_json=?, connector_ids_json=?, updated_at=? WHERE id=?")
+      .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, published, JSON.stringify(schedule), JSON.stringify(ids), now(), row.id);
     audit(user.id, "channel.update", "channel", row.id);
     return backWith(res, `/admin/channels/${row.id}`, "ok", "配置已保存");
   }
@@ -585,7 +597,20 @@ async function route(req, res) {
     if (!admin) return error(res, 401, "unauthorized", "Admin session required");
     try {
       if (method === "GET" && path === "/admin/api/users") return json(res, 200, pageFrom(req, listRows("SELECT id,name,created_at AS createdAt FROM users ORDER BY created_at DESC")));
-      if (method === "GET" && path === "/admin/api/channels") return json(res, 200, pageFrom(req, listRows("SELECT * FROM channels WHERE deleted_at IS NULL ORDER BY created_at DESC").map(channel)));
+      if (method === "GET" && path === "/admin/api/channels") return json(res, 200, pageFrom(req, listRows("SELECT * FROM channels WHERE deleted_at IS NULL ORDER BY created_at DESC").map(row => ({ ...channel(row, admin.id), subscribers: subscriptionCount(db, row.id) }))));
+      // 管理员可切换公开状态；订阅者数量不影响调度。
+      const adminChannelApi = path.match(/^\/admin\/api\/channels\/([^/]+)$/);
+      if (adminChannelApi && method === "PATCH") {
+        const input = await body(req);
+        const row = db.prepare("SELECT * FROM channels WHERE id=? AND deleted_at IS NULL").get(adminChannelApi[1]);
+        if (!row) return error(res, 404, "not_found", "Channel not found");
+        if (input.published !== undefined) {
+          if (typeof input.published !== "boolean") return error(res, 400, "invalid_input", "published must be a boolean");
+          db.prepare("UPDATE channels SET published=?, updated_at=? WHERE id=?").run(input.published ? 1 : 0, now(), row.id);
+          audit(admin.id, input.published ? "channel.publish" : "channel.unpublish", "channel", row.id);
+        }
+        return json(res, 200, { ...channel(db.prepare("SELECT * FROM channels WHERE id=?").get(row.id), admin.id), subscribers: subscriptionCount(db, row.id) });
+      }
       if (method === "POST" && path === "/admin/api/channels") { const input = await body(req); if (!input.userId || !input.name || !input.prompt) return error(res, 400, "invalid_input", "userId, name and prompt are required"); const owner = db.prepare("SELECT id FROM users WHERE id=?").get(input.userId); if (!owner) return error(res, 404, "not_found", "User not found"); const id = createChannel(db, input.userId, input); audit(admin.id, "channel.create", "channel", id, input); return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(id))); }
       if (method === "POST" && path === "/admin/api/users") {
         const input = await body(req);
@@ -612,8 +637,8 @@ async function route(req, res) {
         return json(res, 200, connector(db.prepare("SELECT * FROM connectors WHERE id=?").get(row.id)));
       }
       if (connectorApi && method === "DELETE") return error(res, 405, "method_not_allowed", "Connectors are declared in code and cannot be deleted from the admin API");
-      if (method === "GET" && path === "/admin/api/presets") return json(res, 200, pageFrom(req, listRows("SELECT * FROM channels WHERE kind='preset' AND deleted_at IS NULL ORDER BY created_at DESC").map(channel)));
-      if (method === "POST" && path === "/admin/api/presets") { const input = await body(req); if (!input.name || !input.prompt) return error(res, 400, "invalid_input", "name and prompt are required"); const owner = db.prepare("SELECT id FROM users WHERE password_hash IS NOT NULL ORDER BY created_at LIMIT 1").get(); if (!owner) return error(res, 409, "no_owner", "创建预设需要至少一个有密码的账号"); const presetId = createChannel(db, owner.id, { name: input.name, prompt: input.prompt, tone: input.tone || "", schedule: input.schedule || {}, connectorIds: input.connectorIds || [], kind: "preset" }); audit(admin.id, "preset.create", "channel", presetId); return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(presetId))); }
+      // 预设已下线：订阅是关系而不是频道类型。公开状态用 PATCH /admin/api/channels/:id 的 published 字段。
+      if (path === "/admin/api/presets") return error(res, 404, "presets_removed", "预设已移除；请用频道列表的 published 字段管理公开状态");
       if (method === "GET" && path === "/admin/api/providers") return json(res, 200, pageFrom(req, listRows("SELECT * FROM model_providers ORDER BY created_at DESC").map(safeProvider)));
       if (method === "POST" && path === "/admin/api/providers") { const input = await body(req); if (!input.name || !input.kind) return error(res, 400, "invalid_input", "name and kind are required"); const providerId = crypto.randomUUID(); db.prepare("INSERT INTO model_providers(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)").run(providerId, input.name, input.kind, JSON.stringify(input.config || {}), now()); audit(admin.id, "provider.create", "provider", providerId); return json(res, 201, safeProvider(db.prepare("SELECT * FROM model_providers WHERE id=?").get(providerId))); }
       if (method === "GET" && path === "/admin/api/runs") return json(res, 200, pageFrom(req, listRows("SELECT r.*,c.name AS channelName FROM runs r JOIN channels c ON c.id=r.channel_id ORDER BY r.created_at DESC").map(row => ({ ...runDto(row), channelName: row.channelName }))));
@@ -676,7 +701,17 @@ async function route(req, res) {
     const user = bearerUser(req);
     if (!user) return error(res, 401, "unauthorized", "Bearer session required; POST /api/v1/login to get one");
     try {
-      if (method === "GET" && path === "/api/v1/channels") return json(res, 200, pageFrom(req, listRows("SELECT * FROM channels WHERE user_id=? AND deleted_at IS NULL ORDER BY created_at DESC", [user.id]).map(channel)));
+      // 默认：自己创建的 + 已订阅的。discover=1：全部已公开频道（含自己创建的），供客户端展示可订阅列表。
+      if (method === "GET" && path === "/api/v1/channels") {
+        const discover = u.searchParams.get("discover");
+        const rows = discover === "1" || discover === "true"
+          ? listRows("SELECT * FROM channels WHERE deleted_at IS NULL AND published=1 ORDER BY created_at DESC")
+          : listRows(
+            `SELECT c.* FROM channels c WHERE ${VISIBLE_CHANNELS_SQL} ORDER BY c.created_at DESC`,
+            [user.id, user.id]
+          );
+        return json(res, 200, pageFrom(req, rows.map(row => channel(row, user.id))));
+      }
 
       // 用户自建频道：没有预设也能用。kind 固定 channel——不允许自建 preset。
       if (method === "POST" && path === "/api/v1/channels") {
@@ -703,7 +738,7 @@ async function route(req, res) {
           kind: "channel",
         });
         audit(user.id, "channel.create", "channel", channelId);
-        return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(channelId)));
+        return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(channelId), user.id));
       }
 
       // 只读配置：客户端要显示「时间按哪个时区解释」。
@@ -718,9 +753,9 @@ async function route(req, res) {
         const rows = listRows(
           `SELECT b.*, c.name AS channel_name, c.kind AS channel_kind
              FROM briefs b JOIN channels c ON c.id = b.channel_id
-            WHERE c.user_id = ? AND c.deleted_at IS NULL
+            WHERE ${VISIBLE_CHANNELS_SQL}
             ORDER BY b.created_at DESC, b.id DESC`,
-          [user.id]
+          [user.id, user.id]
         );
         const page = pageFrom(req, rows);
         return json(res, 200, {
@@ -735,33 +770,61 @@ async function route(req, res) {
         return json(res, 200, { items: rows, nextCursor: null });
       }
 
-      // 预设模板：供客户端新建频道时选择，可实例化为自己的频道。
+      // 预设接口已下线：订阅是关系而不是类型，用 /channels/:id/subscribe 与 /channels/:id/fork。
       if (method === "GET" && path === "/api/v1/presets") {
-        const rows = listRows(
-          "SELECT id, name, prompt, tone, schedule_json, connector_ids_json FROM channels WHERE kind='preset' AND deleted_at IS NULL ORDER BY created_at"
-        ).map(row => ({
-          id: row.id,
-          name: row.name,
-          prompt: row.prompt,
-          tone: row.tone,
-          schedule: parseJson(row.schedule_json, {}),
-          connectorIds: parseJson(row.connector_ids_json, []),
-        }));
-        return json(res, 200, { items: rows, nextCursor: null });
+        return error(res, 404, "presets_removed", "预设已移除；请用 GET /api/v1/channels?discover=1 发现可订阅频道，用 POST /api/v1/channels/:id/subscribe 订阅");
+      }
+      if (method === "POST" && /^\/api\/v1\/presets\/[^/]+\/instantiate$/.test(path)) {
+        return error(res, 404, "presets_removed", "实例化已移除；订阅频道用 POST /api/v1/channels/:id/subscribe，fork 用 POST /api/v1/channels/:id/fork");
       }
 
-      const presetInstantiate = path.match(/^\/api\/v1\/presets\/([^/]+)\/instantiate$/);
-      if (method === "POST" && presetInstantiate) {
+      const subMatch = path.match(/^\/api\/v1\/channels\/([^/]+)\/subscribe$/);
+      if (subMatch && method === "POST") {
+        const input = await body(req);
+        const color = normalizeSubscriptionColor(input.color ?? "");
+        if (color === null) return error(res, 400, "invalid_input", `color must be at most ${SUBSCRIPTION_COLOR_MAX} characters`);
         try {
-          const newId = instantiatePreset(db, presetInstantiate[1], user.id);
-          audit(user.id, "channel.instantiate", "channel", newId, { presetId: presetInstantiate[1] });
-          return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(newId)));
+          const { subscription, created } = subscribeChannel(db, user.id, subMatch[1], color || "");
+          audit(user.id, created ? "channel.subscribe" : "channel.subscribe.repeat", "channel", subMatch[1], { color: subscription.color });
+          return json(res, created ? 201 : 200, { id: subscription.id, channelId: subscription.channel_id, color: subscription.color, createdAt: subscription.created_at, subscribed: true });
         } catch (e) {
-          return error(res, 404, "not_found", e.message);
+          // 客户端要按 code 区分「不存在」「是别人的私有频道」与「自己的频道」三种原因。
+          const status = e.code === "not_found" ? 404 : e.code === "not_published" ? 403 : 409;
+          return error(res, status, e.code || "invalid_request", e.message);
+        }
+      }
+      if (subMatch && method === "DELETE") {
+        const removed = unsubscribeChannel(db, user.id, subMatch[1]);
+        if (!removed) return error(res, 404, "not_found", "Subscription not found");
+        audit(user.id, "channel.unsubscribe", "channel", subMatch[1]);
+        return json(res, 200, { channelId: subMatch[1], subscribed: false });
+      }
+      if (subMatch && method === "PATCH") {
+        const input = await body(req);
+        const color = normalizeSubscriptionColor(input.color);
+        if (color === undefined || color === null) return error(res, 400, "invalid_input", `color must be a string of at most ${SUBSCRIPTION_COLOR_MAX} characters`);
+        // 只有颜色可写：其余字段一律忽略，避免订阅者以为自己改了频道配置。
+        if (!updateSubscriptionColor(db, user.id, subMatch[1], color)) return error(res, 404, "not_found", "Subscription not found");
+        audit(user.id, "channel.subscription.color", "channel", subMatch[1], { color });
+        return json(res, 200, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(subMatch[1]), user.id));
+      }
+
+      const forkMatch = path.match(/^\/api\/v1\/channels\/([^/]+)\/fork$/);
+      if (method === "POST" && forkMatch) {
+        const input = await body(req);
+        try {
+          const newId = forkChannel(db, user.id, forkMatch[1], {
+            name: typeof input.name === "string" && input.name.trim() ? input.name.trim() : undefined,
+          });
+          audit(user.id, "channel.fork", "channel", newId, { sourceChannelId: forkMatch[1] });
+          return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(newId), user.id));
+        } catch (e) {
+          const status = e.code === "not_found" ? 404 : 403;
+          return error(res, status, e.code || "invalid_request", e.message);
         }
       }
       const cm = path.match(/^\/api\/v1\/channels\/([^/]+)$/);
-      if (method === "GET" && cm) { const row = db.prepare("SELECT * FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(cm[1], user.id); return row ? json(res, 200, channel(row)) : error(res, 404, "not_found", "Channel not found"); }
+      if (method === "GET" && cm) { const row = liveChannel(db, cm[1], user.id); return row ? json(res, 200, channel(row, user.id)) : error(res, 404, "not_found", "Channel not found"); }
       // 删除自己的频道：软删除，历史数据保留。
       if (method === "DELETE" && cm) {
         const row = db.prepare("SELECT id, name FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(cm[1], user.id);
@@ -777,7 +840,7 @@ async function route(req, res) {
         }
       }
 
-      if (method === "PATCH" && cm) { const input = await body(req); const row = db.prepare("SELECT * FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(cm[1], user.id); if (!row) return error(res, 404, "not_found", "Channel not found"); if (row.kind === "preset") return error(res, 409, "preset_read_only", "预设是模板，不能直接修改；请实例化后再改"); if (db.prepare("SELECT count(*) AS c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(cm[1]).c) return error(res, 409, "busy", "Channel is not idle"); const fields = ["name", "prompt", "tone", "enabled"]; const sets = [], args = []; for (const key of fields) if (input[key] !== undefined) { sets.push(`${key}=?`); args.push(key === "enabled" ? (input[key] ? 1 : 0) : input[key]); } if (input.schedule !== undefined) {
+      if (method === "PATCH" && cm) { const input = await body(req); const row = db.prepare("SELECT * FROM channels WHERE id=? AND deleted_at IS NULL").get(cm[1]); if (!row) return error(res, 404, "not_found", "Channel not found"); if (row.user_id !== user.id) return error(res, 403, "subscriber_read_only", "订阅者不能修改频道；请先 fork 成自己的频道"); if (db.prepare("SELECT count(*) AS c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(cm[1]).c) return error(res, 409, "busy", "Channel is not idle"); const fields = ["name", "prompt", "tone", "enabled"]; const sets = [], args = []; for (const key of fields) if (input[key] !== undefined) { sets.push(`${key}=?`); args.push(key === "enabled" ? (input[key] ? 1 : 0) : input[key]); } if (input.schedule !== undefined) {
     // 与 POST 共用同一套校验：形状、日期键、时刻范围都要过，否则越界值会从 PATCH 绕过。
     const schedule = validateSchedule(input.schedule);
     if (schedule === null) return error(res, 400, "invalid_input", "schedule must be { day: [\"HH:MM\", ...] } with day in mon..sun and time in 00:00-23:59");
@@ -787,26 +850,32 @@ async function route(req, res) {
     const unknown = validateConnectorIds(input.connectorIds);
     if (unknown.length) return error(res, 400, "invalid_connector", `Unknown or disabled connector: ${unknown.join(", ")}`);
     sets.push("connector_ids_json=?"); args.push(JSON.stringify(input.connectorIds));
-  } if (sets.length) { sets.push("updated_at=?"); args.push(now(), cm[1]); db.prepare(`UPDATE channels SET ${sets.join(",")} WHERE id=?`).run(...args); audit(user.id, "channel.update", "channel", cm[1], input); } return json(res, 200, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(cm[1]))); }
-      const briefs = path.match(/^\/api\/v1\/channels\/([^/]+)\/briefs$/); if (method === "GET" && briefs) { const owner = db.prepare("SELECT id FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(briefs[1], user.id); if (!owner) return error(res, 404, "not_found", "Channel not found"); return json(res, 200, pageFrom(req, listRows("SELECT * FROM briefs WHERE channel_id=? ORDER BY created_at DESC", [briefs[1]]).map(brief))); }
+  } if (sets.length) { sets.push("updated_at=?"); args.push(now(), cm[1]); db.prepare(`UPDATE channels SET ${sets.join(",")} WHERE id=?`).run(...args); audit(user.id, "channel.update", "channel", cm[1], input); } return json(res, 200, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(cm[1]), user.id)); }
+      // 订阅者与创建者读同一份日报：可见性按频道关系判断，不按 user_id。
+      const briefs = path.match(/^\/api\/v1\/channels\/([^/]+)\/briefs$/);
+      if (method === "GET" && briefs) {
+        if (!liveChannel(db, briefs[1], user.id)) return error(res, 404, "not_found", "Channel not found");
+        return json(res, 200, pageFrom(req, listRows("SELECT * FROM briefs WHERE channel_id=? ORDER BY created_at DESC", [briefs[1]]).map(brief)));
+      }
       const run = path.match(/^\/api\/v1\/channels\/([^/]+)\/run$/);
       if (method === "POST" && run) {
-        const c = db.prepare("SELECT id, kind FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(run[1], user.id);
+        const c = db.prepare("SELECT id, user_id FROM channels WHERE id=? AND deleted_at IS NULL").get(run[1]);
         if (!c) return error(res, 404, "not_found", "Channel not found");
-        if (c.kind === "preset") return error(res, 409, "preset_read_only", "预设是模板，不参与运行；请实例化后再触发");
+        // 订阅者只读：公开频道由服务端按创建者的时间表统一调度，订阅者不能手动追加运行。
+        if (c.user_id !== user.id) return error(res, 403, "subscriber_read_only", "订阅者不能触发运行；服务端会按频道时间表统一产出");
         // 去重由 runEngine.start 的写事务保证，这里只按结果分支。
         const result = runEngine.start(c.id, "manual");
         if (result.rejected === "busy") return error(res, 409, "busy", `Channel already has ${result.active} active run(s)`);
         audit(user.id, "run.manual", "channel", c.id, result);
         return json(res, 202, result);
       }
-      const runs = path.match(/^\/api\/v1\/channels\/([^/]+)\/runs$/); if (method === "GET" && runs) { const owner = db.prepare("SELECT id FROM channels WHERE id=? AND user_id=? AND deleted_at IS NULL").get(runs[1], user.id); if (!owner) return error(res, 404, "not_found", "Channel not found"); return json(res, 200, pageFrom(req, listRows("SELECT * FROM runs WHERE channel_id=? ORDER BY created_at DESC", [runs[1]]).map(runDto))); }
+      const runs = path.match(/^\/api\/v1\/channels\/([^/]+)\/runs$/); if (method === "GET" && runs) { if (!liveChannel(db, runs[1], user.id)) return error(res, 404, "not_found", "Channel not found"); return json(res, 200, pageFrom(req, listRows("SELECT * FROM runs WHERE channel_id=? ORDER BY created_at DESC", [runs[1]]).map(runDto))); }
       const runStatus = path.match(/^\/api\/v1\/runs\/([^/]+)$/); if (method === "GET" && runStatus) { const row = liveRun(db, runStatus[1], user.id); return row ? json(res, 200, runDto(row)) : error(res, 404, "not_found", "Run not found"); }
-      const item = path.match(/^\/api\/v1\/briefs\/([^/]+)\/items\/([^/]+)$/); if (method === "GET" && item) { const row = db.prepare("SELECT i.* FROM items i JOIN briefs b ON b.run_id=i.run_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND i.id=? AND c.user_id=? AND c.deleted_at IS NULL").get(item[1], item[2], user.id); if (!row) return error(res, 404, "not_found", "Item not found"); return json(res, 200, { id: row.id, title: row.title, url: row.url, publishedAt: row.published_at, metadata: parseJson(row.metadata_json, {}), content: await readFile(row.content_path, "utf8") }); }
+      const item = path.match(/^\/api\/v1\/briefs\/([^/]+)\/items\/([^/]+)$/); if (method === "GET" && item) { const row = db.prepare(`SELECT i.* FROM items i JOIN briefs b ON b.run_id=i.run_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND i.id=? AND ${VISIBLE_CHANNELS_SQL}`).get(item[1], item[2], user.id, user.id); if (!row) return error(res, 404, "not_found", "Item not found"); return json(res, 200, { id: row.id, title: row.title, url: row.url, publishedAt: row.published_at, metadata: parseJson(row.metadata_json, {}), content: await readFile(row.content_path, "utf8") }); }
       const briefMatch = path.match(/^\/api\/v1\/briefs\/([^/]+)$/); if (method === "GET" && briefMatch) { const row = liveBrief(db, briefMatch[1], user.id); return row ? json(res, 200, brief(row)) : error(res, 404, "not_found", "Brief not found"); }
       const asks = path.match(/^\/api\/v1\/briefs\/([^/]+)\/ask$/);
       if (asks && (method === "GET" || method === "POST")) {
-        const owner = db.prepare("SELECT s.id, b.sections_json FROM sessions s JOIN briefs b ON b.id=s.brief_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND c.user_id=? AND c.deleted_at IS NULL").get(asks[1], user.id);
+        const owner = db.prepare(`SELECT s.id, b.sections_json FROM sessions s JOIN briefs b ON b.id=s.brief_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND ${VISIBLE_CHANNELS_SQL}`).get(asks[1], user.id, user.id);
         if (!owner) return error(res, 404, "not_found", "Brief not found");
         if (method === "POST") {
           const input = await body(req);
@@ -871,13 +940,13 @@ async function route(req, res) {
         const since = u.searchParams.get("since") || "1970-01-01T00:00:00.000Z";
         // 两个子查询都必须排除已删除频道，否则客户端会拿到找不到频道的孤儿数据。
         const briefs = listRows(
-          "SELECT b.id,b.channel_id,b.title,b.created_at FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE c.user_id=? AND c.deleted_at IS NULL AND b.created_at>? ORDER BY b.created_at, b.id",
-          [user.id, since]
+          `SELECT b.id,b.channel_id,b.title,b.created_at FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE ${VISIBLE_CHANNELS_SQL} AND b.created_at>? ORDER BY b.created_at, b.id`,
+          [user.id, user.id, since]
         ).map(row => ({ id: row.id, channelId: row.channel_id, title: row.title, createdAt: row.created_at }));
         const channels = listRows(
-          "SELECT id,name,enabled,updated_at FROM channels WHERE user_id=? AND deleted_at IS NULL AND updated_at>? ORDER BY updated_at",
-          [user.id, since]
-        ).map(row => ({ id: row.id, name: row.name, enabled: Boolean(row.enabled), updatedAt: row.updated_at }));
+          `SELECT c.id,c.name,c.enabled,c.published,c.updated_at FROM channels c WHERE ${VISIBLE_CHANNELS_SQL} AND c.updated_at>? ORDER BY c.updated_at`,
+          [user.id, user.id, since]
+        ).map(row => ({ id: row.id, name: row.name, enabled: Boolean(row.enabled), published: Boolean(row.published), updatedAt: row.updated_at }));
         return json(res, 200, { briefs, channels });
       }
       return error(res, 404, "not_found", "Endpoint not found");

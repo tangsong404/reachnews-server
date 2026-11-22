@@ -16,7 +16,7 @@ export function buildContext(db, extras = {}) {
   const counts = {
     channels: get("SELECT count(*) c FROM channels").c,
     briefs: get("SELECT count(*) c FROM briefs").c,
-    presets: get("SELECT count(*) c FROM presets").c,
+    subscriptions: get("SELECT count(*) c FROM channel_subscriptions").c,
     runs: get("SELECT count(*) c FROM runs").c,
     connectors: get("SELECT count(*) c FROM connectors").c,
     providers: get("SELECT count(*) c FROM model_providers").c,
@@ -134,20 +134,22 @@ export function overviewPage(ctx) {
 /* ----------------------------------------------------------------- channels */
 
 export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} } = {}) {
-  const kindFilter = ["channel", "follow", "preset"].includes(query.kind) ? query.kind : "";
+  // 筛选改为按公开状态：预设类型已取消，订阅是关系而不是类型。
+  const publishedFilter = ["published", "private"].includes(query.published) ? query.published : "";
   const rows = ctx.all(`SELECT c.*, (SELECT count(*) FROM briefs b WHERE b.channel_id=c.id) AS brief_count,
-      (SELECT count(*) FROM runs r WHERE r.channel_id=c.id) AS run_count
-    FROM channels c WHERE c.deleted_at IS NULL ${kindFilter ? "AND c.kind=?" : ""} ORDER BY c.created_at DESC`,
-    ...(kindFilter ? [kindFilter] : []));
+      (SELECT count(*) FROM runs r WHERE r.channel_id=c.id) AS run_count,
+      (SELECT count(*) FROM channel_subscriptions s WHERE s.channel_id=c.id) AS subscriber_count
+    FROM channels c WHERE c.deleted_at IS NULL ${publishedFilter ? "AND c.published=?" : ""} ORDER BY c.created_at DESC`,
+    ...(publishedFilter ? [publishedFilter === "published" ? 1 : 0] : []));
   const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
   const connectors = ctx.all("SELECT id,name,kind FROM connectors WHERE removed=0 ORDER BY name");
 
   const body = `
     ${flashes(ok, bad)}
     <div class="searchbar">
-      <a class="btn sm${kindFilter === "" ? " primary" : ""}" href="/admin/channels">全部</a>
-      ${[["channel", "用户频道"], ["follow", "用户跟踪"], ["preset", "预设"]]
-        .map(([k, label]) => `<a class="btn sm${kindFilter === k ? " primary" : ""}" href="/admin/channels?kind=${k}">${label}</a>`).join("")}
+      <a class="btn sm${publishedFilter === "" ? " primary" : ""}" href="/admin/channels">全部</a>
+      ${[["published", "已公开"], ["private", "私有"]]
+        .map(([k, label]) => `<a class="btn sm${publishedFilter === k ? " primary" : ""}" href="/admin/channels?published=${k}">${label}</a>`).join("")}
     </div>
     <section class="card">
       <div class="card-head"><h2>频道列表</h2><span class="meta">${rows.length} 个</span></div>
@@ -157,13 +159,15 @@ export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} 
             columns: [
               { label: "名称", cell: c => `<a class="cell-link truncate" href="/admin/channels/${esc(c.id)}" title="${esc(c.name)}">${esc(c.name)}</a>` },
               { label: "类型", cell: c => `<span class="pill">${esc(CHANNEL_KIND_LABEL[c.kind] || c.kind)}</span>` },
+              { label: "公开", cell: c => (c.published ? `<span class="badge ok">已公开</span>` : `<span class="badge neutral">私有</span>`) },
+              { label: "订阅", cls: "num", cell: c => String(c.subscriber_count) },
               { label: "状态", cell: c => enabledBadge(c.enabled) },
               { label: "日报", cls: "num", cell: c => String(c.brief_count) },
               { label: "运行", cls: "num", cell: c => String(c.run_count) },
               { label: "最近更新", cls: "nowrap", cell: c => fmtTime(c.updated_at, { short: true }) },
               { label: "操作", cls: "nowrap", cell: c => `<span class="row-actions">
                 <button type="button" class="btn sm quiet" data-modal-open="${esc(channelModalId(c.id))}">编辑</button>
-                ${c.kind === "preset" ? `<form method="post" action="/admin/channels/${esc(c.id)}/instantiate" style="display:inline"><button class="btn sm">实例化</button></form>` : ""}
+                <button type="button" class="btn sm quiet" data-modal-open="modal-subs-${esc(c.id)}">订阅者</button>
                 <button type="button" class="btn sm danger" data-modal-open="modal-del-${esc(c.id)}">删除</button>
               </span>` },
             ],
@@ -175,6 +179,7 @@ export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} 
     </section>
 
     ${rows.map(c => channelEditorModal({ id: channelModalId(c.id), users, connectors, channel: c, timeZone: currentTimeZone(ctx) })).join("")}
+    ${rows.map(c => subscribersModal(ctx, c)).join("")}
     ${rows.map(c => deleteChannelModal(c)).join("")}
     ${channelEditorModal({ id: "modal-channel-new", users, connectors, channel: null, timeZone: currentTimeZone(ctx), draft: draft?.modalId === "modal-channel-new" ? draft.values : null })}`;
 
@@ -202,6 +207,8 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
   const schedule = draft?.schedule ?? (isNew ? {} : JSON.parse(channel.schedule_json || "{}"));
   const selected = new Set(draft?.connectorIds ?? (isNew ? [] : JSON.parse(channel.connector_ids_json || "[]")));
   const kind = draft?.kind || channel?.kind || "channel";
+  // 草稿不覆盖公开状态时沿用频道现值；新建默认私有。
+  const published = draft?.published !== undefined ? draft.published === "1" : Boolean(channel?.published);
   const valueOf = (key, fallback) => draft ? (draft[key] ?? "") : fallback;
 
   const timeRows = WEEK.map(([key, label]) => {
@@ -237,10 +244,17 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
           <select class="inp" id="${esc(id)}-user" name="userId">
             ${users.map(u => `<option value="${esc(u.id)}"${(draft ? draft.userId === u.id : (!isNew && channel.user_id === u.id)) ? " selected" : ""}>${esc(u.name)}</option>`).join("")}
           </select>
-          <span class="hint">预设实例化时会复制到所选用户名下。</span>
+          <span class="hint">频道归属于该用户；公开后其他用户可订阅，但只有归属者能编辑。</span>
         </div>
         <div class="field"><label for="${esc(id)}-prompt">提示词</label><textarea class="inp" id="${esc(id)}-prompt" name="prompt" required placeholder="希望追踪什么信息？">${esc(valueOf("prompt", isNew ? "" : channel.prompt))}</textarea></div>
         <div class="field"><label for="${esc(id)}-tone">口吻（可选）</label><input class="inp" id="${esc(id)}-tone" name="tone" value="${esc(valueOf("tone", isNew ? "" : channel.tone))}" placeholder="冷静、具体"></div>
+        <div class="field"><label for="${esc(id)}-published">公开状态</label>
+          <select class="inp" id="${esc(id)}-published" name="published">
+            <option value="0"${published ? "" : " selected"}>私有 · 只有归属者可见</option>
+            <option value="1"${published ? " selected" : ""}>已公开 · 其他用户可以订阅</option>
+          </select>
+          <span class="hint">公开频道由服务端按上面的时间表统一产出一期日报，所有订阅者读同一份。</span>
+        </div>
         <div class="field">
           <label for="${esc(id)}-connectors">连接器（可多选）</label>
           ${selected.size
@@ -290,6 +304,30 @@ function deleteChannelModal(c) {
   </dialog>`;
 }
 
+/** 订阅者列表：公开频道产出一份日报，订阅者只是读，不改任何配置。 */
+export function subscribersModal(ctx, c) {
+  const subs = ctx.all(
+    `SELECT s.*, u.name FROM channel_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.channel_id=? ORDER BY s.created_at`,
+    c.id
+  );
+  const list = subs.length
+    ? `<div class="rows">${subs.map(s => `<div class="row">
+        <div class="t"><b class="truncate" title="${esc(s.name)}">${esc(s.name)}</b><small>订阅于 ${fmtTime(s.created_at)}</small></div>
+        ${s.color ? `<span class="pill"><span class="dot" style="background:${esc(s.color)}"></span>${esc(s.color)}</span>` : `<span class="badge neutral">无颜色</span>`}
+      </div>`).join("")}</div>`
+    : emptyBlock("还没有订阅者", c.published ? "把频道公开后，其他用户就能订阅。" : "该频道当前是私有的，对非创建者不可见。");
+  return modal({
+    id: `modal-subs-${c.id}`,
+    title: `订阅者 · ${c.name}`,
+    formAction: `/admin/channels/${c.id}/publish`,
+    submitLabel: c.published ? "取消公开" : "设为公开",
+    body: `<input type="hidden" name="published" value="${c.published ? "0" : "1"}">
+      <div class="note" style="margin-bottom:12px">${c.published ? "该频道已公开：服务端按创建者的时间表统一产出一期日报，全部订阅者读同一份。" : "该频道未公开：只有创建者可见，也不会出现在可订阅列表中。"}</div>
+      <dl class="kv" style="margin-bottom:12px"><dt>订阅人数</dt><dd>${subs.length}</dd></dl>
+      ${list}`,
+  });
+}
+
 export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = null } = {}) {
   const allConnectors = ctx.all("SELECT * FROM connectors ORDER BY name");
   const enabledIds = new Set(JSON.parse(channel.connector_ids_json || "[]"));
@@ -307,6 +345,12 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
     .join("，") || "未设置时间表";
 
   const editModalId = channelModalId(channel.id);
+  const subscriberCount = ctx.get("SELECT count(*) AS c FROM channel_subscriptions WHERE channel_id=?", channel.id).c;
+  // 公开状态只由管理员切换；订阅者数量不影响调度。
+  const publishForm = `<form method="post" action="/admin/channels/${esc(channel.id)}/publish" style="display:inline">
+      <input type="hidden" name="published" value="${channel.published ? "0" : "1"}">
+      <button class="btn sm">${channel.published ? "取消公开" : "设为公开"}</button>
+    </form>`;
 
   const body = `
     ${flashes(ok, bad)}
@@ -344,11 +388,13 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
 
       <div class="stack">
         <section class="card">
-          <div class="card-head"><h2>配置</h2><button type="button" class="btn sm" data-modal-open="${esc(editModalId)}"${busy ? " disabled" : ""}>编辑</button></div>
+          <div class="card-head"><h2>配置</h2><span class="row-actions"><button type="button" class="btn sm" data-modal-open="${esc(editModalId)}"${busy ? " disabled" : ""}>编辑</button>${publishForm}</span></div>
           <div class="card-body">
             <dl class="kv">
               <dt>频道 ID</dt><dd>${shortId(channel.id, 12)}</dd>
               <dt>类型</dt><dd><span class="pill">${esc(CHANNEL_KIND_LABEL[channel.kind] || channel.kind)}</span></dd>
+              <dt>公开</dt><dd>${channel.published ? `<span class="badge ok">已公开</span>` : `<span class="badge neutral">私有</span>`}</dd>
+              <dt>订阅者</dt><dd>${subscriberCount} 人</dd>
               <dt>状态</dt><dd>${enabledBadge(channel.enabled)}</dd>
               <dt>时间表</dt><dd>${esc(scheduleText)}</dd>
               <dt>时区</dt><dd>${esc(ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai")}</dd>
@@ -458,41 +504,10 @@ export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null
 
 /* ------------------------------------------------------------------ presets */
 
-export function presetsPage(ctx, { ok = "", bad = "" } = {}) {
-  const rows = ctx.all("SELECT * FROM presets ORDER BY created_at DESC");
-  const body = `
-    ${flashes(ok, bad)}
-    <div class="stack">
-      <section class="card">
-        <div class="card-head"><h2>预设模板</h2><span class="meta">${rows.length} 个</span></div>
-        ${
-          rows.length
-            ? `<div class="rows">${rows.map(p => `<div class="row">
-                <div class="t"><b>${esc(p.name)}</b><small>${esc((p.prompt || "").slice(0, 90))}</small></div>
-                <span class="pill">${esc(p.tone || "默认口吻")}</span>
-              </div>`).join("")}</div>`
-            : emptyBlock("还没有预设模板", "预设用于快速实例化一个频道。")
-        }
-      </section>
-
-      ${modal({
-        id: "modal-preset",
-        title: "新建预设",
-        submitLabel: "保存预设",
-        formAction: "/admin/presets",
-        body: `<div class="field"><label for="ps-name">名称</label><input class="inp" id="ps-name" name="name" required placeholder="AI 前沿"></div>
-          <div class="field"><label for="ps-tone">口吻</label><input class="inp" id="ps-tone" name="tone" placeholder="冷静、具体、不吹不黑"></div>
-          <div class="field"><label for="ps-prompt">提示词</label><textarea class="inp" id="ps-prompt" name="prompt" required placeholder="追踪过去 24 小时内…"></textarea></div>`,
-      })}
-    </div>`;
-  return pageShell(ctx, {
-    active: "presets",
-    title: "预设模板",
-    eyebrow: "Content",
-    description: "用户实例化预设时会一次性拷贝，之后各改各的。",
-    actions: modalButton({ id: "modal-preset", label: "新建预设" }),
-    body,
-  });
+// 预设页已下线：订阅是关系而不是频道类型。保留这个导出只是为了让旧的导入不要炸，
+// 实际路由已重定向到频道页。
+export function presetsPage() {
+  throw new Error("预设页已下线；公开状态与订阅者在频道页管理");
 }
 
 /* ------------------------------------------------------------------ pending */

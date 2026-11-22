@@ -599,7 +599,7 @@ test("channel editor is one shared modal with dropdowns and time picker", async 
     db,
     all: (sql, ...a) => db.prepare(sql).all(...a),
     get: (sql, ...a) => db.prepare(sql).get(...a),
-    counts: { channels: 1, briefs: 0, presets: 0, runs: 0, connectors: 9, providers: 0, users: 1, pending: 0 },
+    counts: { channels: 1, briefs: 0, subscriptions: 0, runs: 0, connectors: 9, providers: 0, users: 1, pending: 0 },
     user: { name: "admin" },
   };
   const html = channelsPage(ctx, {});
@@ -654,7 +654,7 @@ test("channel page has no connector sidebar card", async () => {
     db,
     all: (sql, ...a) => db.prepare(sql).all(...a),
     get: (sql, ...a) => db.prepare(sql).get(...a),
-    counts: { channels: 0, briefs: 0, presets: 0, runs: 0, connectors: 9, providers: 0, users: 1, pending: 0 },
+    counts: { channels: 0, briefs: 0, subscriptions: 0, runs: 0, connectors: 9, providers: 0, users: 1, pending: 0 },
     user: { name: "admin" },
   };
   const html = channelsPage(ctx, {});
@@ -662,36 +662,109 @@ test("channel page has no connector sidebar card", async () => {
   db.close();
 });
 
-test("presets are a channel kind and instantiate into a real channel", async () => {
-  const { instantiatePreset, CHANNEL_KINDS } = await import("../src/domain.mjs");
-  assert.deepEqual([...CHANNEL_KINDS], ["channel", "follow", "preset"], "频道应有三种类型");
+test("subscriptions are a relation, not a channel kind", async () => {
+  const { CHANNEL_KINDS, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, forkChannel, subscriptionCount } = await import("../src/domain.mjs");
+  assert.deepEqual([...CHANNEL_KINDS], ["channel", "follow"], "频道只剩两种类型：订阅不再是类型");
   const { mkdtempSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { openDatabase } = await import("../src/db.mjs");
   const { syncConnectors, CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
   const { createChannel, createUser } = await import("../src/domain.mjs");
-  const dir = mkdtempSync(join(tmpdir(), "reach-preset-"));
-  const db = openDatabase(join(dir, "p.sqlite"));
+  const dir = mkdtempSync(join(tmpdir(), "reach-sub-"));
+  const db = openDatabase(join(dir, "s.sqlite"));
   syncConnectors(db);
-  const user = createUser(db, { name: "admin", token: "t", password: "correct-horse-battery" });
-  const presetId = createChannel(db, user.id, {
-    name: "安全频道模板", prompt: "安全动态", tone: "直接",
-    schedule: { mon: ["08:00"] }, connectorIds: [CONNECTOR_INSTANCES[0].id], kind: "preset",
+  const owner = createUser(db, { name: "owner", token: "t1", password: "correct-horse-battery" });
+  const reader = createUser(db, { name: "reader", token: "t2", password: "correct-horse-battery" });
+
+  const sharedId = createChannel(db, owner.id, {
+    name: "安全频道", prompt: "安全动态", tone: "直接",
+    schedule: { mon: ["08:00"] }, connectorIds: [CONNECTOR_INSTANCES[0].id], published: true,
   });
 
-  const newId = instantiatePreset(db, presetId, user.id);
-  const created = db.prepare("SELECT * FROM channels WHERE id=?").get(newId);
-  assert.equal(created.kind, "channel", "实例化结果应是用户频道");
-  assert.equal(created.name, "安全频道模板");
-  assert.equal(created.prompt, "安全动态");
-  assert.equal(created.tone, "直接");
-  assert.deepEqual(JSON.parse(created.schedule_json), { mon: ["08:00"] }, "时间表应被复制");
-  assert.deepEqual(JSON.parse(created.connector_ids_json), [CONNECTOR_INSTANCES[0].id], "连接器应被复制");
+  // 订阅是关系：写入 channel_subscriptions，不新增频道行。
+  const before = db.prepare("SELECT count(*) c FROM channels").get().c;
+  const first = subscribeChannel(db, reader.id, sharedId, "#123456");
+  assert.equal(first.created, true);
+  assert.equal(first.subscription.color, "#123456");
+  assert.equal(db.prepare("SELECT count(*) c FROM channels").get().c, before, "订阅不创建频道");
 
-  const preset = db.prepare("SELECT * FROM channels WHERE id=?").get(presetId);
-  assert.equal(preset.kind, "preset", "原预设不应被改动");
+  // 幂等。
+  const again = subscribeChannel(db, reader.id, sharedId, "#ffffff");
+  assert.equal(again.created, false, "重复订阅不造第二条");
+  assert.equal(again.subscription.id, first.subscription.id);
+  assert.equal(subscriptionCount(db, sharedId), 1);
+
+  // 只能改颜色。
+  assert.equal(updateSubscriptionColor(db, reader.id, sharedId, "#abcdef"), true);
+  assert.equal(db.prepare("SELECT color FROM channel_subscriptions WHERE id=?").get(first.subscription.id).color, "#abcdef");
+
+  // 自己的频道不能订阅。
+  assert.throws(() => subscribeChannel(db, owner.id, sharedId), /自己的频道/);
+
+  // 私有频道不能订阅。
+  const privateId = createChannel(db, owner.id, { name: "私有", prompt: "p" });
+  assert.throws(() => subscribeChannel(db, reader.id, privateId), /还没有公开/);
+
+  // fork：复制配置，并自动取消原订阅。
+  const forkedId = forkChannel(db, reader.id, sharedId);
+  const forked = db.prepare("SELECT * FROM channels WHERE id=?").get(forkedId);
+  assert.equal(forked.user_id, reader.id, "fork 后归自己");
+  assert.equal(forked.kind, "channel");
+  assert.equal(forked.prompt, "安全动态", "复制提示词");
+  assert.deepEqual(JSON.parse(forked.schedule_json), { mon: ["08:00"] }, "复制时间表");
+  assert.deepEqual(JSON.parse(forked.connector_ids_json), [CONNECTOR_INSTANCES[0].id], "复制连接器");
+  assert.equal(forked.published, 0, "fork 得到的是私有频道");
+  assert.equal(subscriptionCount(db, sharedId), 0, "fork 后原订阅自动取消");
+
+  // 原频道本身没被改动。
+  const source = db.prepare("SELECT * FROM channels WHERE id=?").get(sharedId);
+  assert.equal(source.prompt, "安全动态");
+
+  // 取消订阅：幂等、不动频道与日报。
+  subscribeChannel(db, reader.id, sharedId);
+  assert.equal(unsubscribeChannel(db, reader.id, sharedId), true);
+  assert.equal(unsubscribeChannel(db, reader.id, sharedId), false, "重复取消返回 false");
+  assert.ok(db.prepare("SELECT 1 FROM channels WHERE id=?").get(sharedId), "频道不被删除");
   db.close();
+});
+
+test("legacy kind='preset' channels migrate to published-but-disabled channels", async () => {
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { DatabaseSync } = await import("node:sqlite");
+  const { openDatabase } = await import("../src/db.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "reach-migrate-"));
+  const file = join(dir, "m.sqlite");
+
+  // 先造一个「旧世界」的库：有 kind='preset'、没有 published 列。
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL);
+    INSERT INTO users VALUES ('usr_owner','admin','hash','2026-01-01T00:00:00.000Z');
+    CREATE TABLE channels (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL, tone TEXT NOT NULL DEFAULT '', schedule_json TEXT NOT NULL DEFAULT '{}', connector_ids_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'channel', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    INSERT INTO channels VALUES ('chn_preset','usr_owner','安全频道模板','安全动态','直接','{"mon":["08:00"]}','[]',1,'preset','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z');
+    INSERT INTO channels VALUES ('chn_normal','usr_owner','普通频道','p','','{}','[]',1,'channel','2026-01-02T00:00:00.000Z','2026-01-02T00:00:00.000Z');`);
+  legacy.close();
+
+  const db = openDatabase(file);
+  const migrated = db.prepare("SELECT * FROM channels WHERE id='chn_preset'").get();
+  assert.equal(migrated.kind, "channel", "预设降级为普通频道");
+  assert.equal(migrated.published, 1, "迁移后已公开，可被订阅");
+  assert.equal(migrated.enabled, 0, "迁移不能让频道突然开始产出");
+  assert.equal(migrated.prompt, "安全动态", "其余字段不变");
+
+  const normal = db.prepare("SELECT * FROM channels WHERE id='chn_normal'").get();
+  assert.equal(normal.published, 0, "普通频道不会被顺带公开");
+  assert.equal(normal.enabled, 1);
+
+  // 重入：再次打开库不应重复处理，也不报错。
+  const kinds = db.prepare("SELECT count(*) c FROM channels WHERE kind='preset'").get().c;
+  assert.equal(kinds, 0, "不应残留 preset 类型");
+  db.close();
+  const reopened = openDatabase(file);
+  assert.equal(reopened.prepare("SELECT count(*) c FROM channels WHERE kind='preset'").get().c, 0);
+  reopened.close();
 });
 
 /* --------------------------- A43 运行入队原子性 */

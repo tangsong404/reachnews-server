@@ -22,7 +22,6 @@ const PAGES = [
   ["connectors", "/admin/connectors", "连接器"],
   ["providers", "/admin/providers", "模型"],
   ["users", "/admin/users", "用户"],
-  ["presets", "/admin/presets", "预设模板"],
   ["pending", "/admin/pending", "待确认变更"],
   ["audit", "/admin/audit", "审计"],
   ["settings", "/admin/settings", "设置"],

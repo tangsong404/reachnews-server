@@ -11,8 +11,9 @@ export function isDue(schedule, date = new Date(), timeZone = "Asia/Shanghai") {
 }
 export function dueChannels(db, date = new Date(), timeZone = "Asia/Shanghai") {
   const { day, time } = scheduleKey(date, timeZone);
-  // 软删除的频道不再参与调度；预设只作模板，也不参与调度（否则会产出找不到频道的孤儿日报）。
-  return db.prepare("SELECT * FROM channels WHERE enabled=1 AND deleted_at IS NULL AND kind != 'preset'").all().filter(channel => {
+  // 软删除的频道不再参与调度。
+  // 公开频道由创建者这一份配置统一调度：订阅者数量不产生额外运行，服务端只产出一期日报。
+  return db.prepare("SELECT * FROM channels WHERE enabled=1 AND deleted_at IS NULL").all().filter(channel => {
     try { const schedule = JSON.parse(channel.schedule_json); return Array.isArray(schedule?.[day]) && schedule[day].includes(time); } catch { return false; }
   });
 }

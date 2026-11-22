@@ -45,6 +45,7 @@ async function loginAs(username, password) {
 test.after(() => child?.kill());
 
 const auth = () => ({ authorization: `Bearer ${token}` });
+const otherAuthHeader = () => ({ authorization: `Bearer ${otherToken}` });
 const get = async (path, headers = auth()) => { const r = await fetch(base + path, { headers }); return { status: r.status, body: await r.json() }; };
 
 test("list endpoints use cursor pagination shape and RFC3339 timestamps", async () => {
@@ -308,42 +309,145 @@ test("A32 cursor never leaks deleted channel briefs", async () => {
   for (const c of cursor.body.channels) assert.equal(typeof c.enabled, "boolean", "enabled 应为布尔");
 });
 
-test("A33 preset is template-only: not scheduled, not runnable, but listable and instantiable", async () => {
+test("A33 subscriptions: published channel is shared, subscriber cannot write, fork copies config", async () => {
   const { dueChannels } = await import("../src/scheduler.mjs");
-  const { softDeleteChannel } = await import("../src/domain.mjs");
+  const { openDatabase } = await import("../src/db.mjs");
   const probe = openDatabase(dbPath);
   const owner = probe.prepare("SELECT id FROM users WHERE name='owner'").get().id;
   const schedule = { mon: ["08:00"] };
-  const presetId = createChannel(probe, owner, { name: "安全模板", prompt: "安全动态", tone: "直接", schedule, kind: "preset" });
+  // 已公开、已启用的频道：共享给订阅者，由服务端统一调度。
+  const sharedId = createChannel(probe, owner, { name: "安全频道", prompt: "安全动态", tone: "直接", schedule, published: true });
   probe.close();
 
-  // 不参与调度
-  const due = dueChannels(openDatabase(dbPath), new Date("2026-11-19T00:00:00.000Z")).map(c => c.id);
-  assert.ok(!due.includes(presetId), "预设不应被调度");
+  // 公开频道照常参与调度（订阅人数不产生额外运行）。
+  // 2026-11-16T00:00:00Z = 上海时间周一 08:00。
+  const due = dueChannels(openDatabase(dbPath), new Date("2026-11-16T00:00:00.000Z")).map(c => c.id);
+  assert.ok(due.includes(sharedId), "公开频道应参与调度");
 
-  // 可枚举
-  const presets = await get("/api/v1/presets");
-  assert.equal(presets.status, 200);
-  assert.ok(presets.body.items.some(p => p.id === presetId), "应能列出预设作模板");
+  // 预设接口已下线。
+  assert.equal((await get("/api/v1/presets")).status, 404, "预设列表应已下线");
 
-  // 不能被 PATCH
-  const patch = await fetch(base + `/api/v1/channels/${presetId}`, {
-    method: "PATCH", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ name: "hacked" }),
+  // 订阅者是另一个用户：other 订阅 owner 的公开频道。
+  const subscriber = { ...otherAuthHeader(), "content-type": "application/json" };
+
+  // 可发现：discover=1 列出已公开频道，并带着订阅状态。
+  const discover = await get("/api/v1/channels?discover=1", otherAuthHeader());
+  assert.equal(discover.status, 200);
+  const found = discover.body.items.find(c => c.id === sharedId);
+  assert.ok(found, "应能在可订阅列表里找到公开频道");
+  assert.equal(found.subscribed, false, "还没订阅");
+  assert.equal(found.published, true);
+
+  // 订阅。
+  const sub = await fetch(base + `/api/v1/channels/${sharedId}/subscribe`, {
+    method: "POST", headers: subscriber, body: JSON.stringify({ color: "#ff8800" }),
   });
-  assert.equal(patch.status, 409, "预设应只读");
+  assert.equal(sub.status, 201);
+  const subscription = await sub.json();
+  assert.equal(subscription.color, "#ff8800");
 
-  // 不能被触发运行
-  const run = await fetch(base + `/api/v1/channels/${presetId}/run`, { method: "POST", headers: auth() });
-  assert.equal(run.status, 409, "预设不应能被触发运行");
+  // 重复订阅幂等：返回 200 且不造第二条。
+  const again = await fetch(base + `/api/v1/channels/${sharedId}/subscribe`, {
+    method: "POST", headers: subscriber, body: "{}",
+  });
+  assert.equal(again.status, 200, "重复订阅应幂等");
+  assert.equal((await again.json()).id, subscription.id, "应返回同一条订阅");
 
-  // 可实例化为自己的频道
-  const inst = await fetch(base + `/api/v1/presets/${presetId}/instantiate`, { method: "POST", headers: auth() });
-  assert.equal(inst.status, 201);
-  const created = await inst.json();
-  assert.equal(created.kind, "channel");
-  assert.equal(created.prompt, "安全动态");
-  assert.deepEqual(created.schedule, schedule);
+  // 订阅后默认列表里能看到，并带订阅标识与颜色。
+  const mine = await get("/api/v1/channels", otherAuthHeader());
+  const listed = mine.body.items.find(c => c.id === sharedId);
+  assert.ok(listed, "订阅后应出现在自己的列表里");
+  assert.equal(listed.owner, "subscriber");
+  assert.equal(listed.subscribed, true);
+  assert.equal(listed.subscriptionColor, "#ff8800");
+  assert.equal(listed.prompt, "安全动态", "读得到共享配置");
+
+  // 订阅者只读：不能改、不能触发运行、不能删除。
+  assert.equal((await fetch(base + `/api/v1/channels/${sharedId}`, {
+    method: "PATCH", headers: subscriber, body: JSON.stringify({ name: "hacked" }),
+  })).status, 403, "订阅者不能 PATCH");
+  assert.equal((await fetch(base + `/api/v1/channels/${sharedId}/run`, { method: "POST", headers: otherAuthHeader() })).status, 403, "订阅者不能触发运行");
+
+  // 只能改颜色，其余字段被忽略。
+  const recolor = await fetch(base + `/api/v1/channels/${sharedId}/subscribe`, {
+    method: "PATCH", headers: subscriber,
+    body: JSON.stringify({ color: "#00aaff", prompt: "改写提示词", schedule: { mon: ["09:00"] } }),
+  });
+  assert.equal(recolor.status, 200);
+  const recolored = await recolor.json();
+  assert.equal(recolored.subscriptionColor, "#00aaff");
+  assert.equal(recolored.prompt, "安全动态", "订阅者不能改提示词");
+  assert.deepEqual(recolored.schedule, schedule, "订阅者不能改时间表");
+
+  // fork：复制配置成自己的频道，并自动取消原订阅。
+  const fork = await fetch(base + `/api/v1/channels/${sharedId}/fork`, {
+    method: "POST", headers: subscriber, body: "{}",
+  });
+  assert.equal(fork.status, 201);
+  const forked = await fork.json();
+  assert.equal(forked.kind, "channel", "fork 得到自己的普通频道");
+  assert.equal(forked.prompt, "安全动态", "复制提示词");
+  assert.equal(forked.tone, "直接", "复制口吻");
+  assert.deepEqual(forked.schedule, schedule, "复制时间表");
+  assert.equal(forked.owner, "creator", "fork 后是自己的频道");
+  assert.equal(forked.subscribed, false, "fork 后不再订阅");
+  assert.equal((await get(`/api/v1/channels/${sharedId}`, otherAuthHeader())).status, 404, "取消订阅后原频道立即不可见");
+});
+
+test("A33c unpublishing hides the channel from subscribers but keeps the relation", async () => {
+  const probe = openDatabase(dbPath);
+  const owner = probe.prepare("SELECT id FROM users WHERE name='owner'").get().id;
+  const chId = createChannel(probe, owner, { name: "会取消公开的频道", prompt: "p", published: true });
+  probe.close();
+
+  const sub = { ...otherAuthHeader(), "content-type": "application/json" };
+  assert.equal((await fetch(base + `/api/v1/channels/${chId}/subscribe`, { method: "POST", headers: sub, body: "{}" })).status, 201);
+  assert.equal((await get(`/api/v1/channels/${chId}`, otherAuthHeader())).status, 200, "公开时订阅者可见");
+
+  // 管理员取消公开。
+  const off = await fetch(base + `/admin/channels/${chId}/publish`, {
+    method: "POST",
+    headers: { cookie: await adminCookie(), "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ published: "0" }),
+    redirect: "manual",
+  });
+  assert.equal(off.status, 303);
+
+  assert.equal((await get(`/api/v1/channels/${chId}`, otherAuthHeader())).status, 404, "取消公开后订阅者立即不可见");
+  const mine = await get("/api/v1/channels", otherAuthHeader());
+  assert.ok(!mine.body.items.some(c => c.id === chId), "取消公开后不出现在订阅者列表");
+  const cursor = await get("/api/v1/cursor", otherAuthHeader());
+  assert.ok(!cursor.body.channels.some(c => c.id === chId), "cursor 也不应再返回");
+
+  // 关系仍在：重新公开即恢复。
+  await fetch(base + `/admin/channels/${chId}/publish`, {
+    method: "POST",
+    headers: { cookie: await adminCookie(), "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ published: "1" }),
+    redirect: "manual",
+  });
+  assert.equal((await get(`/api/v1/channels/${chId}`, otherAuthHeader())).status, 200, "重新公开后订阅关系自动恢复");
+});
+
+test("A33b own channel cannot be subscribed; private channel is not discoverable", async () => {
+  const probe = openDatabase(dbPath);
+  const owner = probe.prepare("SELECT id FROM users WHERE name='owner'").get().id;
+  const privateId = createChannel(probe, owner, { name: "私有频道", prompt: "p" });
+  probe.close();
+
+  // 私有频道不出现在可发现列表（对任何人都一样）。
+  const discover = await get("/api/v1/channels?discover=1");
+  assert.ok(!discover.body.items.some(c => c.id === privateId), "私有频道不应出现在可订阅列表");
+
+  // 别人订阅私有频道被拒绝：不是自己的、也没公开。
+  assert.equal((await fetch(base + `/api/v1/channels/${privateId}/subscribe`, { method: "POST", headers: otherAuthHeader() })).status, 403, "非创建者不能订阅私有频道");
+  // 连详情也读不到：私有频道对非创建者不可见。
+  assert.equal((await fetch(base + `/api/v1/channels/${privateId}`, { headers: otherAuthHeader() })).status, 404, "私有频道对非创建者不可见");
+
+  // 自己的频道不需要订阅。
+  const own = await fetch(base + `/api/v1/channels/${privateId}/subscribe`, { method: "POST", headers: auth() });
+  assert.equal(own.status, 409, "订阅自己的频道应被拒绝");
+  assert.equal((await own.json()).error.code, "own_channel");
 });
 
 test("A34 brief and run endpoints 404 for deleted channel", async () => {
@@ -699,7 +803,7 @@ test("A11 numeric columns use tabular-nums and right alignment", async () => {
 
 test("A34 invalid JSON on admin api returns 400", async () => {
   const cookie = await adminCookie();
-  for (const path of ["/admin/api/channels", "/admin/api/users", "/admin/api/providers", "/admin/api/presets"]) {
+  for (const path of ["/admin/api/channels", "/admin/api/users", "/admin/api/providers"]) {
     const res = await fetch(base + path, {
       method: "POST", headers: { cookie, "content-type": "application/json" }, body: "{not json",
     });
@@ -752,19 +856,26 @@ test("A62 failed modal submission keeps draft and reopens", async () => {
 
 /* --------------------------- 第二轮验收发现的 5 项缺陷 */
 
-test("A20/A77 channel list supports kind filter", async () => {
-  const html = await (await fetch(base + "/admin/channels", { headers: { cookie: await adminCookie() } })).text();
-  // 四个筛选项都在
-  for (const label of ["全部", "用户频道", "用户跟踪", "预设"]) {
+test("A20/A77 channel list filters by publication state", async () => {
+  const cookie = await adminCookie();
+  const html = await (await fetch(base + "/admin/channels", { headers: { cookie } })).text();
+  // 筛选项改按公开状态：预设类型已取消。
+  for (const label of ["全部", "已公开", "私有"]) {
     assert.match(html, new RegExp(`>${label}<`), `应有「${label}」筛选项`);
   }
-  // 带 kind 参数能过滤
-  const cookie = await adminCookie();
-  const all = await (await fetch(base + "/admin/channels", { headers: { cookie } })).text();
-  const allRows = (all.match(/data-expandable="1"/g) || []).length;
-  const preset = await (await fetch(base + "/admin/channels?kind=preset", { headers: { cookie } })).text();
-  const presetRows = (preset.match(/data-expandable="1"/g) || []).length;
-  assert.ok(presetRows <= allRows, "筛选后行数不应增加");
+  // 预设作为类型与入口都已下线：没有预设筛选项，也没有实例化按钮。
+  assert.doesNotMatch(html, /href="\/admin\/channels\?kind=/, "不应再有按 kind 筛选的链接");
+  assert.doesNotMatch(html, />实例化</, "实例化按钮应移除");
+  assert.doesNotMatch(html, /预设模板/, "预设页不应再出现在导航与页面中");
+
+  const all = (html.match(/data-expandable="1"/g) || []).length;
+  const published = ((await (await fetch(base + "/admin/channels?published=published", { headers: { cookie } })).text()).match(/data-expandable="1"/g) || []).length;
+  const priv = ((await (await fetch(base + "/admin/channels?published=private", { headers: { cookie } })).text()).match(/data-expandable="1"/g) || []).length;
+  assert.ok(published <= all && priv <= all, "筛选后行数不应增加");
+  assert.equal(published + priv, all, "已公开 + 私有应覆盖全部频道");
+  // 非法筛选值回退为全部。
+  const bogus = ((await (await fetch(base + "/admin/channels?published=bogus", { headers: { cookie } })).text()).match(/data-expandable="1"/g) || []).length;
+  assert.equal(bogus, all, "非法筛选值应回退为全部");
 });
 
 test("A81 chosen connectors render as removable tags", async () => {

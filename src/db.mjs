@@ -9,7 +9,7 @@ export function openDatabase(file = process.env.DB_PATH || "data/reach-news.sqli
   db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON;");
   db.exec(`CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, prompt TEXT NOT NULL, tone TEXT NOT NULL DEFAULT '', schedule_json TEXT NOT NULL DEFAULT '{}', connector_ids_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'channel', deleted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, prompt TEXT NOT NULL, tone TEXT NOT NULL DEFAULT '', schedule_json TEXT NOT NULL DEFAULT '{}', connector_ids_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'channel', published INTEGER NOT NULL DEFAULT 0, deleted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS connectors (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, removed INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'unknown', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, channel_id TEXT NOT NULL REFERENCES channels(id), state TEXT NOT NULL, trigger TEXT NOT NULL, started_at TEXT, finished_at TEXT, missed_reason TEXT, resume_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), connector_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, published_at TEXT, content_path TEXT NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS agent_steps (id TEXT PRIMARY KEY, trace_id TEXT NOT N
 CREATE TABLE IF NOT EXISTS agent_tool_calls (id TEXT PRIMARY KEY, step_id TEXT NOT NULL REFERENCES agent_steps(id), trace_id TEXT NOT NULL, run_id TEXT NOT NULL, seq INTEGER NOT NULL, tool_name TEXT NOT NULL, args_json TEXT NOT NULL DEFAULT '{}', result_text TEXT NOT NULL DEFAULT '', is_error INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL, finished_at TEXT, duration_ms INTEGER);
 CREATE INDEX IF NOT EXISTS idx_channels_user ON channels(user_id);
 CREATE INDEX IF NOT EXISTS idx_channels_kind ON channels(kind);
+-- 订阅是「用户 × 频道」的关系，不是一种频道类型；颜色是订阅者唯一可写字段。
+CREATE TABLE IF NOT EXISTS channel_subscriptions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), channel_id TEXT NOT NULL REFERENCES channels(id), color TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, UNIQUE(user_id, channel_id));
+CREATE INDEX IF NOT EXISTS idx_channel_subscriptions_channel ON channel_subscriptions(channel_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_channel_subscriptions_user ON channel_subscriptions(user_id, created_at);
 -- 登录失败计数：用于简单限流，避免暴力猜测密码。
 -- 弹窗表单的一次性草稿：提交失败后回填，读一次即删。
 CREATE TABLE IF NOT EXISTS form_drafts (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, modal_id TEXT NOT NULL, values_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
@@ -62,6 +66,13 @@ function migrate(db) {
   // 频道软删除：deleted_at 非空表示已删除，记录保留以便追溯。
   const channelColumns = new Set(db.prepare("PRAGMA table_info(channels)").all().map(c => c.name));
   if (!channelColumns.has("deleted_at")) db.exec("ALTER TABLE channels ADD COLUMN deleted_at TEXT");
+  // 公开频道：管理员可把频道公开给其他用户订阅；普通用户没有公开入口。
+  if (!channelColumns.has("published")) db.exec("ALTER TABLE channels ADD COLUMN published INTEGER NOT NULL DEFAULT 0");
+  // 索引建在迁移之后：旧库的 channels 还没有 published 列，先建索引会报 no such column。
+  db.exec("CREATE INDEX IF NOT EXISTS idx_channels_published ON channels(published, deleted_at)");
+  // 存量预设降级为普通频道：已公开但停用，由管理员决定何时启用。
+  // 订阅是关系而非类型，因此 preset 这个 kind 不再保留。
+  migratePresets(db);
 
   // 会话按用途隔离：admin（后台页面）与 mobile（手机端 API）互不通用。
   const sessionColumns = new Set(db.prepare("PRAGMA table_info(admin_sessions)").all().map(c => c.name));
@@ -75,6 +86,26 @@ function migrate(db) {
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_name ON users(name)");
   } catch {
     // 已存在同名历史用户：保留数据，登录时按最早创建的一个处理。
+  }
+}
+
+/**
+ * 存量 `kind='preset'` 迁移。
+ *
+ * 预设不再是频道类型：它变成「已公开、但停用的普通频道」，由管理员决定何时启用。
+ * 已存在同名普通频道或迁移目标本身已是普通频道时不重复处理，保证可重入。
+ */
+function migratePresets(db) {
+  const presets = db.prepare("SELECT id FROM channels WHERE kind='preset'").all();
+  if (!presets.length) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    // enabled=0：迁移本身不能让这些频道突然开始产出真实日报并分发给订阅者。
+    db.prepare("UPDATE channels SET kind='channel', published=1, enabled=0, updated_at=? WHERE kind='preset'").run(now());
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* 事务可能已结束 */ }
+    throw error;
   }
 }
 export const now = () => new Date().toISOString();
