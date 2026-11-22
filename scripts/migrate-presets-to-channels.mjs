@@ -43,14 +43,16 @@ function main() {
   }
   const db = open(DB_PATH);
 
-  if (!hasTable(db, "presets")) {
-    console.log("没有 presets 表，无需迁移。");
+  // presets 表可能早已不存在：本次迁移的主力是 channels 里遗留的 kind='preset'。
+  const hasPresetsTable = hasTable(db, "presets");
+  if (!hasPresetsTable && !hasColumn(db, "channels", "kind")) {
+    console.log("既没有 presets 表也没有 channels.kind 列，无需迁移。");
     db.close();
     return;
   }
 
   const admin = db.prepare("SELECT id,name FROM users WHERE name='admin' AND password_hash IS NOT NULL ORDER BY created_at LIMIT 1").get();
-  const presets = db.prepare("SELECT * FROM presets ORDER BY created_at").all();
+  const presets = hasPresetsTable ? db.prepare("SELECT * FROM presets ORDER BY created_at").all() : [];
 
   console.log(`\n数据库：${DB_PATH}`);
   console.log(`模式：${APPLY ? "APPLY（将实际迁移）" : "DRY-RUN（只报告）"}\n`);
@@ -61,6 +63,13 @@ function main() {
     process.exit(1);
   }
   console.log(`预设归属：${admin.name}（${admin.id}）\n`);
+
+  // 脚本要写 published，而旧库可能还没有这一列——补列是迁移的前置条件。
+  // openDatabase 通常会在启动时补，但「先迁移再启动」的顺序要求脚本自己负责。
+  if (!hasColumn(db, "channels", "published")) {
+    db.exec("ALTER TABLE channels ADD COLUMN published INTEGER NOT NULL DEFAULT 0");
+    console.log("已为 channels 补充 published 列。\n");
+  }
 
   // 已经被旧脚本迁成 kind='preset' 的频道，也要一并降级。
   const legacyPresetChannels = hasColumn(db, "channels", "kind")
