@@ -226,6 +226,9 @@ textarea.inp{min-height:80px;resize:vertical}
 .sec-item h4{font-size:13px;font-weight:600;margin-bottom:4px;color:var(--ink)}
 .sec-item p{margin:0;font-size:12.5px;color:var(--muted);line-height:1.55}
 .sec-item .ids{margin-top:6px;display:flex;gap:6px;flex-wrap:wrap}
+/* 日报摘要：正文之前的一段概述，与正文视觉上区分开。 */
+.brief-summary{margin:0 0 18px;padding:12px 14px;border-left:3px solid var(--indigo);background:var(--indigo-soft);border-radius:0 var(--radius-control) var(--radius-control) 0;font-size:13.5px;line-height:1.7;color:var(--ink-2)}
+
 /* 日报正文：成稿要读得舒服，行宽与行距按长文排版，不按表格密度。 */
 .brief-body{max-width:72ch}
 .brief-body p{margin:0 0 14px;font-size:14px;line-height:1.75;color:var(--ink-2)}

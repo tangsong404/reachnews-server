@@ -624,8 +624,9 @@ test("channel editor is one shared modal with dropdowns and time picker", async 
 
   for (const [label, modalHtml] of [["新建", newModal], ["编辑", editModal]]) {
     assert.match(modalHtml, /name="name"/, `${label}应有名称`);
-    assert.match(modalHtml, /name="title"/, `${label}应有标题`);
-    assert.match(modalHtml, /name="description"/, `${label}应有描述`);
+    // 标题与描述属于每一期日报，不属于频道：编辑器里不应有这两个输入。
+    assert.doesNotMatch(modalHtml, /name="title"/, `${label}不应有频道级标题输入`);
+    assert.doesNotMatch(modalHtml, /name="description"/, `${label}不应有频道级描述输入`);
     assert.match(modalHtml, /name="kind"/, `${label}应有类型下拉`);
     assert.match(modalHtml, /name="userId"/, `${label}应有归属用户下拉`);
     assert.match(modalHtml, /name="prompt"/, `${label}应有提示词`);

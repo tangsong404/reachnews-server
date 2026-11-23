@@ -165,15 +165,9 @@ export function forkChannel(db, userId, channelId, overrides = {}) {
 
 export function createChannel(db, userId, input) {
   const channelId = id("chn"), t = now();
-  db.prepare("INSERT INTO channels(id,user_id,name,prompt,tone,schedule_json,connector_ids_json,enabled,kind,published,title,description,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(channelId, userId, input.name, input.prompt || "", input.tone || "", JSON.stringify(input.schedule || {}), JSON.stringify(input.connectorIds || []), input.enabled === false ? 0 : 1, input.kind || "channel", input.published === true ? 1 : 0, input.title || "", input.description || "", t, t);
+  // 频道只承载配置；标题与描述属于每一期日报，不在这里存。
+  db.prepare("INSERT INTO channels(id,user_id,name,prompt,tone,schedule_json,connector_ids_json,enabled,kind,published,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(channelId, userId, input.name, input.prompt || "", input.tone || "", JSON.stringify(input.schedule || {}), JSON.stringify(input.connectorIds || []), input.enabled === false ? 0 : 1, input.kind || "channel", input.published === true ? 1 : 0, t, t);
   return channelId;
-}
-
-/** 频道的展示标题：没填 title 时回退到 name，绝不留空白。 */
-export function channelDisplayTitle(channel) {
-  const title = String(channel?.title || "").trim();
-  if (title) return title;
-  return String(channel?.name || "").trim();
 }
 export function createFollowFromBrief(db, userId, briefId, input = {}) {
   const source = db.prepare("SELECT b.*, c.prompt, c.tone, c.schedule_json, c.connector_ids_json FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND c.user_id=?").get(briefId, userId);
@@ -205,13 +199,13 @@ export function addItem(db, { runId, connectorId, title, url, content, published
  * `body` 是给人读的精写成稿，由模型决定取舍；缺失时存 NULL，客户端按 sections 降级。
  * 两者互不依赖：正文可以少，原始条目不能少。
  */
-export function publishBrief(db, { runId, channelId, title, sections, body = null, memorySummary = "" }) {
+export function publishBrief(db, { runId, channelId, title, summary = null, sections, body = null, memorySummary = "" }) {
   const current = db.prepare("SELECT state,channel_id FROM runs WHERE id=?").get(runId); if (!current || current.channel_id !== channelId) throw new Error("run not found");
   // 频道被删除后不应再产出日报，否则会出现找不到频道的孤儿内容。
   if (!db.prepare("SELECT 1 FROM channels WHERE id=? AND deleted_at IS NULL").get(channelId)) throw new Error("channel deleted"); if (current.state !== "writing") throw new Error(`cannot publish run in ${current.state}`);
   const briefId = id("brf"), t = now();
   db.exec("BEGIN IMMEDIATE");
-  try { db.prepare("INSERT INTO briefs(id,run_id,channel_id,title,sections_json,body_json,memory_summary,created_at) VALUES(?,?,?,?,?,?,?,?)").run(briefId, runId, channelId, title, JSON.stringify(sections), body === null || body === undefined ? null : JSON.stringify(body), memorySummary, t); db.prepare("UPDATE runs SET state='published',finished_at=? WHERE id=? AND state='writing'").run(t, runId); db.prepare("INSERT INTO sessions(id,brief_id,summary,created_at) VALUES(?,?,?,?)").run(id("ses"), briefId, memorySummary, t); db.exec("COMMIT"); } catch (e) { db.exec("ROLLBACK"); throw e; }
+  try { db.prepare("INSERT INTO briefs(id,run_id,channel_id,title,summary,sections_json,body_json,memory_summary,created_at) VALUES(?,?,?,?,?,?,?,?,?)").run(briefId, runId, channelId, title, summary === null || summary === undefined || String(summary).trim() === "" ? null : String(summary).trim(), JSON.stringify(sections), body === null || body === undefined ? null : JSON.stringify(body), memorySummary, t); db.prepare("UPDATE runs SET state='published',finished_at=? WHERE id=? AND state='writing'").run(t, runId); db.prepare("INSERT INTO sessions(id,brief_id,summary,created_at) VALUES(?,?,?,?)").run(id("ses"), briefId, memorySummary, t); db.exec("COMMIT"); } catch (e) { db.exec("ROLLBACK"); throw e; }
   event(db, runId, "brief.published", { briefId }); return briefId;
 }
 export function applyPendingChange(db, changeId) {

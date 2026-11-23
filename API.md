@@ -79,8 +79,6 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 ```
 
 - `kind` ∈ `channel` / `follow`（**已无 `preset`**：订阅是关系，不是类型）。
-- `title` / `description`：给人看的标题与说明，与 `prompt`（给模型的指令）分开；
-  `title` 为空时用 `displayTitle` 字段拿回退后的展示标题（回退到 `name`）。
 - `published`：是否公开。只有管理员能切换；普通用户没有公开入口。
 - `owner` ∈ `creator` / `subscriber`：当前用户相对该频道是创建者还是订阅者。
 - `subscribed` / `subscriptionColor` / `subscriptionId`：订阅关系的现状；未订阅时为 `false` / `null` / `null`。
@@ -169,6 +167,7 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
   "id": "brf_467e276f-…",
   "channelId": "chn_381b52c9-…",
   "title": "b1",
+  "summary": "本期主线是 OpenSSL 的修复，Synology 的公告值得一并处理。",
   "body": {
     "paragraphs": [
       { "segments": [
@@ -197,6 +196,9 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 | `body` | 给人读的**精写成稿**：由模型重组、取舍、分段，在合适处挂原文链接 | 客户端正文渲染 |
 | `sections` | 本期采集到的**全部条目**，按来源连接器分组 | 兼容旧客户端、管理员核对 |
 
+- `summary`：这一期自己的描述，由模型按本期内容写一到两句；与 `memorySummary`（运行记忆）是两回事。
+  未产出时为 `null`，客户端按无摘要处理。
+- `title`：由模型生成的当期标题，要求具体反映本期内容，不应用频道名充当。
 - `body` 为 `null` 表示这一期没有可读正文（升级前发布，或模型未产出）。此时按 `sections` 渲染。
 - `body.paragraphs[]` 是段落，每段含 `segments[]`；segment 的 `type` 为 `text` 或 `link`。
   `link` 一定带 `url`，且**一定指向本期真实素材**——服务端会丢弃对不上素材的引用（降级为纯文字）。
