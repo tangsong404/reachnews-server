@@ -92,7 +92,7 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
     }
 
     // 写作必须真实成功：模型不可用或返回不可用时记为失败，不静默降级成占位正文。
-    const content = await runWriterFallback({ channel: c, items, signal });
+    const content = await runWriterFallback({ db, channel: c, items, signal });
     const parsed = JSON.parse(content);
     if (!parsed || !Array.isArray(parsed.sections)) throw new Error("writer returned no usable sections");
     const modelSections = parsed;

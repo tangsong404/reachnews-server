@@ -6,6 +6,9 @@ import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashTo
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { syncConnectors } from "./connector-catalog.mjs";
+import { AGENT_ROLES, setAgentPrompt } from "./agent-config.mjs";
+import { parseAndValidateSkill, saveSkill, getSkill, setSkillEnabled, setSkillAgents, deleteSkill } from "./skills.mjs";
+import { extractSkillsFromZip } from "./skill-package.mjs";
 import { traceById } from "./trace.mjs";
 import {
   buildContext,
@@ -14,6 +17,7 @@ import {
   runsPage, runDetailPage,
   connectorsPage, providersPage, usersPage,
   pendingPage, auditPage, settingsPage, agentTracePage,
+  agentsPage, skillsPage,
 } from "./admin/pages.mjs";
 
 const db = openDatabase();
@@ -65,6 +69,44 @@ async function formBody(req) {
     out[key] = all.length > 1 ? all : all[0];
   }
   return out;
+}
+
+/**
+ * 从 multipart/form-data 请求里取出一个文件字段。
+ *
+ * 只支持单个文件的简单表单（技能 zip 上传只用到这种）。
+ * 返回 `{ filename, buffer }`，没找到该字段时返回 null。
+ */
+async function multipartFile(req, fieldName) {
+  const contentType = req.headers["content-type"] || "";
+  const boundaryMatch = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
+  if (!contentType.toLowerCase().startsWith("multipart/form-data") || !boundaryMatch) {
+    throw new Error("请求不是 multipart/form-data");
+  }
+  const boundary = Buffer.from(`--${boundaryMatch[1] || boundaryMatch[2]}`);
+  const chunks = [];
+  for await (const chunk of req) chunks.push(Buffer.from(chunk));
+  const body = Buffer.concat(chunks);
+
+  let index = body.indexOf(boundary);
+  if (index === -1) throw new Error("找不到表单边界");
+  while (index !== -1) {
+    const start = index + boundary.length;
+    // 每个 part 以 CRLF 开始；结束边界后面跟着 --
+    if (body[start] === 0x2d && body[start + 1] === 0x2d) break; // "--" 结束
+    const headerEnd = body.indexOf("\r\n\r\n", start);
+    if (headerEnd === -1) break;
+    const headers = body.slice(start + 2, headerEnd).toString("utf8");
+    const nextBoundary = body.indexOf(boundary, headerEnd + 4);
+    const contentEnd = nextBoundary === -1 ? body.length : nextBoundary - 2; // 去掉尾部 CRLF
+    const nameMatch = /name="([^"]+)"/i.exec(headers);
+    const filenameMatch = /filename="([^"]*)"/i.exec(headers);
+    if (nameMatch && nameMatch[1] === fieldName && filenameMatch) {
+      return { filename: filenameMatch[1], buffer: body.slice(headerEnd + 4, contentEnd) };
+    }
+    index = nextBoundary === -1 ? -1 : nextBoundary;
+  }
+  return null;
 }
 
 const DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
@@ -332,6 +374,41 @@ async function adminPost(req, res, path, query) {
     return res.end();
   }
 
+  // zip 上传是 multipart：必须在 formBody 消费请求体之前单独处理。
+  if (path === "/admin/skills/import") {
+    let uploaded;
+    try {
+      uploaded = await multipartFile(req, "zip");
+    } catch (error) {
+      return backWith(res, "/admin/skills", "error", `读取上传失败：${error.message}`);
+    }
+    if (!uploaded) return backWith(res, "/admin/skills", "error", "没有收到 zip 文件");
+    try {
+      const { skills, rejected } = extractSkillsFromZip(uploaded.buffer, { parseAndValidate: parseAndValidateSkill });
+      let imported = 0;
+      for (const skill of skills) {
+        const skillId = saveSkill(db, {
+          name: skill.name, description: skill.description, body: skill.body,
+          frontmatter: skill.frontmatter, agents: [], enabled: false, source: "zip",
+        });
+        for (const file of skill.files) {
+          db.prepare("INSERT INTO skill_files(id,skill_id,path,content,size,created_at) VALUES(?,?,?,?,?,?)")
+            .run(crypto.randomUUID(), skillId, file.path, file.content, file.size, now());
+        }
+        imported += 1;
+      }
+      audit(user.id, "skill.import", "skill", null, { imported, rejected: rejected.length });
+      if (!imported) {
+        const why = rejected.map(item => `${item.dir}：${item.error}`).join("；");
+        return backWith(res, "/admin/skills", "error", `没有导入任何技能。${why}`);
+      }
+      const tail = rejected.length ? `；跳过 ${rejected.length} 个（${rejected.map(item => `${item.dir}：${item.error}`).join("；")}）` : "";
+      return backWith(res, "/admin/skills", "ok", `已导入 ${imported} 个技能（默认停用，请指定生效 agent 后启用）${tail}`);
+    } catch (error) {
+      return backWith(res, "/admin/skills", "error", `导入被拒绝：${error.message}`);
+    }
+  }
+
   const input = await formBody(req);
 
   if (path === "/admin/channels") {
@@ -493,6 +570,63 @@ async function adminPost(req, res, path, query) {
     return backWith(res, "/admin/pending", "ok", approved ? "已批准并应用" : "已拒绝");
   }
 
+  /* --------------------------------------------------- agent 提示词配置 */
+
+  const agentPrompt = path.match(/^\/admin\/agents\/([a-z]+)(\/reset)?$/);
+  if (agentPrompt) {
+    const role = agentPrompt[1];
+    if (!AGENT_ROLES.includes(role)) return backWith(res, "/admin/agents", "error", "未知的 agent 角色");
+    // reset 等同于保存空字符串
+    const prompt = agentPrompt[2] ? "" : String(input.prompt || "");
+    setAgentPrompt(db, role, prompt, now);
+    audit(user.id, agentPrompt[2] ? "agent.prompt.reset" : "agent.prompt.save", "agent_prompt", role);
+    return backWith(res, "/admin/agents", "ok", agentPrompt[2] ? "已恢复默认提示词" : "提示词已保存，对之后的新运行生效");
+  }
+
+  /* --------------------------------------------------------------- 技能 */
+
+  if (path === "/admin/skills") {
+    const markdown = String(input.markdown || "");
+    const validated = parseAndValidateSkill(markdown);
+    if (!validated.ok) {
+      return backWithDraft(res, "/admin/skills", "error", validated.error, user.id, "skills-editor", { markdown, agents: [].concat(input.agents || []) });
+    }
+    const agents = [].concat(input.agents || []);
+    const skillId = saveSkill(db, { ...validated.skill, agents, enabled: true, source: "inline" });
+    audit(user.id, "skill.create", "skill", skillId, { name: validated.skill.name });
+    return backWith(res, "/admin/skills", "ok", `已创建技能「${validated.skill.name}」`);
+  }
+
+  const skillUpdate = path.match(/^\/admin\/skills\/([^/]+)$/);
+  if (skillUpdate) {
+    const markdown = String(input.markdown || "");
+    const validated = parseAndValidateSkill(markdown);
+    if (!validated.ok) {
+      return backWithDraft(res, `/admin/skills?edit=${encodeURIComponent(skillUpdate[1])}`, "error", validated.error, user.id, "skills-editor", { markdown, agents: [].concat(input.agents || []) });
+    }
+    const skillId = saveSkill(db, { ...validated.skill, agents: [].concat(input.agents || []), enabled: true, source: "inline" });
+    audit(user.id, "skill.update", "skill", skillId);
+    return backWith(res, "/admin/skills", "ok", `已保存技能「${validated.skill.name}」`);
+  }
+
+  const skillToggle = path.match(/^\/admin\/skills\/([^/]+)\/toggle$/);
+  if (skillToggle) {
+    const skill = getSkill(db, skillToggle[1]);
+    if (!skill) return backWith(res, "/admin/skills", "error", "技能不存在");
+    setSkillEnabled(db, skill.id, !skill.enabled);
+    audit(user.id, skill.enabled ? "skill.disable" : "skill.enable", "skill", skill.id);
+    return backWith(res, "/admin/skills", "ok", skill.enabled ? `已停用「${skill.name}」` : `已启用「${skill.name}」`);
+  }
+
+  const skillDelete = path.match(/^\/admin\/skills\/([^/]+)\/delete$/);
+  if (skillDelete) {
+    const skill = getSkill(db, skillDelete[1]);
+    if (!skill) return backWith(res, "/admin/skills", "error", "技能不存在");
+    deleteSkill(db, skill.id);
+    audit(user.id, "skill.delete", "skill", skill.id, { name: skill.name });
+    return backWith(res, "/admin/skills", "ok", `已删除技能「${skill.name}」及其附属文件`);
+  }
+
   if (path === "/admin/settings") {
     for (const [key, max] of [["maxTotal", 64], ["maxCollectors", 32]]) {
       const value = Math.max(1, Math.min(max, Number(input[key]) || 1));
@@ -546,6 +680,12 @@ async function adminGet(req, res, path, query) {
   if (path === "/admin/pending") return wrap(pendingPage(ctx, { ok, bad }));
   if (path === "/admin/audit") return wrap(auditPage(ctx));
   if (path === "/admin/settings") return wrap(settingsPage(ctx, { ok, bad }));
+  if (path === "/admin/agents") return wrap(agentsPage(ctx, { ok, bad }));
+  if (path === "/admin/skills") {
+    const draft = takeFormDraft(query.searchParams.get("draft"));
+    ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
+    return wrap(skillsPage(ctx, { ok, bad, draft, query: Object.fromEntries(query.searchParams) }));
+  }
 
   const channelMatch = path.match(/^\/admin\/channels\/([^/]+)$/);
   if (channelMatch) {

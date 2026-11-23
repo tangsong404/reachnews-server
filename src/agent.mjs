@@ -1,5 +1,7 @@
 import { Type } from "typebox";
 import { normalizeBody, bodyItemIds } from "./brief-body.mjs";
+import { getAgentPrompt, renderPromptTemplate } from "./agent-config.mjs";
+import { renderSkillIndex, skillIndexFor, skillContent } from "./skills.mjs";
 
 let piCore = null;
 let piAi = null;
@@ -34,7 +36,8 @@ function buildModel() {
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128000,
-    maxTokens: 4096,
+    // 写作 agent 要一次性吐出 20 条素材的完整 JSON，4096 会被硬截断成不可解析的输出。
+    maxTokens: 16000,
   };
 }
 
@@ -71,7 +74,7 @@ export async function runChannelAgent({ db, runId, channel, connectors, recorder
     streamFn,
     initialState: {
       model,
-      systemPrompt: buildSystemPrompt(channel),
+      systemPrompt: buildSystemPrompt(channel, skillIndexFor(db, "channel"), db),
       messages: [],
       tools,
     },
@@ -92,6 +95,44 @@ export async function runChannelAgent({ db, runId, channel, connectors, recorder
 }
 
 /** 没有模型摘要时，用原文首句作为条目摘要，保证每条都有可读描述。 */
+/**
+ * 用真实素材构建 sections：按连接器分组，覆盖本期**全部**条目。
+ *
+ * 模型给的分组只用来取摘要；分组结构以真实素材为准——
+ * 模型漏掉的条目会被补齐，编造的 itemId 会被丢弃。
+ */
+function buildSectionsFromItems({ items, connectors, parsed }) {
+  const known = new Set(items.map(item => item.id));
+  const summaries = new Map();
+  for (const group of parsed?.sections || []) {
+    for (const entry of group.items || []) {
+      for (const itemId of entry.itemIds || []) {
+        if (!known.has(itemId)) continue;
+        if (entry.summary) summaries.set(itemId, entry.summary);
+      }
+    }
+  }
+  const byConnector = new Map();
+  for (const item of items) {
+    if (!byConnector.has(item.connector_id)) byConnector.set(item.connector_id, []);
+    byConnector.get(item.connector_id).push(item);
+  }
+  const sections = [];
+  for (const [connectorId, groupItems] of byConnector) {
+    const connector = connectors.find(row => row.id === connectorId);
+    sections.push({
+      title: connector?.name || connectorId,
+      connectorId,
+      items: groupItems.map(item => ({
+        title: item.title,
+        summary: summaries.get(item.id) || plainSummary(item),
+        itemIds: [item.id],
+      })),
+    });
+  }
+  return sections;
+}
+
 /**
  * 判断标题是否「没有信息量」。
  *
@@ -124,43 +165,22 @@ function plainSummary(item) {
   return text.slice(0, 160) || item.title;
 }
 
-function buildSystemPrompt(channel) {
-  return [
-    "你是 Reach News 的频道 agent，负责把这一期日报做出来。",
-    `频道：${channel.name}`,
-    `方向提示词：${channel.prompt}`,
-    channel.tone ? `口吻要求：${channel.tone}` : "",
-    "",
-    "工作方式：",
-    "1. 先用 dispatch_collector 为每个启用的连接器各派一个采集子 agent；可以并行调用多个。",
-    "2. 采集结果会自动汇总到素材列表，你不需要自己抓取网页。",
-    "3. 读完素材后，先把同一件事的多条信息合并，判断哪些真正值得写；",
-    "   然后调用 publish_brief 发布这一期日报。",
-    "",
-    "标题与描述的要求：",
-    "- 这一期的标题要具体：点出本期最值得看的主题。不要用频道名当标题，也不要只堆「日报/速递/每日」。",
-    "  判断标准是：只看标题，读者能说出这期大概讲了什么。",
-    "- 这一期的描述（summary）用一到两句说清主线与最值得注意的点；不照抄正文首句，不写「本期包含 N 条」，不做营销夸张。",
-    "- 标题与描述都只能基于本期真实素材，不能出现本期没有的主题。",
-    "",
-    "正文（body）的要求：",
-    "- 写成一篇人能顺畅读下去的成稿：有开头、有展开、有收束，段落之间是叙述关系。",
-    "- 你自己决定讲几个主题、怎么分段。不要按连接器分组，不要逐条罗列。",
-    "- 同源信息合并叙述；同一条事实只讲一次，不要重复列举。",
-    "- 可以舍弃不值得写的素材。宁可写深一点，也不要把所有条目都塞进来。",
-    "- 在提到某项具体事实时，把它的原文链接作为 link 片段挂在该处，让读者能点开核对；",
-    "  链接的 url 必须原样取自素材的 url，不要编造、不要拼接、不要缩短。",
-    "- 长度与详略由这个频道的要求决定，不设固定字数：素材少就写短，",
-    "  素材多也要保证读者能读完，不要为了凑而注水。",
-    "",
-    "groups 的要求：",
-    "- body 是你写给人读的正文；groups 是给管理员核对用的原始记录，两件事都要做。",
-    "- groups 必须覆盖本期全部素材（模型筛选只作用于 body，不作用于 groups），",
-    "  按连接器分组，组标题用连接器名称，每条给一句摘要。",
-    "- itemId 只能使用素材列表里给出的 id。",
-  ].filter(Boolean).join("\n");
+/**
+ * 主 agent 的系统提示词。
+ *
+ * 由三部分组成：管理员可配的提示词（默认值与可覆盖）、技能清单（只有 name+description）、
+ * 以及运行时的上下文（频道方向与口吻）。提示词里的占位符在这里被替换。
+ */
+function buildSystemPrompt(channel, skills, db) {
+  const { prompt } = getAgentPrompt(db, "channel");
+  const base = renderPromptTemplate(prompt, {
+    channel: channel.name,
+    prompt: channel.prompt,
+    tone: channel.tone ? `口吻要求：${channel.tone}` : "",
+  });
+  const skillText = renderSkillIndex(skills || []);
+  return [base, skillText ? `\n${skillText}` : ""].filter(Boolean).join("\n");
 }
-
 function buildUserPrompt(channel, connectors) {
   return [
     `频道「${channel.name}」本期需要生成日报。`,
@@ -291,54 +311,34 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
         const stepId = recorder.startStep({ traceId: mainTraceId, kind: "tool", title: "发布日报" });
         const startedAt = new Date().toISOString();
         const startedMs = Date.now();
-        // 已确认规则：每个连接器组列出本期采集到的全部条目，模型只负责写摘要。
-        // 因此这里以真实采集结果为准，模型漏掉的条目会被补齐，模型编造的 id 会被丢弃。
-        const known = new Map(items.map(item => [item.id, item]));
-        const summaries = new Map();
-        const unknown = [];
-        for (const group of params.groups || []) {
-          for (const entry of group.entries || []) {
-            if (!known.has(entry.itemId)) { unknown.push(entry.itemId); continue; }
-            if (entry.summary) summaries.set(entry.itemId, entry.summary);
-          }
-        }
+        // 写作由独立的写作 agent 完成（dispatch_writer 已把结果放进 writerBrief）。
+        // 主 agent 只负责发布：标题与正文优先取写作结果，自己不再写正文。
+        const fromWriter = collected.writerBrief || null;
+        const sections = buildSectionsFromItems({
+          items, connectors,
+          parsed: fromWriter?.sections
+            ? { sections: fromWriter.sections }
+            : { sections: (params.groups || []).map(group => ({ items: group.entries || [] })) },
+        });
 
-        const byConnector = new Map();
-        for (const item of items) {
-          if (!byConnector.has(item.connector_id)) byConnector.set(item.connector_id, []);
-          byConnector.get(item.connector_id).push(item);
-        }
-        const sections = [];
-        for (const [connectorId, groupItems] of byConnector) {
-          const connector = connectors.find(item => item.id === connectorId);
-          sections.push({
-            title: connector?.name || connectorId,
-            connectorId,
-            items: groupItems.map(item => ({
-              title: item.title,
-              summary: summaries.get(item.id) || plainSummary(item),
-              itemIds: [item.id],
-            })),
-          });
-        }
-        // 正文是可选的精写成稿：模型没给、给空了或者链接全都对不上时保持 null，
-        // 由客户端按 sections 降级——绝不在这里拼一篇假正文。
-        const body = normalizeBody(params.body, items);
-        // 标题必须具体：只由频道名构成的标题视为不合格，回退并记录真实状态。
-        const rawTitle = String(params.title || "").trim();
-        const title = isGenericTitle(rawTitle, channel.name) ? channel.name : rawTitle || channel.name;
-        const summary = String(params.summary || "").trim();
+        // 正文优先用写作 agent 的产出；主 agent 若直接给了 body 也接受（兼容不派写作的情况）。
+        const body = fromWriter?.body || normalizeBody(params.body, items);
+
+        // 标题：写作 agent 的标题优先，其次主 agent 的；只由频道名构成的标题视为不合格。
+        const candidateTitle = String(fromWriter?.title || params.title || "").trim();
+        const title = isGenericTitle(candidateTitle, channel.name) ? channel.name : candidateTitle || channel.name;
+        const summary = String(fromWriter?.summary || params.summary || "").trim();
         const result = {
           title,
           summary: summary || null,
           sections,
           body,
-          memorySummary: params.memorySummary || `已处理 ${items.length} 条素材`,
+          memorySummary: fromWriter?.memorySummary || params.memorySummary || `已处理 ${items.length} 条素材`,
         };
         recorder.recordToolCall({
           stepId, traceId: mainTraceId, toolName: "publish_brief",
           args: { title: params.title, groups: (params.groups || []).length },
-          resultText: `发布 ${sections.length} 组、${sections.reduce((sum, section) => sum + section.items.length, 0)} 条；正文 ${body ? `${body.paragraphs.length} 段、引用 ${bodyItemIds(body).length} 条` : "缺失（仅结构）"}${unknown.length ? `；忽略未知素材 ${unknown.length} 条` : ""}`,
+          resultText: `发布 ${sections.length} 组、${sections.reduce((sum, section) => sum + section.items.length, 0)} 条；正文 ${body ? `${body.paragraphs.length} 段、引用 ${bodyItemIds(body).length} 条` : "缺失（仅结构）"}${fromWriter ? "；来源：写作 agent" : "；来源：主 agent 兜底（写作 agent 未产出）"}`,
           isError: false, startedAt, durationMs: Date.now() - startedMs,
         });
         recorder.finishStep(stepId, { status: "succeeded", detail: { sections: sections.length, bodyParagraphs: body?.paragraphs.length ?? 0 } });
@@ -347,6 +347,84 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
           content: [{ type: "text", text: `已发布，共 ${sections.length} 组；正文 ${body ? `${body.paragraphs.length} 段` : "缺失"}` }],
           details: { sections: sections.length, bodyParagraphs: body?.paragraphs.length ?? 0 },
         };
+      },
+    },
+    {
+      name: "read_skill",
+      label: "读取技能正文",
+      description: "取出某个技能的完整步骤。技能清单里只有名称与说明；决定使用某个技能时，先用这个工具取正文再照做。",
+      parameters: Type.Object({ name: Type.String({ description: "技能名称（清单里的 name）" }) }),
+      execute: async (toolCallId, params) => {
+        const stepId = recorder.startStep({ traceId: mainTraceId, kind: "tool", title: `读取技能：${params.name}` });
+        const startedAt = new Date().toISOString();
+        const startedMs = Date.now();
+        const skill = skillContent(db, params.name);
+        if (!skill) {
+          recorder.recordToolCall({
+            stepId, traceId: mainTraceId, toolName: "read_skill", args: { name: params.name },
+            resultText: "技能不存在或已停用", isError: true, startedAt, durationMs: Date.now() - startedMs,
+          });
+          recorder.finishStep(stepId, { status: "failed", detail: { name: params.name } });
+          return { content: [{ type: "text", text: `没有可用技能：${params.name}` }], details: { found: false } };
+        }
+        // 附属文件一并给出，方便照着 references/ 里的资料做；scripts/ 只作为文本，永不执行。
+        const fileList = skill.files.length
+          ? `\n\n附属文件：\n${skill.files.map(file => `--- ${file.path} ---\n${file.content}`).join("\n\n")}`
+          : "";
+        recorder.recordToolCall({
+          stepId, traceId: mainTraceId, toolName: "read_skill", args: { name: params.name },
+          resultText: `已返回正文 ${skill.body.length} 字${skill.files.length ? `，附属文件 ${skill.files.length} 个` : ""}`,
+          isError: false, startedAt, durationMs: Date.now() - startedMs,
+        });
+        recorder.finishStep(stepId, { status: "succeeded", detail: { name: params.name } });
+        return {
+          content: [{ type: "text", text: `${skill.body}${fileList}` }],
+          details: { found: true, files: skill.files.length },
+        };
+      },
+    },
+    {
+      name: "dispatch_writer",
+      label: "派发写作 agent",
+      description: "把本期素材与你的编排要求交给写作 agent，由它产出标题、描述与正文。返回标题、描述与正文段数。",
+      parameters: Type.Object({
+        instructions: Type.String({ description: "给写作 agent 的编排要求：这期想突出什么、怎么组织、哪些不值得写" }),
+      }),
+      execute: async (toolCallId, params) => {
+        const stepId = recorder.startStep({ traceId: mainTraceId, kind: "tool", title: "派发写作" });
+        const startedAt = new Date().toISOString();
+        const startedMs = Date.now();
+        try {
+          const outcome = await runWriterAgent({
+            db, runId, channel, items, recorder, parentTraceId: mainTraceId,
+            instructions: params.instructions, signal,
+          });
+          collected.writerBrief = outcome;
+          recorder.recordToolCall({
+            stepId, traceId: mainTraceId, toolName: "dispatch_writer",
+            args: { instructionsLength: String(params.instructions || "").length },
+            resultText: `写作完成：标题「${outcome.title}」，正文 ${outcome.body?.paragraphs?.length ?? 0} 段`,
+            isError: false, startedAt, durationMs: Date.now() - startedMs,
+          });
+          recorder.finishStep(stepId, { status: "succeeded", detail: { title: outcome.title } });
+          return {
+            content: [{ type: "text", text: JSON.stringify({ title: outcome.title, summary: outcome.summary, paragraphs: outcome.body?.paragraphs?.length ?? 0 }) }],
+            details: { title: outcome.title },
+          };
+        } catch (error) {
+          collected.writerFailures = (collected.writerFailures || 0) + 1;
+          recorder.recordToolCall({
+            stepId, traceId: mainTraceId, toolName: "dispatch_writer", args: {},
+            resultText: error.message, isError: true, startedAt, durationMs: Date.now() - startedMs,
+          });
+          recorder.finishStep(stepId, { status: "failed", detail: { error: error.message, failures: collected.writerFailures } });
+          // 连续失败两次后明确劝退，避免主 agent 反复重试烧时间——
+          // 它仍可自己写，但轨迹里能看出这是兜底而不是正常路径。
+          const hint = collected.writerFailures >= 2
+            ? "。不要再派发写作 agent；请自己完成正文与标题描述后调用 publish_brief 发布"
+            : "。可以调整要求后重试一次";
+          return { content: [{ type: "text", text: `写作失败：${error.message}${hint}` }], details: { error: error.message, failures: collected.writerFailures } };
+        }
       },
     },
     {
@@ -424,12 +502,15 @@ async function runCollectorAgent({ db, runId, connector, channel, recorder, chil
     streamFn,
     initialState: {
       model,
-      systemPrompt: [
-        "你是采集子 agent，只负责用 fetch_source 抓取分配给你的这个连接器，并把结果如实回报。",
-        `连接器：${connector.name}（kind: ${connector.kind}）`,
-        `用法说明：${connector.kind === "github" ? "抓取仓库 releases" : "抓取 RSS/Atom 条目"}`,
-        "不要编造条目。抓取到多少就回报多少。",
-      ].join("\n"),
+      systemPrompt: (() => {
+        const { prompt } = getAgentPrompt(db, "collector");
+        const base = renderPromptTemplate(prompt, {
+          connector: `${connector.name}（kind: ${connector.kind}）`,
+          channel: channel.name,
+        });
+        const skills = renderSkillIndex(skillIndexFor(db, "collector"));
+        return [base, skills ? `\n${skills}` : ""].filter(Boolean).join("\n");
+      })(),
       messages: [],
       tools,
     },
@@ -450,8 +531,10 @@ async function runCollectorAgent({ db, runId, connector, channel, recorder, chil
 }
 
 /** 把 agent 的真实事件写成轨迹：步骤与工具调用一一对应，不做推测。 */
-function attachTrace(agent, { recorder, traceId }) {
+function attachTrace(agent, { recorder, traceId, collectText = false }) {
   const openSteps = new Map();
+  // 有的运行时 prompt() 不返回文本，最终回复要从 turn_end 事件里取。
+  let lastText = "";
   agent.subscribe(async event => {
     if (event.type === "turn_start") {
       const stepId = recorder.startStep({ traceId, kind: "turn", title: "模型推理" });
@@ -465,7 +548,10 @@ function attachTrace(agent, { recorder, traceId }) {
           : Array.isArray(message?.content)
             ? message.content.filter(part => part.type === "text").map(part => part.text).join("")
             : "";
+        // 轨迹里只存截断版给人看；但需要完整文本的调用方（写作 agent）拿到的是全文——
+        // 曾经把截断后的文本返回给解析器，导致长 JSON 永远解析失败。
         recorder.finishStep(stepId, { status: "succeeded", detail: { output: truncate(text, 1200) } });
+        if (collectText && text) lastText = text;
         openSteps.delete("turn");
       }
     } else if (event.type === "tool_execution_start") {
@@ -474,13 +560,180 @@ function attachTrace(agent, { recorder, traceId }) {
       openSteps.delete(event.toolCallId);
     }
   });
+  return () => lastText;
 }
 
-export async function runWriterFallback({ channel, items, signal }) {
+/**
+ * 写作 agent（独立子 agent）。
+ *
+ * 它是真正干活的那一个：拿到主 agent 交给它的素材与编排要求，产出标题、描述、正文与全量条目。
+ * 有自己的 trace、自己的提示词（管理员可配）与自己的技能集合。
+ */
+async function runWriterAgent({ db, runId, channel, items, recorder, parentTraceId, instructions, signal }) {
+  if (!agentRuntimeAvailable()) throw new Error("agent runtime is not available");
+  const model = buildModel();
+  const traceId = recorder.startTrace({ role: "writer", label: `写作 agent · ${channel.name}`, parentTraceId });
+
+  const { prompt } = getAgentPrompt(db, "writer");
+  const base = renderPromptTemplate(prompt, {
+    channel: channel.name,
+    prompt: channel.prompt,
+    tone: channel.tone ? `口吻要求：${channel.tone}` : "",
+  });
+  const skills = skillIndexFor(db, "writer");
+  const skillText = renderSkillIndex(skills);
+
+  const payload = {
+    channel: { name: channel.name, prompt: channel.prompt, tone: channel.tone },
+    instructions: instructions || "",
+    items: items.map(item => ({
+      id: item.id, title: item.title, url: item.url,
+      connectorId: item.connector_id,
+      content: String(item.content || "").replace(/\s+/g, " ").slice(0, 1200),
+    })),
+  };
+
+  const agent = new piCore.Agent({
+    streamFn,
+    initialState: {
+      model,
+      systemPrompt: [base, skillText ? `\n${skillText}` : ""].filter(Boolean).join("\n"),
+      messages: [],
+      tools: [],
+    },
+    sessionId: `${runId}:writer:${traceId}`,
+  });
+
+  const readLastText = attachTrace(agent, { recorder, traceId, signal, collectText: true });
+
+  try {
+    await agent.prompt([
+      {
+      role: "user",
+      content: [
+        "为下面这一期写日报，只输出 JSON（不要代码块、不要解释），形如：",
+        WRITER_JSON_SHAPE,
+        "只需要 title、summary、body 三个字段；全量条目由发布方按真实素材整理，你不要重复输出条目清单。",
+        "body 里的 link 必须原样使用给定素材的 url。",
+        "",
+        JSON.stringify(payload),
+      ].join("\n"),
+    },
+    ]);
+    // prompt() 的返回值在不同运行时里可能是消息对象、也可能是 undefined；
+    // 统一以事件流里捕获到的最后一段文本为准。
+    const text = readLastText();
+    const parsed = parseWriterJson(text);
+    if (!parsed) {
+      // 诊断信息要能定位问题：是结尾被截断、还是结构本身不合法。
+      const head = text.slice(0, 80).replace(/\s+/g, " ");
+      const tail = text.slice(-80).replace(/\s+/g, " ");
+      const balanced = (text.match(/\{/g) || []).length === (text.match(/\}/g) || []).length;
+      throw new Error(`写作 agent 没有返回可解析的 JSON（${text.length} 字符，括号${balanced ? "配对" : "不配对"}；头「${head}」尾「${tail}」）`);
+    }
+
+    const body = normalizeBody(parsed.body, items);
+    const rawTitle = String(parsed.title || "").trim();
+    const title = isGenericTitle(rawTitle, channel.name) ? channel.name : rawTitle || channel.name;
+    const summary = String(parsed.summary || "").trim();
+
+    // 全量条目以真实素材为准：模型漏掉的补齐，编造的丢弃。
+    // 全量条目始终按真实素材构建；写作 agent 只提供正文与标题描述。
+    const connectorRows = db.prepare("SELECT id,name FROM connectors").all();
+    const sections = buildSectionsFromItems({ items, connectors: connectorRows, parsed: null });
+    recorder.finishTrace(traceId, { status: "succeeded" });
+    return { title, summary: summary || null, sections, body, memorySummary: String(parsed.memorySummary || "").trim() || null };
+  } catch (error) {
+    recorder.finishTrace(traceId, { status: "failed", error: error.message });
+    throw error;
+  }
+}
+
+/** 写作 agent 期望的 JSON 形状，集中一处便于提示词与解析保持一致。 */
+const WRITER_JSON_SHAPE = '{"title":"本期标题","summary":"一到两句本期描述","body":{"paragraphs":[{"segments":[{"type":"text","text":"正文…"},{"type":"link","text":"原文","url":"素材里的 url"}]}]}}';
+
+/**
+ * 从模型输出里抽出 JSON。
+ *
+ * 模型偶尔会给出「形似 JSON 但有一处不合法」的输出（最典型的是字符串值漏了引号）。
+ * 这里做三层尝试：原样 → 剥掉 ``` 包裹与前后废话 → 修掉常见的引号与逗号问题。
+ * 三层都失败才判定不可解析，避免一次手滑就让整期走兜底。
+ */
+export function parseWriterJson(text) {
+  const raw = String(text || "").trim();
+  const candidates = [];
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
+  if (fenced) candidates.push(fenced[1].trim());
+  candidates.push(raw);
+  // 截出最外层大括号
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start !== -1 && end > start) candidates.push(raw.slice(start, end + 1));
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch { /* 继续尝试下一种 */ }
+  }
+  // 最后尝试修复常见问题后再解析
+  for (const candidate of candidates) {
+    try {
+      const repaired = repairJson(candidate);
+      const parsed = JSON.parse(repaired);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch { /* 放弃 */ }
+  }
+  return null;
+}
+
+/**
+ * 修复几种最常见的模型 JSON 错误：
+ *  1. `"key": 未加引号的中文或英文句子` —— 给值补上引号
+ *  2. 尾随逗号（`},}` / `,]`）
+ *  3. 中文引号 `“”` 被当成字符串定界符
+ * 只做保守替换，不改变结构。
+ */
+export function repairJson(text) {
+  let out = String(text);
+
+  // 中文引号换成英文引号
+  out = out.replace(/[“”]/g, '"').replace(/‘’/g, "'");
+  // 尾随逗号
+  out = out.replace(/,\s*([}\]])/g, "$1");
+
+  // 给「冒号后未加引号的裸值」补引号。
+  //
+  // 裸值的结束点只有两种可靠信号：
+  //   1. 遇到本层级的 } 或 ] ；
+  //   2. 遇到 , 后面紧跟 "key":
+  // 不能把任何逗号都当边界——中文值里常见顿号与逗号。
+  const bareValue = /:\s*([^"{\[\s][^]*?)(?=\s*,\s*"(?:[^"\\]|\\.)*"\s*:|\s*[}\]])/gu;
+  out = out.replace(bareValue, (match, value) => {
+    const trimmed = value.trim();
+    if (trimmed === "") return match;
+    // 已经是合法字面量或已带引号的值不动
+    if (/^(true|false|null|-?\d+(\.\d+)?)$/.test(trimmed)) return match;
+    // 值末尾常粘着一个落单的英文引号（模型写串了），去掉再补成对引号
+    const cleaned = trimmed.replace(/"+$/, "");
+    if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length > 1) return match;
+    return `:"${cleaned}"`;
+  });
+
+  return out;
+}
+
+export async function runWriterFallback({ db, channel, items, signal }) {
+  // 兜底路径同样使用管理员配置的写作提示词，避免两条路径行为不一致。
+  const configured = db ? getAgentPrompt(db, "writer").prompt : "";
+  const base = configured
+    ? renderPromptTemplate(configured, { channel: channel.name, prompt: channel.prompt, tone: channel.tone ? `口吻要求：${channel.tone}` : "" })
+    : "";
   const content = await chatOnce([
     { role: "system", content: [
-      "你是日报 Writer。只输出 JSON，形如：",
-      '{"title":"…","summary":"…","body":{"paragraphs":[{"segments":[{"type":"text","text":"…"},{"type":"link","text":"…","url":"…"}]}]},"sections":[{"title":"连接器名","items":[{"title":"…","summary":"…","itemIds":["…"]}]}],"memorySummary":"…"}',
+      base || "你是日报 Writer。",
+      "只输出 JSON，形如：",
+      WRITER_JSON_SHAPE,
       "title 要具体反映本期内容，不要用频道名充当，不要只堆「日报/速递/每日」；summary 用一到两句概述本期主线。",
       "body 是给人读的成稿：自己组织主题与段落，合并同源信息，可以舍弃不值得写的素材；",
       "不要按连接器罗列，不要逐条摘要。提到具体事实时把素材的 url 原样挂成 link 片段，不要编造链接。",

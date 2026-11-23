@@ -1,0 +1,429 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { deflateRawSync } from "node:zlib";
+import { openDatabase, now } from "../src/db.mjs";
+import {
+  DEFAULT_PROMPTS, getAgentPrompt, setAgentPrompt, getAllAgentPrompts, renderPromptTemplate, AGENT_ROLES,
+} from "../src/agent-config.mjs";
+import {
+  parseSkillMarkdown, validateSkill, parseAndValidateSkill, saveSkill, listSkills, getSkill,
+  deleteSkill, skillIndexFor, renderSkillIndex, setSkillAgents, setSkillEnabled, normalizeAgents,
+} from "../src/skills.mjs";
+import { extractSkillsFromZip, isSafeEntryName, readZipEntries, shouldExclude } from "../src/skill-package.mjs";
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "asti-"));
+  const db = openDatabase(join(root, "a.sqlite"));
+  return { root, db };
+}
+
+/* ============================================ 提示词配置 */
+
+test("A1 defaults are in effect when nothing is configured", () => {
+  const { db } = fixture();
+  for (const role of AGENT_ROLES) {
+    const { prompt, custom } = getAgentPrompt(db, role);
+    assert.equal(custom, false, `${role} 默认未自定义`);
+    assert.equal(prompt, DEFAULT_PROMPTS[role], `${role} 使用内置默认`);
+    assert.ok(prompt.length > 50, `${role} 默认提示词非空`);
+  }
+  db.close();
+});
+
+test("A1/A2 saving a custom prompt overrides, clearing restores default", () => {
+  const { db } = fixture();
+  setAgentPrompt(db, "writer", "只写三段，别啰嗦。", now);
+  const after = getAgentPrompt(db, "writer");
+  assert.equal(after.custom, true);
+  assert.equal(after.prompt, "只写三段，别啰嗦。");
+
+  // 其它角色不受影响
+  assert.equal(getAgentPrompt(db, "channel").custom, false);
+
+  // 清空 = 恢复默认
+  setAgentPrompt(db, "writer", "   ", now);
+  const restored = getAgentPrompt(db, "writer");
+  assert.equal(restored.custom, false);
+  assert.equal(restored.prompt, DEFAULT_PROMPTS.writer);
+  db.close();
+});
+
+test("A2 config page payload exposes both current and default text", () => {
+  const { db } = fixture();
+  setAgentPrompt(db, "collector", "只抓前 10 条。", now);
+  const all = getAllAgentPrompts(db);
+  assert.equal(all.length, 3);
+  const collector = all.find(item => item.role === "collector");
+  assert.equal(collector.prompt, "只抓前 10 条。");
+  assert.equal(collector.defaultPrompt, DEFAULT_PROMPTS.collector, "默认文本同时可见");
+  assert.ok(collector.label && collector.hint, "有展示用的标签与说明");
+  const channel = all.find(item => item.role === "channel");
+  assert.equal(channel.prompt, DEFAULT_PROMPTS.channel, "未自定义的角色展示默认全文");
+  db.close();
+});
+
+test("prompt templates substitute placeholders and drop empty markers", () => {
+  const rendered = renderPromptTemplate("频道：{{channel}}\n{{tone}}\n正文", { channel: "安全频道", tone: "" });
+  assert.match(rendered, /安全频道/);
+  assert.doesNotMatch(rendered, /\{\{/, "占位符不能原样留下");
+});
+
+/* ============================================ SKILL 解析与校验 */
+
+const VALID_SKILL = `---
+name: fact-check
+description: 交叉核对事实性断言。当正文出现具体数字或可验证声明时使用。
+---
+
+## 步骤
+
+1. 找出所有带数字的断言。
+2. 回到素材原文核对。
+`;
+
+test("A4 a well-formed SKILL.md parses and validates", () => {
+  const parsed = parseSkillMarkdown(VALID_SKILL);
+  assert.equal(parsed.ok, true);
+  const result = validateSkill(parsed);
+  assert.equal(result.ok, true);
+  assert.equal(result.skill.name, "fact-check");
+  assert.match(result.skill.description, /交叉核对/);
+  assert.match(result.skill.body, /回到素材原文核对/);
+});
+
+test("A5 missing or illegal name/description is rejected with a specific reason", () => {
+  const noName = parseAndValidateSkill(`---\ndescription: x\n---\n正文`);
+  assert.equal(noName.ok, false);
+  assert.match(noName.error, /缺少 name/);
+
+  const noDesc = parseAndValidateSkill(`---\nname: ok-name\n---\n正文`);
+  assert.equal(noDesc.ok, false);
+  assert.match(noDesc.error, /缺少 description/);
+
+  for (const bad of ["Bad_Name", "has space", "-leading", "trailing-", "double--hyphen", "UPPER"]) {
+    const r = parseAndValidateSkill(`---\nname: ${bad}\ndescription: x\n---\n正文`);
+    assert.equal(r.ok, false, `${bad} 应被拒绝`);
+  }
+
+  const tooLong = "a".repeat(65);
+  const longRes = parseAndValidateSkill(`---\nname: ${tooLong}\ndescription: x\n---\n正文`);
+  assert.equal(longRes.ok, false);
+  assert.match(longRes.error, /过长/);
+});
+
+test("A5 unexpected frontmatter keys are rejected (official allow-list)", () => {
+  const res = parseAndValidateSkill(`---\nname: ok\ndescription: x\nargument-hint: [a]\n---\n正文`);
+  assert.equal(res.ok, false);
+  assert.match(res.error, /不允许的字段.*argument-hint/);
+});
+
+test("A5 empty body is rejected", () => {
+  const res = parseAndValidateSkill(`---\nname: ok\ndescription: x\n---\n\n  \n`);
+  assert.equal(res.ok, false);
+  assert.match(res.error, /缺少正文/);
+});
+
+test("skill with no frontmatter is rejected", () => {
+  const res = parseAndValidateSkill("# 只有正文\n没有 frontmatter");
+  assert.equal(res.ok, false);
+  assert.match(res.error, /frontmatter/);
+});
+
+test("allowed optional fields pass validation", () => {
+  const text = `---
+name: with-extras
+description: 带可选字段
+license: Apache-2.0
+compatibility: 需要 Node 26
+allowed-tools:
+  - read_skill
+metadata:
+  owner: team-a
+---
+
+正文内容。
+`;
+  const res = parseAndValidateSkill(text);
+  assert.equal(res.ok, true);
+  assert.equal(res.skill.frontmatter.license, "Apache-2.0");
+});
+
+/* ============================================ 存取与按 agent 生效 */
+
+test("A4/A6 skills are stored and scoped to the agents they are assigned to", () => {
+  const { db } = fixture();
+  const parsed = parseAndValidateSkill(VALID_SKILL);
+  saveSkill(db, { ...parsed.skill, agents: ["writer"], enabled: true });
+
+  const writerIndex = skillIndexFor(db, "writer");
+  assert.equal(writerIndex.length, 1);
+  assert.equal(writerIndex[0].name, "fact-check");
+  // 只给写作 agent：主/采集看不到
+  assert.equal(skillIndexFor(db, "channel").length, 0);
+  assert.equal(skillIndexFor(db, "collector").length, 0);
+
+  // 索引里只有 name 与 description，没有正文
+  assert.deepEqual(Object.keys(writerIndex[0]).sort(), ["description", "name"]);
+  assert.equal(writerIndex[0].body, undefined, "索引不含正文（渐进式加载）");
+  db.close();
+});
+
+test("A6 disabling a skill removes it from every agent", () => {
+  const { db } = fixture();
+  const parsed = parseAndValidateSkill(VALID_SKILL);
+  const skillId = saveSkill(db, { ...parsed.skill, agents: ["writer", "channel"], enabled: true });
+  assert.equal(skillIndexFor(db, "channel").length, 1);
+
+  setSkillEnabled(db, skillId, false);
+  assert.equal(skillIndexFor(db, "channel").length, 0);
+  assert.equal(skillIndexFor(db, "writer").length, 0);
+  db.close();
+});
+
+test("A7 skill index text lists only names and descriptions", () => {
+  const index = [{ name: "fact-check", description: "核对数字" }, { name: "tone-check", description: "检查口吻" }];
+  const text = renderSkillIndex(index);
+  assert.match(text, /fact-check：核对数字/);
+  assert.match(text, /read_skill/, "提示模型如何取正文");
+  assert.equal(renderSkillIndex([]), "", "没有技能时不产出空段");
+});
+
+test("agent assignment is normalized and deduplicated", () => {
+  assert.deepEqual(normalizeAgents("writer, channel,writer"), ["writer", "channel"]);
+  assert.deepEqual(normalizeAgents(["writer", "bogus"]), ["writer"]);
+  assert.deepEqual(normalizeAgents(""), []);
+});
+
+test("deleting a skill removes it and its files", () => {
+  const { db } = fixture();
+  const parsed = parseAndValidateSkill(VALID_SKILL);
+  const skillId = saveSkill(db, { ...parsed.skill, agents: ["writer"] });
+  const t = now();
+  db.prepare("INSERT INTO skill_files(id,skill_id,path,content,size,created_at) VALUES(?,?,?,?,?,?)")
+    .run("f1", skillId, "references/a.md", "附件", 6, t);
+
+  assert.equal(deleteSkill(db, skillId), true);
+  assert.equal(getSkill(db, skillId), null);
+  assert.equal(db.prepare("SELECT count(*) c FROM skill_files WHERE skill_id=?").get(skillId).c, 0, "附属文件一并删除");
+  db.close();
+});
+
+/* ============================================ zip 包 */
+
+/** 构造一个 zip（stored/deflate），用于测试。 */
+function makeZip(files, { method = 8 } = {}) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+
+  for (const [name, content] of Object.entries(files)) {
+    const data = Buffer.from(content, "utf8");
+    const payload = method === 8 ? deflateRawSync(data) : data;
+    const nameBuf = Buffer.from(name, "utf8");
+    const crc = crc32(data);
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(payload.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    locals.push(local, nameBuf, payload);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(0x031e, 4); // made by unix
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(payload.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt32LE((0o100644 << 16) >>> 0, 38);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBuf);
+
+    offset += local.length + nameBuf.length + payload.length;
+  }
+
+  const cd = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(Object.keys(files).length, 8);
+  eocd.writeUInt16LE(Object.keys(files).length, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, eocd]);
+}
+
+function crc32(buf) {
+  let table = crc32.table;
+  if (!table) {
+    table = crc32.table = new Int32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      table[i] = c;
+    }
+  }
+  let crc = -1;
+  for (let i = 0; i < buf.length; i++) crc = (crc >>> 8) ^ table[(crc ^ buf[i]) & 0xff];
+  return (crc ^ -1) >>> 0;
+}
+
+test("A15 a well-formed package imports its skill", () => {
+  const zip = makeZip({
+    "fact-check/SKILL.md": VALID_SKILL,
+    "fact-check/references/notes.md": "参考资料",
+  });
+  const { skills, rejected } = extractSkillsFromZip(zip, { parseAndValidate: parseAndValidateSkill });
+  assert.equal(rejected.length, 0);
+  assert.equal(skills.length, 1);
+  assert.equal(skills[0].name, "fact-check");
+  assert.equal(skills[0].files.length, 1);
+  assert.equal(skills[0].files[0].path, "references/notes.md");
+});
+
+test("A15 stored (uncompressed) zip also works", () => {
+  const zip = makeZip({ "plain/SKILL.md": VALID_SKILL }, { method: 0 });
+  const { skills } = extractSkillsFromZip(zip, { parseAndValidate: parseAndValidateSkill });
+  assert.equal(skills[0].name, "fact-check");
+});
+
+test("A16 multiple skill directories import individually; bad ones are reported", () => {
+  const zip = makeZip({
+    "good-one/SKILL.md": VALID_SKILL,
+    "bad-one/SKILL.md": `---\nname: Bad_Name\ndescription: x\n---\n正文`,
+    "no-skill-md/readme.md": "没有 SKILL.md",
+  });
+  const { skills, rejected } = extractSkillsFromZip(zip, { parseAndValidate: parseAndValidateSkill });
+  assert.equal(skills.length, 1);
+  assert.equal(skills[0].name, "fact-check");
+  assert.equal(rejected.length, 2, "两个失败的目录被单独报告");
+  assert.ok(rejected.some(item => item.dir === "bad-one"));
+  assert.ok(rejected.some(item => item.dir === "no-skill-md"));
+});
+
+test("A17 path traversal / absolute path / backslash entries reject the whole package", () => {
+  for (const bad of ["../evil/SKILL.md", "/etc/passwd", "skill/../../x.md", "skill\\win.md", "C:/win.md"]) {
+    assert.equal(isSafeEntryName(bad), false, `${bad} 应判为不安全`);
+  }
+  const zip = makeZip({ "good/SKILL.md": VALID_SKILL, "../escape.txt": "x" });
+  assert.throws(() => extractSkillsFromZip(zip, { parseAndValidate: parseAndValidateSkill }), /不安全路径/);
+});
+
+test("A17 symlink entries reject the whole package", () => {
+  // 手工构造一个带符号链接属性的条目
+  const zip = makeZip({ "skill/SKILL.md": VALID_SKILL });
+  const buf = Buffer.from(zip);
+  // 找到中央目录条目，把 external attributes 改成符号链接
+  for (let i = 0; i < buf.length - 4; i++) {
+    if (buf.readUInt32LE(i) === 0x02014b50) {
+      buf.writeUInt32LE((0o120777 << 16) >>> 0, i + 38);
+      break;
+    }
+  }
+  const entries = readZipEntries(buf);
+  assert.ok(entries.some(entry => entry.isSymlink), "构造出的条目应被识别为符号链接");
+  assert.throws(() => extractSkillsFromZip(buf, { parseAndValidate: parseAndValidateSkill }), /符号链接/);
+});
+
+test("A18 oversized packages are rejected with the limit stated", () => {
+  const huge = "x".repeat(2 * 1024 * 1024 + 10);
+  const zip = makeZip({ "big/SKILL.md": VALID_SKILL, "big/assets/huge.txt": huge });
+  assert.throws(() => extractSkillsFromZip(zip, { parseAndValidate: parseAndValidateSkill }), /上限/);
+});
+
+test("A19 attachment files are kept, non-text ones are skipped, scripts are stored not run", () => {
+  const zip = makeZip({
+    "with-files/SKILL.md": VALID_SKILL,
+    "with-files/references/guide.md": "指南",
+    "with-files/scripts/helper.py": "print('x')",
+    "with-files/assets/logo.png": "not really an image",
+  });
+  const { skills } = extractSkillsFromZip(zip, { parseAndValidate: parseAndValidateSkill });
+  const paths = skills[0].files.map(file => file.path).sort();
+  assert.deepEqual(paths, ["references/guide.md", "scripts/helper.py"], "文本附件保留，png 被跳过");
+  assert.ok(skills[0].skipped.some(item => item.includes("logo.png")), "跳过的文件有说明");
+  // 脚本只是存下来，没有任何执行路径
+  const script = skills[0].files.find(file => file.path === "scripts/helper.py");
+  assert.match(script.content, /print/);
+});
+
+test("package exclusion rules match the official packager", () => {
+  assert.equal(shouldExclude("skill/__pycache__/x.pyc"), true);
+  assert.equal(shouldExclude("skill/node_modules/pkg/index.js"), true);
+  assert.equal(shouldExclude("skill/.DS_Store"), true);
+  assert.equal(shouldExclude("skill/evals/case.md"), true, "顶层 evals 被排除");
+  assert.equal(shouldExclude("skill/references/evals/case.md"), false, "嵌套 evals 不排除");
+  assert.equal(shouldExclude("skill/references/a.md"), false);
+});
+
+test("A15 a flat package with SKILL.md at top level is accepted", () => {
+  const zip = makeZip({ "SKILL.md": VALID_SKILL });
+  const { skills } = extractSkillsFromZip(zip, { parseAndValidate: parseAndValidateSkill });
+  assert.equal(skills[0].name, "fact-check");
+});
+
+test("invalid zip bytes are rejected clearly", () => {
+  assert.throws(() => extractSkillsFromZip(Buffer.from("not a zip"), { parseAndValidate: parseAndValidateSkill }), /zip/);
+});
+
+/* ============================================ 写作 agent 的 JSON 容错 */
+
+test("writer JSON parsing tolerates fences and surrounding prose", async () => {
+  const { parseWriterJson } = await import("../src/agent.mjs");
+  const payload = { title: "标题", summary: "描述", body: { paragraphs: [] }, sections: [] };
+  const json = JSON.stringify(payload);
+
+  assert.deepEqual(parseWriterJson(json), payload, "纯 JSON");
+  assert.deepEqual(parseWriterJson(`好的，这是结果：\n\`\`\`json\n${json}\n\`\`\`\n完成`), payload, "带围栏与前后废话");
+  assert.deepEqual(parseWriterJson(`说明在前 ${json} 说明在后`), payload, "前后有文字但没围栏");
+});
+
+test("writer JSON parsing repairs the common unquoted-value mistake", async () => {
+  const { parseWriterJson, repairJson } = await import("../src/agent.mjs");
+  // 这是真实出现过的形态："summary": 中文句子（漏了引号）
+  const broken = `{"title":"AI 进入工程细节层","summary":本期没有新模型发布，重点是工程实践。","body":{"paragraphs":[]},"sections":[]}`;
+  assert.throws(() => JSON.parse(broken), "原始文本确实不是合法 JSON");
+  const repaired = parseWriterJson(broken);
+  assert.ok(repaired, "修复后应能解析");
+  assert.equal(repaired.title, "AI 进入工程细节层");
+  assert.match(repaired.summary, /本期没有新模型发布/, "值被正确补上引号");
+});
+
+test("writer JSON repair handles trailing commas and curly quotes", async () => {
+  const { parseWriterJson } = await import("../src/agent.mjs");
+  const trailing = `{"title":"x","summary":"y",}`;
+  assert.equal(parseWriterJson(trailing)?.title, "x", "尾随逗号被修掉");
+
+  const curly = `{“title”:“x”,“summary”:“y”}`;
+  assert.equal(parseWriterJson(curly)?.title, "x", "中文引号被换掉");
+});
+
+test("writer JSON repair does not corrupt valid values", async () => {
+  const { parseWriterJson } = await import("../src/agent.mjs");
+  const valid = {
+    title: "含数字 123 的标题", summary: "带 true/false/null 字样的描述",
+    body: { paragraphs: [{ segments: [{ type: "text", text: "正文" }] }] },
+    sections: [{ title: "hn", items: [{ title: "t", summary: "s", itemIds: ["itm_a"] }] }],
+  };
+  assert.deepEqual(parseWriterJson(JSON.stringify(valid)), valid, "合法 JSON 不被改动");
+});
+
+test("unparseable writer output returns null instead of throwing", async () => {
+  const { parseWriterJson } = await import("../src/agent.mjs");
+  assert.equal(parseWriterJson(""), null);
+  assert.equal(parseWriterJson("完全不是 JSON"), null);
+  assert.equal(parseWriterJson('{"title": '), null);
+});

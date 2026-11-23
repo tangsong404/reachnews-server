@@ -1,0 +1,187 @@
+schema: comet.native.delta.v1
+capability: admin-console
+base_version: 1
+operations:
+  - id: agent-run-trace
+    operation: modify
+    title: 运行轨迹与折叠时间线
+    body: |
+      每期运行必须记录真实执行过程：参与本次运行的 agent、每个 agent 的步骤、
+      步骤内发生的工具调用（工具名、参数、结果、耗时与成败），以及主 agent 派生的子 agent。
+      轨迹必须在执行时写入，不得事后补造或由固定文案代替。
+
+      一次运行有**三种角色**：主 agent（编排）、采集 agent（从连接器抓取）、写作 agent（把素材写成正文）。
+      写作由独立的写作子 agent 完成，主 agent 通过工具派发，因此三者在轨迹里各自留下独立记录，父子关系正确。
+
+      管理员看到的运行详情是**折叠时间线**：默认每行只显示类型图标、工具名与一句摘要、耗时；
+      点开才看到完整入参与结果。子 agent 在时间线内作为可展开的块，不必跳到独立页面。
+      失败的行要醒目并直接显示错误摘要。窄屏不横向溢出。
+
+      ### Scenario: 折叠时间线
+      - **WHEN** 管理员打开一次已执行运行的详情
+      - **THEN** 默认以折叠时间线呈现：每行含类型、工具名或步骤标题、一句摘要与耗时，长入参与长结果不默认展开
+      - 验收：A10
+
+      ### Scenario: 展开查看完整内容
+      - **WHEN** 点击时间线上的某一行
+      - **THEN** 该行展开显示完整入参与结果，可再次收起；展开不改变其它行的状态
+      - 验收：A10
+
+      ### Scenario: 子 agent 内联展开
+      - **WHEN** 主 agent 的步骤派生了采集或写作子 agent
+      - **THEN** 该子 agent 在时间线内以可展开块呈现，展开后显示它自己的步骤与工具调用，无需跳转独立页面
+      - 验收：A11
+
+      ### Scenario: 失败步骤醒目
+      - **WHEN** 某步骤或工具调用失败
+      - **THEN** 该行以失败状态样式呈现并显示错误摘要，不需要展开即可看到失败原因概要
+      - 验收：A12
+
+      ### Scenario: 写作由独立子 agent 完成
+      - **WHEN** 一期日报进入写作阶段
+      - **THEN** 轨迹中能看到主 agent 派发写作任务、写作 agent 作为独立 trace 产出正文与标题描述，父子关系正确
+      - 验收：A8
+
+      ### Scenario: 轨迹来自真实执行
+      - **WHEN** 运行完成或失败
+      - **THEN** 轨迹只包含实际发生的步骤与工具调用；未发生的步骤、未调用的工具与未派生的子 agent 不出现
+      - 验收：A4
+
+      ### Scenario: 窄屏可读
+      - **WHEN** 在 390px 视口打开运行详情
+      - **THEN** 页面不产生横向溢出，长内容换行显示
+      - 验收：A13
+
+      ### Scenario: 稳定排序
+      - **WHEN** 同一步骤内存在多个同一毫秒发生的工具调用
+      - **THEN** 按 seq 稳定排序，先后顺序与真实执行一致
+      - 验收：A8
+
+  - id: agent-prompts-configurable
+    operation: add
+    title: 三个 agent 的提示词可配置
+    body: |
+      主 agent、采集 agent、写作 agent 各有一段管理员可编辑的提示词，不再硬编码在代码里。
+
+      「Agent 配置」页展示三段编辑器，每段显示**当前生效的完整提示词**——三段都未配置时展示内置默认，
+      管理员可以在默认文本基础上修改，也可以点「恢复默认」还原。留空等同于使用默认。
+
+      配置是全局的：改动对之后新发起的运行生效，不影响正在执行的运行。
+
+      ### Scenario: 编辑并保存
+      - **WHEN** 管理员在某一段输入新提示词并保存
+      - **THEN** 该段保存成功，刷新后仍显示新内容
+      - 验收：A1
+
+      ### Scenario: 留空使用默认
+      - **WHEN** 某段被清空并保存
+      - **THEN** 该 agent 使用内置默认提示词运行，不报错
+      - 验收：A1
+
+      ### Scenario: 默认可见且可还原
+      - **WHEN** 管理员尚未自定义某段，或点击「恢复默认」
+      - **THEN** 编辑器显示内置默认的完整文本，可在此基础上修改
+      - 验收：A2
+
+      ### Scenario: 配置对运行生效
+      - **WHEN** 修改某段提示词后发起新运行
+      - **THEN** 该 agent 实际使用新提示词（轨迹中可见其系统提示词来源为自定义）
+      - 验收：A3
+
+  - id: agent-skills
+    operation: add
+    title: 标准 SKILLs
+    body: |
+      管理员可以给 agent 挂载技能。技能按 Agent Skills 规范定义：一份 `SKILL.md`，
+      由 YAML frontmatter 与 Markdown 正文组成。
+
+      frontmatter 必须有 `name` 与 `description`：前者是技能标识（小写字母、数字与连字符），
+      后者说明「什么时候该用这个技能」，模型据此判断相关性。正文是具体的指令内容。
+      允许的可选字段有 `allowed-tools`、`license`、`metadata`。
+
+      **渐进式加载**：默认只把每个启用技能的 `name` 与 `description` 交给模型；
+      当模型决定使用某个技能时，才把该技能的正文注入上下文。这样技能正文不影响平时推理成本。
+
+      技能可以被指定生效到主 agent、采集 agent 或写作 agent，可以多选；未被指定的 agent 看不到它。
+      停用的技能不出现在任何 agent 的上下文里。
+
+      本项目只支持提示词型技能：**不执行技能内的 shell 或脚本**，正文中的命令块按普通文本对待。
+
+      ### Scenario: 新建技能
+      - **WHEN** 管理员提交一份含 `name`、`description` 与正文的 `SKILL.md`
+      - **THEN** 校验通过后出现在技能列表，可启用并指定生效的 agent
+      - 验收：A4
+
+      ### Scenario: 校验拒绝
+      - **WHEN** frontmatter 缺少 `name` 或 `description`，或 `name` 不合规范
+      - **THEN** 保存被拒绝，并说明具体哪一项不合格
+      - 验收：A5
+
+      ### Scenario: 按 agent 生效
+      - **WHEN** 一个技能只被指定给写作 agent
+      - **THEN** 只有写作 agent 的上下文出现它，主 agent 与采集 agent 看不到
+      - 验收：A6
+
+      ### Scenario: 渐进式加载
+      - **WHEN** agent 开始一次运行
+      - **THEN** 上下文默认只含启用技能的 name 与 description；技能正文在模型选择使用该技能后才注入
+      - 验收：A7
+
+      ### Scenario: 停用即不可见
+      - **WHEN** 管理员停用一个技能
+      - **THEN** 该技能不再出现在任何 agent 的上下文
+      - 验收：A6
+
+      ### Scenario: 不执行脚本
+      - **WHEN** 技能正文包含 shell 命令块
+      - **THEN** 系统不执行它，按普通文本注入
+      - 验收：A4
+
+      ### Scenario: 导入官方格式的 zip 包
+      - **WHEN** 管理员上传一个按官方打包约定制成的 zip
+      - **THEN** 包内顶层技能目录被识别，`SKILL.md` 通过校验后入库，技能出现在列表并可启用
+      - 验收：A15
+
+      ### Scenario: 一个包里多个技能
+      - **WHEN** zip 内含多个顶层技能目录
+      - **THEN** 逐个校验并分别导入；某个目录不合格时指明是哪个及原因，其余成功的照常入库
+      - 验收：A16
+
+      ### Scenario: 拒绝不安全的包
+      - **WHEN** zip 条目包含路径穿越、绝对路径或符号链接
+      - **THEN** 整个包被拒绝，不落盘任何文件，并说明原因
+      - 验收：A17
+
+      ### Scenario: 拒绝超限的包
+      - **WHEN** 解压后的总大小或文件数超过限制
+      - **THEN** 导入被拒绝并说明限制值
+      - 验收：A18
+
+      ### Scenario: 保留附属文件但不执行
+      - **WHEN** 技能包含 `references/`、`assets/` 或 `scripts/` 等附属目录
+      - **THEN** 文件随技能保留并可查看清单；`scripts/` 内的脚本只存储、永不执行
+      - 验收：A19
+
+      ### Scenario: 删除技能
+      - **WHEN** 管理员删除一个技能并二次确认
+      - **THEN** 技能及其附属文件一并移除，不再出现在任何 agent 的上下文
+      - 验收：A20
+
+  - id: complete-admin-modules
+    operation: modify
+    title: 后台模块完整
+    body: |
+      后台必须展示并提供操作入口给用户、Channel/Follow、频道公开与订阅、Agent 配置、技能、
+      Connector、模型 Provider、并发设置、运行监控、审计和 Pending Change；
+      Provider 的敏感配置只能展示配置状态或掩码。
+
+      Agent 配置与技能都属于「配置」分组下的独立页面。
+
+      ### Scenario: 敏感配置脱敏
+      - **WHEN** 管理员打开 Provider 模块
+      - **THEN** 页面和管理 API 不输出 API key、token、secret 或密码原文
+
+      ### Scenario: 新增两个配置入口
+      - **WHEN** 管理员打开侧栏
+      - **THEN** 「配置」分组下存在「Agent 配置」与「技能」两个入口，分别进入对应页面
+      - 验收：A1
