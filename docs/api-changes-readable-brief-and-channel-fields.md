@@ -4,6 +4,11 @@
 - 适用对象：手机端 / 第三方客户端开发者
 - 覆盖范围：本次上生产的三批改动（`preset-subscriptions` 之后的全部 API 变化）
 - 权威契约：仓库根目录 [API.md](../../../API.md)；本文档只描述**轮次差异**与迁移方式
+
+> **⚠️ 本文第二部分（频道 title / description / displayTitle）已作废。**
+> 那三个字段在随后的 `brief-title-summary` 里被回退了——标题与描述属于**每一期日报**，不属于频道。
+> 频道 DTO 现在**不含** `title` / `description` / `displayTitle`，客户端请用 `name`。
+> 最新差异见 [日报正文、标题与摘要](./api-changes-brief-body-title-summary.md)。
 - 关联文档：[订阅模型变更说明](./api-changes-preset-subscriptions.md)（上一批，已上线）
 
 ---
@@ -14,7 +19,7 @@
 以前一期日报就是一组「连接器 → 条目 → 一句话摘要」。现在模型会把素材重组、取舍、写成连贯成稿，
 在合适处挂原文链接，放在 `body` 里。`sections` 原样保留（它仍是全量条目，服务旧客户端与后台核对）。
 
-**2. 频道多了「标题」`title` 和「说明」`description`。**
+**2. ~~频道多了「标题」`title` 和「说明」`description`~~（此条已作废，见下方说明）。**
 与 `prompt`（给模型的指令）分开。`displayTitle` 是回退后的展示标题——标题为空时它等于 `name`，
 **客户端应优先读 `displayTitle` 而不是自己判断回退**。
 
