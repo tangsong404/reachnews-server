@@ -226,6 +226,12 @@ textarea.inp{min-height:80px;resize:vertical}
 .sec-item h4{font-size:13px;font-weight:600;margin-bottom:4px;color:var(--ink)}
 .sec-item p{margin:0;font-size:12.5px;color:var(--muted);line-height:1.55}
 .sec-item .ids{margin-top:6px;display:flex;gap:6px;flex-wrap:wrap}
+/* 日报正文：成稿要读得舒服，行宽与行距按长文排版，不按表格密度。 */
+.brief-body{max-width:72ch}
+.brief-body p{margin:0 0 14px;font-size:14px;line-height:1.75;color:var(--ink-2)}
+.brief-body p:last-child{margin-bottom:0}
+.brief-body a{color:var(--indigo);text-decoration:underline;text-underline-offset:2px;text-decoration-thickness:1px}
+.brief-body a:hover{color:var(--indigo-dark)}
 
 /* Agent 轨迹 */
 .agent{border:1px solid var(--line-2);border-radius:var(--radius-card);margin-bottom:16px;overflow:hidden;background:var(--card)}

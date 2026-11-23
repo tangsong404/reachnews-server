@@ -198,13 +198,20 @@ export function addItem(db, { runId, connectorId, title, url, content, published
   db.prepare("INSERT INTO items(id,run_id,connector_id,title,url,published_at,content_path,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)").run(itemId, runId, connectorId, title || url, url, publishedAt, path, JSON.stringify(metadata), now());
   event(db, runId, "item.saved", { itemId, connectorId }); return itemId;
 }
-export function publishBrief(db, { runId, channelId, title, sections, memorySummary = "" }) {
+/**
+ * 发布一期日报。
+ *
+ * `sections` 是按连接器分组的原始条目集合，始终完整保存——它服务管理员核对与旧客户端。
+ * `body` 是给人读的精写成稿，由模型决定取舍；缺失时存 NULL，客户端按 sections 降级。
+ * 两者互不依赖：正文可以少，原始条目不能少。
+ */
+export function publishBrief(db, { runId, channelId, title, sections, body = null, memorySummary = "" }) {
   const current = db.prepare("SELECT state,channel_id FROM runs WHERE id=?").get(runId); if (!current || current.channel_id !== channelId) throw new Error("run not found");
   // 频道被删除后不应再产出日报，否则会出现找不到频道的孤儿内容。
   if (!db.prepare("SELECT 1 FROM channels WHERE id=? AND deleted_at IS NULL").get(channelId)) throw new Error("channel deleted"); if (current.state !== "writing") throw new Error(`cannot publish run in ${current.state}`);
   const briefId = id("brf"), t = now();
   db.exec("BEGIN IMMEDIATE");
-  try { db.prepare("INSERT INTO briefs(id,run_id,channel_id,title,sections_json,memory_summary,created_at) VALUES(?,?,?,?,?,?,?)").run(briefId, runId, channelId, title, JSON.stringify(sections), memorySummary, t); db.prepare("UPDATE runs SET state='published',finished_at=? WHERE id=? AND state='writing'").run(t, runId); db.prepare("INSERT INTO sessions(id,brief_id,summary,created_at) VALUES(?,?,?,?)").run(id("ses"), briefId, memorySummary, t); db.exec("COMMIT"); } catch (e) { db.exec("ROLLBACK"); throw e; }
+  try { db.prepare("INSERT INTO briefs(id,run_id,channel_id,title,sections_json,body_json,memory_summary,created_at) VALUES(?,?,?,?,?,?,?,?)").run(briefId, runId, channelId, title, JSON.stringify(sections), body === null || body === undefined ? null : JSON.stringify(body), memorySummary, t); db.prepare("UPDATE runs SET state='published',finished_at=? WHERE id=? AND state='writing'").run(t, runId); db.prepare("INSERT INTO sessions(id,brief_id,summary,created_at) VALUES(?,?,?,?)").run(id("ses"), briefId, memorySummary, t); db.exec("COMMIT"); } catch (e) { db.exec("ROLLBACK"); throw e; }
   event(db, runId, "brief.published", { briefId }); return briefId;
 }
 export function applyPendingChange(db, changeId) {
