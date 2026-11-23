@@ -2,6 +2,8 @@ import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtT
 import { CONNECTOR_KINDS, connectorChannels } from "../connector-catalog.mjs";
 import { CHANNEL_KINDS, CHANNEL_KIND_LABEL } from "../domain.mjs";
 import { loadTraces, traceById } from "../trace.mjs";
+import { getAllAgentPrompts, AGENT_ROLES } from "../agent-config.mjs";
+import { listSkills, normalizeAgents } from "../skills.mjs";
 
 const connectorCatalog = () => CONNECTOR_KINDS;
 
@@ -697,6 +699,165 @@ export function settingsPage(ctx, { ok = "", bad = "" } = {}) {
   });
 }
 
+/**
+ * Agent 配置页：三段提示词，各自展示当前生效的全文（未自定义时就是内置默认）。
+ * 空文本保存等同于恢复默认。
+ */
+export function agentsPage(ctx, { ok = "", bad = "" } = {}) {
+  const rows = getAllAgentPrompts(ctx.db);
+  const body = `
+    ${flashes(ok, bad)}
+    <div class="note" style="margin-bottom:16px">
+      三个 agent 各有一段提示词。留空即使用内置默认；点「恢复默认」清空当前自定义。
+      改动对之后新发起的运行生效，不影响正在执行的运行。
+    </div>
+    ${rows.map(item => `<section class="card" style="margin-bottom:16px">
+      <div class="card-head">
+        <h2>${esc(item.label)}</h2>
+        <span class="meta">${item.custom ? `<span class="badge live">已自定义</span>` : `<span class="badge neutral">使用默认</span>`}</span>
+      </div>
+      <div class="card-pad">
+        <p class="meta" style="margin:0 0 12px">${esc(item.hint)}</p>
+        <form method="post" action="/admin/agents/${esc(item.role)}" class="form">
+          <div class="field">
+            <label for="ap-${esc(item.role)}">提示词（当前生效）</label>
+            <textarea class="inp mono-prompt" id="ap-${esc(item.role)}" name="prompt" rows="12" spellcheck="false">${esc(item.prompt)}</textarea>
+            <span class="hint">占位符：<code>{{channel}}</code> 频道名、<code>{{prompt}}</code> 频道方向、<code>{{tone}}</code> 口吻、<code>{{connector}}</code> 连接器（仅采集 agent）。</span>
+          </div>
+          <div class="form-actions" style="justify-content:flex-start;gap:8px">
+            <button class="btn primary">保存</button>
+            ${item.custom ? `<button class="btn" formaction="/admin/agents/${esc(item.role)}/reset">恢复默认</button>` : ""}
+          </div>
+        </form>
+      </div>
+    </section>`).join("")}`;
+  return pageShell(ctx, {
+    active: "agents",
+    title: "Agent 配置",
+    eyebrow: "配置",
+    description: "主 agent 负责编排，采集 agent 负责抓取，写作 agent 负责成稿。",
+    body,
+  });
+}
+
+/** 技能页：列表 + 编辑/新建 + zip 导入入口。 */
+export function skillsPage(ctx, { ok = "", bad = "", draft = null, query = {} } = {}) {
+  const rows = listSkills(ctx.db);
+  const agentLabel = { channel: "主", collector: "采集", writer: "写作" };
+  const editing = query.edit ? rows.find(row => row.id === query.edit) : null;
+  const d = draft?.values || null;
+  const valueOf = (key, fallback) => (d ? (d[key] ?? "") : fallback);
+  const editingText = editing
+    ? [
+      "---",
+      `name: ${editing.name}`,
+      `description: ${editing.description}`,
+      ...(editing.frontmatter?.license ? [`license: ${editing.frontmatter.license}`] : []),
+      ...(editing.frontmatter?.compatibility ? [`compatibility: ${editing.frontmatter.compatibility}`] : []),
+      "---",
+      "",
+      editing.body,
+    ].join("\n")
+    : "";
+
+  const body = `
+    ${flashes(ok, bad)}
+    <div class="cols-main">
+      <div class="stack">
+        <section class="card">
+          <div class="card-head"><h2>技能</h2><span class="meta">${rows.length} 个</span></div>
+          ${rows.length ? `<div class="rows">${rows.map(skill => `<div class="row">
+            <div class="t">
+              <b class="truncate" title="${esc(skill.name)}">${esc(skill.name)}</b>
+              <small>${esc(skill.description)}</small>
+            </div>
+            <div class="row-actions">
+              ${skill.agents.length
+                ? skill.agents.map(a => `<span class="pill">${esc(agentLabel[a] || a)}</span>`).join("")
+                : `<span class="badge neutral">未指定 agent</span>`}
+              ${skill.enabled ? `<span class="badge ok">启用</span>` : `<span class="badge neutral">停用</span>`}
+              <a class="btn sm quiet" href="/admin/skills?edit=${esc(skill.id)}">编辑</a>
+              <form method="post" action="/admin/skills/${esc(skill.id)}/toggle" style="display:inline">
+                <button class="btn sm quiet">${skill.enabled ? "停用" : "启用"}</button>
+              </form>
+              <form method="post" action="/admin/skills/${esc(skill.id)}/delete" style="display:inline"
+                    onsubmit="return confirm('删除技能 ${esc(skill.name)}？附属文件会一并移除，且不可恢复。')">
+                <button class="btn sm danger">删除</button>
+              </form>
+            </div>
+          </div>`).join("")}</div>` : emptyBlock("还没有技能", "可以手写 SKILL.md，或上传按官方格式打包的 zip。")}
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>${editing ? `编辑：${esc(editing.name)}` : "新建技能"}</h2>
+            ${editing ? `<a class="btn sm quiet" href="/admin/skills">取消编辑</a>` : ""}</div>
+          <div class="card-pad">
+            <form method="post" action="${editing ? `/admin/skills/${esc(editing.id)}` : "/admin/skills"}" class="form">
+              <div class="field">
+                <label for="sk-md">SKILL.md 全文</label>
+                <textarea class="inp mono-prompt" id="sk-md" name="markdown" rows="16" spellcheck="false" required
+                  placeholder="---&#10;name: fact-check&#10;description: 交叉核对事实性断言。当正文出现具体数字时使用。&#10;---&#10;&#10;具体步骤……">${esc(valueOf("markdown", editingText))}</textarea>
+                <span class="hint">frontmatter 只允许 name、description、license、allowed-tools、metadata、compatibility；name 必须是小写字母/数字/连字符。</span>
+              </div>
+              <div class="field">
+                <label>生效到哪些 agent（可多选）</label>
+                <div class="week-picker" style="gap:8px">
+                  ${AGENT_ROLES.map(role => {
+                    const on = d ? [].concat(d.agents || []).includes(role) : Boolean(editing?.agents.includes(role));
+                    return `<button type="button" class="week-pill is-wide${on ? " is-on" : ""}" data-skill-agent="${role}" aria-pressed="${on ? "true" : "false"}">${esc(agentLabel[role])}</button>`;
+                  }).join("")}
+                </div>
+                <div data-skill-agents-hidden>
+                  ${(d ? [].concat(d.agents || []) : (editing?.agents || [])).map(role => `<input type="hidden" name="agents" value="${esc(role)}">`).join("")}
+                </div>
+              </div>
+              <button class="btn primary">${editing ? "保存修改" : "创建技能"}</button>
+            </form>
+          </div>
+        </section>
+      </div>
+
+      <div class="stack">
+        <section class="card">
+          <div class="card-head"><h2>导入 zip 包</h2></div>
+          <div class="card-pad">
+            <form method="post" action="/admin/skills/import" enctype="multipart/form-data" class="form">
+              <div class="field">
+                <label for="sk-zip">选择 zip</label>
+                <input class="inp" id="sk-zip" name="zip" type="file" accept=".zip,.skill" required>
+                <span class="hint">包内顶层是技能目录，目录下有 SKILL.md，可带 references/、assets/、scripts/ 等附属文件。一个包可以含多个技能。</span>
+              </div>
+              <button class="btn primary">导入</button>
+            </form>
+            <div class="note" style="margin-top:12px">
+              安全限制：拒绝路径穿越、绝对路径与符号链接；解压后总大小 ≤ 10 MB、单文件 ≤ 2 MB、文件数 ≤ 200。
+              附属文件只支持文本类型；<code>scripts/</code> 里的脚本只保存，永不执行。
+            </div>
+          </div>
+        </section>
+
+        ${editing ? `<section class="card">
+          <div class="card-head"><h2>附属文件</h2></div>
+          <div class="card-body">
+            ${(() => {
+              const files = ctx.all("SELECT path, size FROM skill_files WHERE skill_id=? ORDER BY path", editing.id);
+              return files.length
+                ? `<div class="rows">${files.map(file => `<div class="row"><div class="t"><b class="mono">${esc(file.path)}</b></div><span class="meta">${file.size} B</span></div>`).join("")}</div>`
+                : `<div class="note">这个技能没有附属文件。</div>`;
+            })()}
+          </div>
+        </section>` : ""}
+      </div>
+    </div>`;
+  return pageShell(ctx, {
+    active: "skills",
+    title: "技能",
+    eyebrow: "配置",
+    description: "技能是写给 agent 的指令：平时只加载名称与说明，需要时才取正文。",
+    body,
+  });
+}
+
 export function connectorsPage(ctx, { ok = "", bad = "" } = {}) {
   const rows = ctx.all("SELECT * FROM connectors ORDER BY removed, name");
   const removed = rows.filter(row => row.removed);
@@ -1176,51 +1337,107 @@ function collapsible(label, text, limit = 220) {
   return `<details class="tc-more"><summary><span class="tc-k">${esc(label)}</span><span class="mono tc-v">${esc(value.slice(0, limit))}…</span></summary><pre class="mono tc-full">${esc(value)}</pre></details>`;
 }
 
+/** 一行摘要：把长文本压成一行，用于时间线默认视图。 */
+function oneLine(text, limit = 110) {
+  const value = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (value.length <= limit) return value;
+  return `${value.slice(0, limit)}…`;
+}
+
+/** 工具行的图标：按工具名给一个直观的字符标识（无图标字体依赖）。 */
+function toolIcon(toolName = "") {
+  if (/collector|fetch|source/i.test(toolName)) return "↓";
+  if (/writer|write|publish/i.test(toolName)) return "✎";
+  if (/skill/i.test(toolName)) return "◇";
+  if (/memory/i.test(toolName)) return "∴";
+  return "•";
+}
+
+/**
+ * Cursor 式的一行：默认只显示「图标 + 名称 + 一句摘要 + 耗时」，
+ * 点开才展开完整入参与结果。长内容不默认占屏。
+ */
+function renderTraceRow({ icon, title, summary, duration, status, tone = "", body = "" }) {
+  const failed = status === "failed" || tone === "bad";
+  return `<details class="tl-row${failed ? " is-failed" : ""}">
+    <summary>
+      <span class="tl-icon">${esc(icon)}</span>
+      <span class="tl-title">${esc(title)}</span>
+      <span class="tl-summary">${esc(summary || "")}</span>
+      ${failed ? `<span class="badge bad">失败</span>` : ""}
+      <span class="tl-dur">${esc(duration || "")}</span>
+    </summary>
+    <div class="tl-body">${body || `<div class="meta">没有更多细节</div>`}</div>
+  </details>`;
+}
+
 function renderToolCall(call) {
-  return `<div class="tc${call.isError ? " bad" : ""}">
-    <div class="tc-head">
-      <span class="pill">${esc(call.toolName)}</span>
-      ${call.isError ? `<span class="badge bad">失败</span>` : `<span class="badge ok">成功</span>`}
-      <span class="meta">${humanDuration(call.durationMs)}</span>
-    </div>
-    ${collapsible("入参", JSON.stringify(call.args), 200)}
-    ${collapsible("结果", call.resultText, 200)}
-  </div>`;
+  const body = [
+    collapsible("入参", JSON.stringify(call.args), 200),
+    collapsible("结果", call.resultText, 200),
+  ].join("");
+  return renderTraceRow({
+    icon: toolIcon(call.toolName),
+    title: call.toolName,
+    summary: call.isError ? oneLine(call.resultText, 90) : oneLine(call.resultText, 90),
+    duration: humanDuration(call.durationMs),
+    status: call.isError ? "failed" : "succeeded",
+    body,
+  });
 }
 
 function renderStep(step) {
   const calls = step.toolCalls || [];
-  return `<div class="step">
-    <div class="step-head">
-      <span class="step-seq">${step.seq}</span>
-      <b>${esc(step.title)}</b>
-      ${traceStatusBadge(step.status)}
-      <span class="meta">${humanDuration(step.durationMs)}</span>
-    </div>
-    ${step.detail?.output ? `<div class="step-out mono">${esc(String(step.detail.output).slice(0, 400))}</div>` : ""}
-    ${calls.map(renderToolCall).join("")}
-  </div>`;
+  // 步骤本身也有摘要：优先用它自己的输出，其次显示它调了几个工具。
+  const summary = step.detail?.output
+    ? oneLine(step.detail.output, 100)
+    : calls.length
+      ? `${calls.length} 次工具调用：${calls.map(call => call.toolName).join("、")}`
+      : oneLine(step.title, 100);
+  const body = [
+    calls.length ? `<div class="tl-children">${calls.map(renderToolCall).join("")}</div>` : "",
+    step.detail?.output ? `<div class="tc-full mono">${esc(String(step.detail.output))}</div>` : "",
+  ].join("");
+  return renderTraceRow({
+    icon: step.kind === "tool" ? toolIcon(step.title) : "·",
+    title: step.title,
+    summary,
+    duration: humanDuration(step.durationMs),
+    status: step.status,
+    body: body || `<div class="meta">这一步没有记录细节</div>`,
+  });
 }
 
+/**
+ * agent 块：头部一行说明身份与耗时，内部是它自己的折叠时间线。
+ * 子 agent 直接嵌在父级时间线里（不再要求跳页），但仍保留独立详情页链接。
+ */
 function renderAgentCard(node, runId, { compact = false } = {}) {
   const children = node.children || [];
-  const steps = compact ? node.steps.filter(step => step.toolCalls.length) : node.steps;
-  return `<div class="agent">
-    <div class="agent-head">
-      <div class="agent-title">
-        <span class="pill">${esc(TRACE_ROLE_LABEL[node.role] || node.role)}</span>
-        <b>${esc(node.label)}</b>
-        ${traceStatusBadge(node.status)}
-      </div>
-      <div class="agent-meta">
-        <span class="meta">${humanDuration(node.finishedAt ? Date.parse(node.finishedAt) - Date.parse(node.startedAt) : null)}</span>
-        ${compact ? `<a class="btn sm quiet" href="/admin/runs/${esc(runId)}/agents/${esc(node.id)}">进入子 agent 详情</a>` : ""}
-      </div>
+  const steps = node.steps || [];
+  const total = node.finishedAt ? Date.parse(node.finishedAt) - Date.parse(node.startedAt) : null;
+  const toolCount = steps.reduce((sum, step) => sum + (step.toolCalls?.length || 0), 0);
+  const failed = node.status === "failed" || node.status === "aborted";
+
+  const inner = [
+    steps.length ? steps.map(renderStep).join("") : `<div class="meta" style="padding:8px 4px">没有步骤记录</div>`,
+    children.length ? `<div class="tl-subagents">${children.map(child => renderAgentCard(child, runId, { compact: true })).join("")}</div>` : "",
+  ].join("");
+
+  return `<details class="tl-agent${failed ? " is-failed" : ""}"${compact ? "" : " open"}>
+    <summary>
+      <span class="tl-icon">${node.role === "collector" ? "↓" : node.role === "writer" ? "✎" : "◆"}</span>
+      <span class="tl-title">${esc(TRACE_ROLE_LABEL[node.role] || node.role)}</span>
+      <span class="tl-summary">${esc(node.label)} · ${steps.length} 步 / ${toolCount} 次工具调用</span>
+      ${failed ? `<span class="badge bad">${esc(node.status)}</span>` : ""}
+      <span class="tl-dur">${esc(humanDuration(total))}</span>
+    </summary>
+    <div class="tl-body">
+      ${node.error ? `<div class="flash bad">${esc(node.error)}</div>` : ""}
+      <div class="tl-steps">${inner}</div>
+      <div class="tl-actions"><a class="btn sm quiet" href="/admin/runs/${esc(runId)}/agents/${esc(node.id)}">在独立页打开</a></div>
     </div>
-    ${node.error ? `<div class="flash bad">${esc(node.error)}</div>` : ""}
-    ${steps.length ? `<div class="steps">${steps.map(renderStep).join("")}</div>` : `<div class="meta" style="padding:0 4px 8px">没有步骤记录</div>`}
-    ${children.length ? `<div class="agent-children">${children.map(child => renderAgentCard(child, runId, { compact: true })).join("")}</div>` : ""}
-  </div>`;
+  </details>`;
 }
 
 /** 子 agent 详情：展示它自己的步骤与工具调用，并能回到主 agent。 */

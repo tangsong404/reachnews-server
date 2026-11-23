@@ -149,6 +149,30 @@ table.tbl{width:100%;border-collapse:collapse;table-layout:auto}
 .badge.live{background:var(--indigo-soft);color:var(--indigo)}
 .pill{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--mist);font-size:11px;color:var(--muted);font-family:var(--mono);border:1px solid var(--line-2)}
 
+/* ---------- 运行轨迹：Cursor 式折叠时间线 ---------- */
+.tl-agent,.tl-row{background:var(--card);border:1px solid var(--line);border-radius:var(--radius-control);margin-bottom:8px;overflow:hidden}
+.tl-agent>.tl-body{padding:8px 12px 12px}
+.tl-agent>summary,.tl-row>summary{display:flex;align-items:center;gap:10px;padding:9px 12px;cursor:pointer;list-style:none;font-size:13px}
+.tl-agent>summary::-webkit-details-marker,.tl-row>summary::-webkit-details-marker{display:none}
+.tl-agent>summary:hover,.tl-row>summary:hover{background:var(--mist)}
+.tl-icon{flex:none;width:18px;text-align:center;color:var(--muted-2);font-family:var(--mono)}
+.tl-title{flex:none;font-weight:500;color:var(--ink);max-width:32ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tl-summary{flex:1;min-width:0;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}
+.tl-dur{flex:none;font-family:var(--mono);font-size:11.5px;color:var(--muted-2);font-variant-numeric:tabular-nums}
+.tl-body{padding:0 12px 10px 40px}
+.tl-children{margin-top:4px}
+.tl-children .tl-row{margin-bottom:6px;background:var(--mist)}
+.tl-steps>.tl-row:first-child{margin-top:4px}
+.tl-subagents{margin-top:10px;padding-left:10px;border-left:2px solid var(--line-2)}
+.tl-subagents .tl-agent{background:var(--mist)}
+.tl-agent.is-failed{border-color:var(--negative)}
+.tl-row.is-failed{border-color:var(--negative);background:var(--negative-soft)}
+.tl-actions{margin-top:8px}
+/* 长入参/长结果：展开后也不撑破页面 */
+.tc-full{white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto;background:var(--mist);border-radius:6px;padding:8px 10px;margin-top:6px;font-size:11.5px}
+.mono-prompt{font-family:var(--mono);font-size:12px;line-height:1.6;white-space:pre;overflow-x:auto}
+.week-pill.is-wide{width:auto;padding:0 14px;border-radius:999px}
+
 /* ---------- 表单 ---------- */
 .form{display:grid;gap:16px}
 .field{display:grid;gap:6px}

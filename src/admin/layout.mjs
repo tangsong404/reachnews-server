@@ -54,6 +54,8 @@ const NAV = [
   {
     label: "配置",
     items: [
+      { href: "/admin/agents", key: "agents", label: "Agent 配置" },
+      { href: "/admin/skills", key: "skills", label: "技能" },
       { href: "/admin/providers", key: "providers", label: "模型", count: "providers" },
       { href: "/admin/connectors", key: "connectors", label: "连接器", count: "connectors" },
       { href: "/admin/settings", key: "settings", label: "设置" },

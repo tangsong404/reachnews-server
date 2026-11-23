@@ -23,6 +23,18 @@ CREATE TABLE IF NOT EXISTS presets (id TEXT PRIMARY KEY, name TEXT NOT NULL, pro
 CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT, payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admin_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), token_hash TEXT UNIQUE NOT NULL, scope TEXT NOT NULL DEFAULT 'admin', expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admin_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+
+-- 三个 agent 各自的提示词覆盖值。空表表示全部使用内置默认。
+-- role: channel（主 agent）/ collector（采集）/ writer（写作）
+CREATE TABLE IF NOT EXISTS agent_prompts (role TEXT PRIMARY KEY, prompt TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL);
+
+-- 技能：按 Agent Skills 规范，一份 SKILL.md（YAML frontmatter + Markdown 正文）。
+-- body 是 frontmatter 之后的正文；agents 是以逗号分隔的生效角色。
+CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL, body TEXT NOT NULL, frontmatter_json TEXT NOT NULL DEFAULT '{}', agents TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL DEFAULT 'inline', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+
+-- 技能的附属文件（导入 zip 时保留；scripts/ 只存储不执行）。
+CREATE TABLE IF NOT EXISTS skill_files (id TEXT PRIMARY KEY, skill_id TEXT NOT NULL REFERENCES skills(id), path TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_skill_files_skill ON skill_files(skill_id, path);
 -- Agent 运行轨迹：一次运行下的 agent（主 agent 与其派生的子 agent）。
 CREATE TABLE IF NOT EXISTS agent_traces (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), parent_trace_id TEXT, role TEXT NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running', started_at TEXT NOT NULL, finished_at TEXT, error TEXT);
 -- 轨迹内的步骤：agent 的一次推理轮次或一次工具调用批次。
