@@ -211,17 +211,10 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
   const published = draft?.published !== undefined ? draft.published === "1" : Boolean(channel?.published);
   const valueOf = (key, fallback) => draft ? (draft[key] ?? "") : fallback;
 
-  const timeRows = WEEK.map(([key, label]) => {
-    // 有值就渲染已有时刻；全空时给一个空输入框作为起点，避免需要先点「添加」才能输入。
-    const times = schedule[key] && schedule[key].length ? schedule[key] : [""];
-    return `<div class="time-row">
-      <label>${label}</label>
-      <div class="time-list" data-day="${key}">
-        ${times.map(t => channelTimeInput(key, t)).join("")}
-      </div>
-      <button type="button" class="btn sm quiet" data-add-time="${key}">+ 添加</button>
-    </div>`;
-  }).join("");
+  // 闹钟式时间表：把 { mon: ["08:00"], ... } 折叠成「时间 + 重复星期」的提醒列表。
+  // 同一天的多个时刻各自成条；提交时仍展开成 sched_<day> 隐藏字段，存储格式不变。
+  const reminders = scheduleToReminders(schedule);
+  const reminderRows = reminders.map((r, index) => reminderRow(r, index)).join("");
 
   const options = connectors.map(c => `<option value="${esc(c.id)}"${selected.has(c.id) ? " selected" : ""}>${esc(c.name)}（${esc(c.kind)}）</option>`).join("");
 
@@ -246,6 +239,11 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
           </select>
           <span class="hint">频道归属于该用户；公开后其他用户可订阅，但只有归属者能编辑。</span>
         </div>
+        <div class="field-row">
+          <div class="field"><label for="${esc(id)}-title">标题</label><input class="inp" id="${esc(id)}-title" name="title" value="${esc(valueOf("title", isNew ? "" : (channel.title || "")))}" placeholder="例如：AI 前沿观察"></div>
+          <div class="field"><label for="${esc(id)}-desc">描述</label><input class="inp" id="${esc(id)}-desc" name="description" value="${esc(valueOf("description", isNew ? "" : (channel.description || "")))}" placeholder="一两句话说明这个频道在追踪什么"></div>
+        </div>
+        <span class="hint" style="margin-top:-8px">标题与描述是给人看的；下面提示词是给模型的指令，两者分开。标题留空时列表与详情显示名称。</span>
         <div class="field"><label for="${esc(id)}-prompt">提示词</label><textarea class="inp" id="${esc(id)}-prompt" name="prompt" required placeholder="希望追踪什么信息？">${esc(valueOf("prompt", isNew ? "" : channel.prompt))}</textarea></div>
         <div class="field"><label for="${esc(id)}-tone">口吻（可选）</label><input class="inp" id="${esc(id)}-tone" name="tone" value="${esc(valueOf("tone", isNew ? "" : channel.tone))}" placeholder="冷静、具体"></div>
         <div class="field"><label for="${esc(id)}-published">公开状态</label>
@@ -256,19 +254,43 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
           <span class="hint">公开频道由服务端按上面的时间表统一产出一期日报，所有订阅者读同一份。</span>
         </div>
         <div class="field">
-          <label for="${esc(id)}-connectors">连接器（可多选）</label>
-          ${selected.size
-            ? `<div class="chosen-tags" data-chosen-for="${esc(id)}-connectors">${connectors.filter(c => selected.has(c.id)).map(c => `<span class="connector-tag">${esc(c.name)}<button type="button" class="tag-remove" data-remove-connector="${esc(c.id)}" aria-label="移除 ${esc(c.name)}">×</button></span>`).join("")}</div>`
-            : `<div class="chosen-tags" data-chosen-for="${esc(id)}-connectors"><span class="meta">未选择连接器</span></div>`}
-          <select class="inp multi" id="${esc(id)}-connectors" name="connectorIds" multiple size="${Math.min(Math.max(connectors.length, 3), 4)}">
-            ${options}
-          </select>
-          <span class="hint">按住 Ctrl / Cmd 多选；点上方标签的 × 可移除。</span>
+          <label for="${esc(id)}-connectors">连接器</label>
+          <div class="connector-picker" data-connector-picker>
+            <div class="chosen-tags" data-chosen>
+              ${selected.size
+                ? connectors.filter(c => selected.has(c.id)).map(c => connectorChip(c)).join("")
+                : `<span class="meta" data-empty>未选择连接器</span>`}
+            </div>
+            <div class="picker-row">
+              <button type="button" class="btn sm" data-connector-toggle aria-expanded="false" aria-controls="${esc(id)}-connector-menu">+ 添加连接器</button>
+              <div class="picker-menu" id="${esc(id)}-connector-menu" data-connector-menu hidden>
+                ${connectors.map(c => `<button type="button" class="picker-item${selected.has(c.id) ? " is-picked" : ""}" data-connector-pick="${esc(c.id)}" data-name="${esc(c.name)}" data-kind="${esc(c.kind)}"${selected.has(c.id) ? " disabled" : ""}>
+                  <span class="truncate">${esc(c.name)}</span><span class="pill">${esc(c.kind)}</span>
+                </button>`).join("") || `<div class="picker-empty">没有可用连接器</div>`}
+              </div>
+            </div>
+            <div class="connector-hidden" data-connector-hidden>
+              ${[...selected].map(cid => `<input type="hidden" name="connectorIds" value="${esc(cid)}">`).join("")}
+            </div>
+          </div>
+          <span class="hint">点「添加连接器」从下拉里挑选；点胶囊上的 × 移除。</span>
         </div>
         <div class="field">
           <label>采集时间（${esc(timeZone)}）</label>
-          <div class="time-grid">${timeRows}</div>
-          <span class="hint">每天可添加多个时刻；留空表示该天不采集。</span>
+          <div class="alarm" data-alarm>
+            <div class="alarm-list" data-alarm-list>
+              ${reminderRows || `<div class="alarm-empty" data-alarm-empty>还没有采集时间。选一个时间、勾选重复的星期，然后点添加。</div>`}
+            </div>
+            <div class="alarm-add">
+              <input class="inp time" type="time" data-alarm-time aria-label="采集时间" value="">
+              <div class="week-picker" data-week-picker role="group" aria-label="重复星期">
+                ${WEEK.map(([key, label]) => `<button type="button" class="week-pill" data-week="${key}" aria-pressed="false">${label.replace("周", "")}</button>`).join("")}
+              </div>
+              <button type="button" class="btn sm accent" data-alarm-add>添加</button>
+            </div>
+            <div class="alarm-hidden" data-alarm-hidden></div>
+          </div>
+          <span class="hint">一次添加一条提醒：选好时间、点上要重复的星期（可多选），再点添加。留空表示不采集。</span>
         </div>
         ${isNew ? "" : `<div class="field"><label for="${esc(id)}-enabled">启用</label>
           <select class="inp" id="${esc(id)}-enabled" name="enabled"><option value="1"${channel.enabled ? " selected" : ""}>启用</option><option value="0"${channel.enabled ? "" : " selected"}>停用</option></select></div>`}
@@ -279,6 +301,57 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
       </div>
     </form>
   </dialog>`;
+}
+
+/**
+ * 把 `{ mon: ["08:00","20:00"], tue: ["08:00"] }` 折叠成「时间 + 重复星期」的提醒。
+ *
+ * 同一天同一时刻只算一条；相同时刻的不同星期合并成同一条提醒，
+ * 这样 5 个工作日各一个 08:00 会显示成一条「08:00 · 周一至周五」，而不是五条。
+ */
+export function scheduleToReminders(schedule = {}) {
+  const byTime = new Map();
+  for (const [day, times] of Object.entries(schedule || {})) {
+    if (!Array.isArray(times)) continue;
+    for (const time of times) {
+      if (!byTime.has(time)) byTime.set(time, new Set());
+      byTime.get(time).add(day);
+    }
+  }
+  return [...byTime.entries()]
+    .map(([time, days]) => ({ time, days: WEEK.map(([key]) => key).filter(key => days.has(key)) }))
+    .sort((a, b) => a.time.localeCompare(b.time));
+}
+
+/** 星期的展示文案：连续区间合并，如 周一至周五 / 周六、周日 / 每天。 */
+export function weekdayLabel(days = []) {
+  const order = WEEK.map(([key]) => key);
+  const picked = order.filter(key => days.includes(key));
+  if (picked.length === 0) return "不重复";
+  if (picked.length === order.length) return "每天";
+  const labels = WEEK.filter(([key]) => picked.includes(key)).map(([, label]) => label);
+
+  // 找出最长的连续段；整段连续时用「X至Y」，否则用顿号列举。
+  const indexes = picked.map(key => order.indexOf(key));
+  const isContiguous = indexes.every((value, index) => index === 0 || value === indexes[index - 1] + 1);
+  if (isContiguous && labels.length > 2) return `${labels[0]}至${labels[labels.length - 1]}`;
+  return labels.join("、");
+}
+
+/** 一条提醒：显示时间与重复星期，带删除按钮；同时写入隐藏字段供提交。 */
+function reminderRow(reminder, index) {
+  const dayKeys = reminder.days;
+  return `<div class="alarm-row" data-alarm-row data-time="${esc(reminder.time)}" data-days="${esc(dayKeys.join(","))}">
+    <span class="alarm-time">${esc(reminder.time)}</span>
+    <span class="alarm-days">${esc(weekdayLabel(dayKeys))}</span>
+    <button type="button" class="time-remove" data-remove-reminder aria-label="删除这条采集时间">×</button>
+    ${dayKeys.map(day => `<input type="hidden" name="sched_${esc(day)}" value="${esc(reminder.time)}">`).join("")}
+  </div>`;
+}
+
+/** 已选连接器胶囊。 */
+function connectorChip(connector) {
+  return `<span class="connector-tag" data-connector-chip="${esc(connector.id)}">${esc(connector.name)}<span class="pill">${esc(connector.kind)}</span><button type="button" class="tag-remove" data-remove-connector="${esc(connector.id)}" aria-label="移除 ${esc(connector.name)}">×</button></span>`;
 }
 
 function channelTimeInput(day, value = "") {
@@ -914,7 +987,9 @@ export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
 
 
 export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
-  const rows = ctx.all(`SELECT b.*, c.name AS channel_name FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC`);
+  // 管理员看全部历史：频道被软删后，它产出的日报仍要能读，只标注「频道已删除」。
+  const rows = ctx.all(`SELECT b.*, c.name AS channel_name, c.title AS channel_title, c.deleted_at AS channel_deleted_at
+    FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC`);
   const body = `
     ${flashes(ok, bad)}
     <section class="card">
@@ -923,7 +998,9 @@ export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
         dataTable({
           columns: [
             { label: "标题", cell: b => `<a class="cell-link" href="/admin/briefs/${esc(b.id)}">${esc(b.title)}</a>` },
-            { label: "频道", cell: b => `<a href="/admin/channels/${esc(b.channel_id)}">${esc(b.channel_name)}</a>` },
+            { label: "频道", cell: b => (b.channel_deleted_at
+              ? `<span class="truncate" title="${esc(b.channel_name)}">${esc(b.channel_name)}</span> <span class="badge bad">频道已删除</span>`
+              : `<a href="/admin/channels/${esc(b.channel_id)}">${esc(b.channel_name)}</a>`) },
             { label: "条目", cell: b => {
                 const sections = JSON.parse(b.sections_json || "[]");
                 const items = sections.reduce((n, s) => n + (s.items?.length || 0), 0);
@@ -995,7 +1072,9 @@ export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
           <div class="card-body">
             <dl class="kv">
               <dt>日报 ID</dt><dd>${shortId(brief.id, 14)}</dd>
-              <dt>频道</dt><dd><a href="/admin/channels/${esc(brief.channel_id)}">${esc(channel?.name || "—")}</a></dd>
+              <dt>频道</dt><dd>${channel?.deleted_at
+                ? `<span>${esc(channel?.name || "—")}</span> <span class="badge bad">频道已删除</span> <span class="mono">${esc(brief.channel_id)}</span>`
+                : `<a href="/admin/channels/${esc(brief.channel_id)}">${esc(channel?.name || "—")}</a>`}</dd>
               <dt>运行</dt><dd><a href="/admin/runs/${esc(brief.run_id)}">${shortId(brief.run_id, 12)}</a></dd>
               <dt>发布</dt><dd>${fmtTime(brief.created_at)}</dd>
               <dt>素材</dt><dd>${itemIds.length} 条引用</dd>

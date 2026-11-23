@@ -79,6 +79,8 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 ```
 
 - `kind` ∈ `channel` / `follow`（**已无 `preset`**：订阅是关系，不是类型）。
+- `title` / `description`：给人看的标题与说明，与 `prompt`（给模型的指令）分开；
+  `title` 为空时用 `displayTitle` 字段拿回退后的展示标题（回退到 `name`）。
 - `published`：是否公开。只有管理员能切换；普通用户没有公开入口。
 - `owner` ∈ `creator` / `subscriber`：当前用户相对该频道是创建者还是订阅者。
 - `subscribed` / `subscriptionColor` / `subscriptionId`：订阅关系的现状；未订阅时为 `false` / `null` / `null`。

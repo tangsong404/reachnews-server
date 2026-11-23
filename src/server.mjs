@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, VISIBLE_CHANNELS_SQL, SUBSCRIPTION_COLOR_MAX } from "./domain.mjs";
+import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, channelDisplayTitle, VISIBLE_CHANNELS_SQL, SUBSCRIPTION_COLOR_MAX } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { syncConnectors } from "./connector-catalog.mjs";
@@ -19,6 +19,9 @@ import {
 const db = openDatabase();
 // 连接器由代码声明；每次启动都按代码清单与数据库对齐。
 syncConnectors(db);
+// 启动时收尾上次进程遗留的超时运行：它们会永久占用频道，让后续触发一直 busy。
+const staleSettled = settleStaleRuns(db);
+if (staleSettled.length) console.log(JSON.stringify({ service: "reach-news", settledStaleRuns: staleSettled.length }));
 const port = Number(process.env.PORT || (process.argv.includes("--admin") ? 5101 : 5100));
 /** 读取数字型设置。 */
 const setting = (key, fallback) => { const row = db.prepare("SELECT value FROM admin_settings WHERE key=?").get(key); return row?.value === undefined ? fallback : Number(row.value) || fallback; };
@@ -147,7 +150,7 @@ function channel(row, viewerId = null) {
     // 已从代码移除的连接器仍给原名，客户端可据此提示「已失效」而不是显示裸 UUID。
     return c ? { id: c.id, name: c.name, kind: c.kind, removed: Boolean(c.removed) } : { id, name: null, kind: null, removed: true };
   });
-  const dto = { id: row.id, name: row.name, prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), published: Boolean(row.published), connectorIds, connectors, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
+  const dto = { id: row.id, name: row.name, title: row.title || "", description: row.description || "", displayTitle: channelDisplayTitle(row), prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), published: Boolean(row.published), connectorIds, connectors, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
   if (viewerId) {
     const mine = row.user_id === viewerId;
     const subscription = mine ? null : db.prepare("SELECT id, color, created_at FROM channel_subscriptions WHERE user_id=? AND channel_id=?").get(viewerId, row.id);
@@ -324,6 +327,8 @@ async function adminPost(req, res, path, query) {
       tone: input.tone || "",
       kind: ["channel", "follow"].includes(input.kind) ? input.kind : "channel",
       published: input.published === "1",
+      title: typeof input.title === "string" ? input.title.trim() : "",
+      description: typeof input.description === "string" ? input.description.trim() : "",
       schedule,
       connectorIds: readConnectorIds(input),
     });
@@ -358,8 +363,11 @@ async function adminPost(req, res, path, query) {
     const kind = ["channel", "follow"].includes(input.kind) ? input.kind : row.kind;
     // published 未出现在表单里（如旧页面）时保持原值，避免编辑器把它悄悄关掉。
     const published = input.published === undefined ? row.published : (input.published === "1" ? 1 : 0);
-    db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, kind=?, published=?, schedule_json=?, connector_ids_json=?, updated_at=? WHERE id=?")
-      .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, published, JSON.stringify(schedule), JSON.stringify(ids), now(), row.id);
+    // 标题与描述是展示字段：留空时存空串，展示层回退到 name，不写死成 name 以免丢失用户后续改名。
+    const title = typeof input.title === "string" ? input.title.trim() : (row.title || "");
+    const description = typeof input.description === "string" ? input.description.trim() : (row.description || "");
+    db.prepare("UPDATE channels SET name=?, title=?, description=?, tone=?, prompt=?, enabled=?, kind=?, published=?, schedule_json=?, connector_ids_json=?, updated_at=? WHERE id=?")
+      .run(input.name || row.name, title, description, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, published, JSON.stringify(schedule), JSON.stringify(ids), now(), row.id);
     audit(user.id, "channel.update", "channel", row.id);
     return backWith(res, `/admin/channels/${row.id}`, "ok", "配置已保存");
   }
@@ -642,7 +650,8 @@ async function route(req, res) {
       if (method === "GET" && path === "/admin/api/providers") return json(res, 200, pageFrom(req, listRows("SELECT * FROM model_providers ORDER BY created_at DESC").map(safeProvider)));
       if (method === "POST" && path === "/admin/api/providers") { const input = await body(req); if (!input.name || !input.kind) return error(res, 400, "invalid_input", "name and kind are required"); const providerId = crypto.randomUUID(); db.prepare("INSERT INTO model_providers(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)").run(providerId, input.name, input.kind, JSON.stringify(input.config || {}), now()); audit(admin.id, "provider.create", "provider", providerId); return json(res, 201, safeProvider(db.prepare("SELECT * FROM model_providers WHERE id=?").get(providerId))); }
       if (method === "GET" && path === "/admin/api/runs") return json(res, 200, pageFrom(req, listRows("SELECT r.*,c.name AS channelName FROM runs r JOIN channels c ON c.id=r.channel_id ORDER BY r.created_at DESC").map(row => ({ ...runDto(row), channelName: row.channelName }))));
-      if (method === "GET" && path === "/admin/api/briefs") return json(res, 200, pageFrom(req, listRows("SELECT b.*,c.name AS channelName FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC").map(row => ({ ...brief(row), channelName: row.channelName }))));
+      // 管理员 API 同样保留已删频道的日报，并带上删除标记，便于核对历史。
+      if (method === "GET" && path === "/admin/api/briefs") return json(res, 200, pageFrom(req, listRows("SELECT b.*,c.name AS channelName,c.deleted_at AS channelDeletedAt FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC").map(row => ({ ...brief(row), channelName: row.channelName, channelDeleted: Boolean(row.channelDeletedAt) }))));
       if (method === "GET" && path === "/admin/api/settings") return json(res, 200, { maxTotal: setting("maxTotal", 8), maxCollectors: setting("maxCollectors", 4) });
       if (method === "GET" && path === "/admin/api/audit") return json(res, 200, pageFrom(req, listRows("SELECT id,action,entity_type AS entityType,entity_id AS entityId,payload_json AS payload,created_at AS createdAt FROM audit_log ORDER BY id DESC")));
       if (method === "GET" && path === "/admin/api/pending-changes") return json(res, 200, pageFrom(req, listRows("SELECT * FROM pending_changes ORDER BY created_at DESC")));
