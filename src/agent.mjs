@@ -92,6 +92,33 @@ export async function runChannelAgent({ db, runId, channel, connectors, recorder
 }
 
 /** 没有模型摘要时，用原文首句作为条目摘要，保证每条都有可读描述。 */
+/**
+ * 判断标题是否「没有信息量」。
+ *
+ * 模型很容易把频道名直接当标题，或用「日报」「速递」「每日」这类空词拼一个。
+ * 这里只拦两种情况：标题等于频道名，或去掉空词与标点后几乎不剩东西。
+ * 目的是回退到频道名而不是让读者看到「AI速递日报」这类标题——
+ * 真正的质量仍由提示词约束，代码只做兜底判定。
+ */
+export function isGenericTitle(title, channelName = "") {
+  const normalized = String(title || "").trim();
+  if (!normalized) return true;
+
+  const bare = (value) => value.replace(/[\s·\-—_:：|｜,，。.!！?？、/\\]/g, "");
+  const titleBare = bare(normalized);
+  const nameBare = bare(String(channelName || ""));
+
+  // 标题就是频道名（含各种分隔符变体）
+  if (nameBare && titleBare === nameBare) return true;
+  // 标题是「频道名 + 空词」的组合
+  const filler = ["日报", "周报", "速递", "每日", "播报", "简报", "晨报", "晚报", "汇总", "精选", "观察"];
+  let stripped = titleBare;
+  if (nameBare) stripped = stripped.split(nameBare).join("");
+  for (const word of filler) stripped = stripped.split(word).join("");
+  // 去掉频道名与空词后长度不足 3 个字符，说明没有实质内容
+  return stripped.length < 3;
+}
+
 function plainSummary(item) {
   const text = String(item.content || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   return text.slice(0, 160) || item.title;
@@ -109,6 +136,12 @@ function buildSystemPrompt(channel) {
     "2. 采集结果会自动汇总到素材列表，你不需要自己抓取网页。",
     "3. 读完素材后，先把同一件事的多条信息合并，判断哪些真正值得写；",
     "   然后调用 publish_brief 发布这一期日报。",
+    "",
+    "标题与描述的要求：",
+    "- 这一期的标题要具体：点出本期最值得看的主题。不要用频道名当标题，也不要只堆「日报/速递/每日」。",
+    "  判断标准是：只看标题，读者能说出这期大概讲了什么。",
+    "- 这一期的描述（summary）用一到两句说清主线与最值得注意的点；不照抄正文首句，不写「本期包含 N 条」，不做营销夸张。",
+    "- 标题与描述都只能基于本期真实素材，不能出现本期没有的主题。",
     "",
     "正文（body）的要求：",
     "- 写成一篇人能顺畅读下去的成稿：有开头、有展开、有收束，段落之间是叙述关系。",
@@ -208,15 +241,24 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
       name: "publish_brief",
       label: "发布日报",
       description: [
-        "发布这一期日报。两件事必须同时给出：",
-        "1) body——给人读的精写成稿，你自己组织主题与段落，把同源信息合并叙述，在合适位置把原文链接挂成 link 片段；",
+        "发布这一期日报。三件事必须同时给出：",
+        "1) title 与 summary——这一期自己的标题和描述，读者据此决定要不要读：",
+        "   · title 要具体，点出本期最值得看的主题。禁止用频道名充当标题，也不要只堆「日报」「速递」「每日」这类空词；",
+        "     判断标准：只看标题，读者能说出这期大概讲了什么。",
+        "   · summary 是一到两句概述，说清本期主线与其中最值得注意的点。",
+        "     不要照抄正文首句，不要写「本期包含 N 条信息」这类废话，不做营销式夸张。",
+        "   · 二者都必须基于本期真实素材，不能出现本期没有的主题。",
+        "2) body——给人读的精写成稿，你自己组织主题与段落，把同源信息合并叙述，在合适位置把原文链接挂成 link 片段；",
         "   可以舍弃不值得写的素材，不要逐条罗列，不要写成「连接器 → 条目 → 一句话摘要」的清单。",
-        "2) groups——本期每条素材的一句话摘要，用于管理员核对与旧客户端；这里必须覆盖校对过的全部素材，不能只写正文用到的那些。",
+        "3) groups——本期每条素材的一句话摘要，用于管理员核对与旧客户端；这里必须覆盖校对过的全部素材，不能只写正文用到的那些。",
         "link 片段的 url 必须原样取自给定素材的 url，不要编造或改写。",
       ].join("\n"),
       parameters: Type.Object({
-        title: Type.String({ description: "日报标题" }),
-        memorySummary: Type.String({ description: "本期记忆摘要" }),
+        title: Type.String({ description: "本期标题：具体反映这一期讲了什么，不要用频道名，不要只堆「日报/速递/每日」" }),
+        summary: Type.Optional(
+          Type.String({ description: "本期描述：一到两句概述本期主线与最值得注意的点，不照抄正文首句，不做营销夸张" }),
+        ),
+        memorySummary: Type.String({ description: "本期记忆摘要（供后续 Ask 使用，不是展示给读者的描述）" }),
         body: Type.Optional(
           Type.Object({
             paragraphs: Type.Array(
@@ -282,8 +324,13 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
         // 正文是可选的精写成稿：模型没给、给空了或者链接全都对不上时保持 null，
         // 由客户端按 sections 降级——绝不在这里拼一篇假正文。
         const body = normalizeBody(params.body, items);
+        // 标题必须具体：只由频道名构成的标题视为不合格，回退并记录真实状态。
+        const rawTitle = String(params.title || "").trim();
+        const title = isGenericTitle(rawTitle, channel.name) ? channel.name : rawTitle || channel.name;
+        const summary = String(params.summary || "").trim();
         const result = {
-          title: params.title || channel.name,
+          title,
+          summary: summary || null,
           sections,
           body,
           memorySummary: params.memorySummary || `已处理 ${items.length} 条素材`,
@@ -433,7 +480,8 @@ export async function runWriterFallback({ channel, items, signal }) {
   const content = await chatOnce([
     { role: "system", content: [
       "你是日报 Writer。只输出 JSON，形如：",
-      '{"title":"…","body":{"paragraphs":[{"segments":[{"type":"text","text":"…"},{"type":"link","text":"…","url":"…"}]}]},"sections":[{"title":"连接器名","items":[{"title":"…","summary":"…","itemIds":["…"]}]}],"memorySummary":"…"}',
+      '{"title":"…","summary":"…","body":{"paragraphs":[{"segments":[{"type":"text","text":"…"},{"type":"link","text":"…","url":"…"}]}]},"sections":[{"title":"连接器名","items":[{"title":"…","summary":"…","itemIds":["…"]}]}],"memorySummary":"…"}',
+      "title 要具体反映本期内容，不要用频道名充当，不要只堆「日报/速递/每日」；summary 用一到两句概述本期主线。",
       "body 是给人读的成稿：自己组织主题与段落，合并同源信息，可以舍弃不值得写的素材；",
       "不要按连接器罗列，不要逐条摘要。提到具体事实时把素材的 url 原样挂成 link 片段，不要编造链接。",
       "sections 仍必须按来源连接器分组并覆盖全部素材，供管理员核对。",

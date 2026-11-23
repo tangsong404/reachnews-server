@@ -9,11 +9,11 @@ export function openDatabase(file = process.env.DB_PATH || "data/reach-news.sqli
   db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON;");
   db.exec(`CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, prompt TEXT NOT NULL, tone TEXT NOT NULL DEFAULT '', schedule_json TEXT NOT NULL DEFAULT '{}', connector_ids_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'channel', published INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', deleted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, prompt TEXT NOT NULL, tone TEXT NOT NULL DEFAULT '', schedule_json TEXT NOT NULL DEFAULT '{}', connector_ids_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'channel', published INTEGER NOT NULL DEFAULT 0, deleted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS connectors (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, removed INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'unknown', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, channel_id TEXT NOT NULL REFERENCES channels(id), state TEXT NOT NULL, trigger TEXT NOT NULL, started_at TEXT, finished_at TEXT, missed_reason TEXT, resume_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), connector_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, published_at TEXT, content_path TEXT NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS briefs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), channel_id TEXT NOT NULL REFERENCES channels(id), title TEXT NOT NULL, sections_json TEXT NOT NULL, body_json TEXT, memory_summary TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS briefs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), channel_id TEXT NOT NULL REFERENCES channels(id), title TEXT NOT NULL, summary TEXT, sections_json TEXT NOT NULL, body_json TEXT, memory_summary TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, brief_id TEXT NOT NULL REFERENCES briefs(id), summary TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS asks (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), role TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_changes (id TEXT PRIMARY KEY, channel_id TEXT NOT NULL REFERENCES channels(id), patch_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL);
@@ -68,13 +68,14 @@ function migrate(db) {
   if (!channelColumns.has("deleted_at")) db.exec("ALTER TABLE channels ADD COLUMN deleted_at TEXT");
   // 公开频道：管理员可把频道公开给其他用户订阅；普通用户没有公开入口。
   if (!channelColumns.has("published")) db.exec("ALTER TABLE channels ADD COLUMN published INTEGER NOT NULL DEFAULT 0");
-  // 给人看的标题与说明：与 prompt（给模型的指令）分开，老数据留空、展示时回退到 name。
-  if (!channelColumns.has("title")) db.exec("ALTER TABLE channels ADD COLUMN title TEXT NOT NULL DEFAULT ''");
-  if (!channelColumns.has("description")) db.exec("ALTER TABLE channels ADD COLUMN description TEXT NOT NULL DEFAULT ''");
+  // 频道不再承载标题与描述：它们属于每一期日报。旧库里若已有这两列，保留不动
+  // （SQLite 删列需重建表，风险大于收益），但代码不再读写，任何接口也不再返回。
 
   // 日报正文：可读成稿单独存一列。历史期数没有正文，保持 NULL，客户端按 sections 降级。
   const briefColumns = new Set(db.prepare("PRAGMA table_info(briefs)").all().map(c => c.name));
   if (!briefColumns.has("body_json")) db.exec("ALTER TABLE briefs ADD COLUMN body_json TEXT");
+  // 日报自己的描述：由模型按本期内容写一到两句，与 memory_summary（运行记忆）分开。
+  if (!briefColumns.has("summary")) db.exec("ALTER TABLE briefs ADD COLUMN summary TEXT");
   // 索引建在迁移之后：旧库的 channels 还没有 published 列，先建索引会报 no such column。
   db.exec("CREATE INDEX IF NOT EXISTS idx_channels_published ON channels(published, deleted_at)");
   // 存量预设降级为普通频道：已公开但停用，由管理员决定何时启用。

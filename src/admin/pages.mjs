@@ -239,11 +239,6 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
           </select>
           <span class="hint">频道归属于该用户；公开后其他用户可订阅，但只有归属者能编辑。</span>
         </div>
-        <div class="field-row">
-          <div class="field"><label for="${esc(id)}-title">标题</label><input class="inp" id="${esc(id)}-title" name="title" value="${esc(valueOf("title", isNew ? "" : (channel.title || "")))}" placeholder="例如：AI 前沿观察"></div>
-          <div class="field"><label for="${esc(id)}-desc">描述</label><input class="inp" id="${esc(id)}-desc" name="description" value="${esc(valueOf("description", isNew ? "" : (channel.description || "")))}" placeholder="一两句话说明这个频道在追踪什么"></div>
-        </div>
-        <span class="hint" style="margin-top:-8px">标题与描述是给人看的；下面提示词是给模型的指令，两者分开。标题留空时列表与详情显示名称。</span>
         <div class="field"><label for="${esc(id)}-prompt">提示词</label><textarea class="inp" id="${esc(id)}-prompt" name="prompt" required placeholder="希望追踪什么信息？">${esc(valueOf("prompt", isNew ? "" : channel.prompt))}</textarea></div>
         <div class="field"><label for="${esc(id)}-tone">口吻（可选）</label><input class="inp" id="${esc(id)}-tone" name="tone" value="${esc(valueOf("tone", isNew ? "" : channel.tone))}" placeholder="冷静、具体"></div>
         <div class="field"><label for="${esc(id)}-published">公开状态</label>
@@ -988,7 +983,7 @@ export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
 
 export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
   // 管理员看全部历史：频道被软删后，它产出的日报仍要能读，只标注「频道已删除」。
-  const rows = ctx.all(`SELECT b.*, c.name AS channel_name, c.title AS channel_title, c.deleted_at AS channel_deleted_at
+  const rows = ctx.all(`SELECT b.*, c.name AS channel_name, c.deleted_at AS channel_deleted_at
     FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC`);
   const body = `
     ${flashes(ok, bad)}
@@ -997,7 +992,7 @@ export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
       ${
         dataTable({
           columns: [
-            { label: "标题", cell: b => `<a class="cell-link" href="/admin/briefs/${esc(b.id)}">${esc(b.title)}</a>` },
+            { label: "标题", cell: b => `<a class="cell-link" href="/admin/briefs/${esc(b.id)}">${esc(b.title)}</a>${b.summary ? `<div class="meta" style="margin-top:2px;max-width:62ch;white-space:normal">${esc(b.summary)}</div>` : ""}` },
             { label: "频道", cell: b => (b.channel_deleted_at
               ? `<span class="truncate" title="${esc(b.channel_name)}">${esc(b.channel_name)}</span> <span class="badge bad">频道已删除</span>`
               : `<a href="/admin/channels/${esc(b.channel_id)}">${esc(b.channel_name)}</a>`) },
@@ -1075,6 +1070,7 @@ export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
         <section class="card">
           <div class="card-head"><h2>正文</h2><span class="meta">${body ? `${body.paragraphs?.length || 0} 段` : "无正文"}</span></div>
           <div class="card-body">
+            ${brief.summary ? `<div class="brief-summary">${esc(brief.summary)}</div>` : ""}
             ${body
               ? `<div class="brief-body">${renderBody(body)}</div>`
               : `<div class="note">这一期没有可读正文（升级前发布，或模型未产出正文）。下方「本期全部素材」仍完整可查。</div>`}

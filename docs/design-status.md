@@ -91,6 +91,7 @@ Ask 是就某一期 Brief 与该期 agent 对话，可通过连接器补充内�
 | 14 | 订阅是关系而非类型：频道公开 + 订阅 + fork | [0014](adr/0014-subscriptions-are-a-relation-not-a-channel-kind.md) |
 | 15 | 日报正文是精写成稿，原始条目单独保全 | [0015](adr/0015-brief-body-is-a-written-piece.md) |
 | 16 | 管理界面输入要可用：闹钟式时间、胶囊连接器、历史可见 | [0016](adr/0016-admin-inputs-should-be-usable.md) |
+| 17 | 标题与描述属于每一期日报，不属于频道 | [0017](adr/0017-brief-owns-its-title-and-summary.md) |
 
 ## 与早期设计的偏离（实现后的事实）
 

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { openDatabase } from "../src/db.mjs";
 import {
   createUser, createChannel, createRun, transitionRun, addItem, publishBrief,
-  channelDisplayTitle, settleStaleRuns, RUN_OVERALL_TIMEOUT_MS,
+  settleStaleRuns, RUN_OVERALL_TIMEOUT_MS,
 } from "../src/domain.mjs";
 import { scheduleToReminders, weekdayLabel, channelEditorModal } from "../src/admin/pages.mjs";
 import { syncConnectors, CONNECTOR_INSTANCES } from "../src/connector-catalog.mjs";
@@ -141,21 +141,17 @@ test("admin sees briefs of deleted channels, mobile rules unchanged", async () =
   db.close();
 });
 
-/* --------------------------------------------- A7 标题与描述 */
+/* --------------------------------------------- 频道不再承载标题与描述 */
 
-test("channel title falls back to name when empty", () => {
+test("channel no longer carries title or description", () => {
   const { db, user } = fixture();
-  const noTitle = createChannel(db, user.id, { name: "只有名称", prompt: "p" });
-  const row = db.prepare("SELECT * FROM channels WHERE id=?").get(noTitle);
-  assert.equal(row.title, "", "未填标题时存空串，不写死成 name");
-  assert.equal(channelDisplayTitle(row), "只有名称", "展示时回退到 name");
-
-  const withTitle = createChannel(db, user.id, { name: "内部名", prompt: "p", title: "对外标题", description: "一句话说明" });
-  const row2 = db.prepare("SELECT * FROM channels WHERE id=?").get(withTitle);
-  assert.equal(channelDisplayTitle(row2), "对外标题");
-  assert.equal(row2.description, "一句话说明");
-  // 标题与提示词是不同字段
-  assert.notEqual(row2.prompt, row2.title);
+  // 即便调用方传入 title/description，也不该被写进频道：它们属于每一期日报。
+  const chId = createChannel(db, user.id, { name: "只有名称", prompt: "p", title: "误传标题", description: "误传描述" });
+  const row = db.prepare("SELECT * FROM channels WHERE id=?").get(chId);
+  // 新库不再建这两列；即便旧库残留，代码也不读写、接口不返回。
+  assert.equal(row.title, undefined, "频道不存标题");
+  assert.equal(row.description, undefined, "频道不存描述");
+  assert.equal(row.name, "只有名称", "频道以 name 展示");
   db.close();
 });
 

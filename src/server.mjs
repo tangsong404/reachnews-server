@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, channelDisplayTitle, VISIBLE_CHANNELS_SQL, SUBSCRIPTION_COLOR_MAX } from "./domain.mjs";
+import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, SUBSCRIPTION_COLOR_MAX } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { syncConnectors } from "./connector-catalog.mjs";
@@ -150,7 +150,7 @@ function channel(row, viewerId = null) {
     // 已从代码移除的连接器仍给原名，客户端可据此提示「已失效」而不是显示裸 UUID。
     return c ? { id: c.id, name: c.name, kind: c.kind, removed: Boolean(c.removed) } : { id, name: null, kind: null, removed: true };
   });
-  const dto = { id: row.id, name: row.name, title: row.title || "", description: row.description || "", displayTitle: channelDisplayTitle(row), prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), published: Boolean(row.published), connectorIds, connectors, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
+  const dto = { id: row.id, name: row.name, prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), published: Boolean(row.published), connectorIds, connectors, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
   if (viewerId) {
     const mine = row.user_id === viewerId;
     const subscription = mine ? null : db.prepare("SELECT id, color, created_at FROM channel_subscriptions WHERE user_id=? AND channel_id=?").get(viewerId, row.id);
@@ -174,6 +174,7 @@ function brief(row) {
     id: row.id,
     channelId: row.channel_id,
     title: row.title,
+    summary: row.summary ?? null,
     body: parseJson(row.body_json, null),
     sections: parseJson(row.sections_json, []),
     memorySummary: row.memory_summary,
@@ -344,8 +345,6 @@ async function adminPost(req, res, path, query) {
       tone: input.tone || "",
       kind: ["channel", "follow"].includes(input.kind) ? input.kind : "channel",
       published: input.published === "1",
-      title: typeof input.title === "string" ? input.title.trim() : "",
-      description: typeof input.description === "string" ? input.description.trim() : "",
       schedule,
       connectorIds: readConnectorIds(input),
     });
@@ -380,11 +379,8 @@ async function adminPost(req, res, path, query) {
     const kind = ["channel", "follow"].includes(input.kind) ? input.kind : row.kind;
     // published 未出现在表单里（如旧页面）时保持原值，避免编辑器把它悄悄关掉。
     const published = input.published === undefined ? row.published : (input.published === "1" ? 1 : 0);
-    // 标题与描述是展示字段：留空时存空串，展示层回退到 name，不写死成 name 以免丢失用户后续改名。
-    const title = typeof input.title === "string" ? input.title.trim() : (row.title || "");
-    const description = typeof input.description === "string" ? input.description.trim() : (row.description || "");
-    db.prepare("UPDATE channels SET name=?, title=?, description=?, tone=?, prompt=?, enabled=?, kind=?, published=?, schedule_json=?, connector_ids_json=?, updated_at=? WHERE id=?")
-      .run(input.name || row.name, title, description, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, published, JSON.stringify(schedule), JSON.stringify(ids), now(), row.id);
+    db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, kind=?, published=?, schedule_json=?, connector_ids_json=?, updated_at=? WHERE id=?")
+      .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, published, JSON.stringify(schedule), JSON.stringify(ids), now(), row.id);
     audit(user.id, "channel.update", "channel", row.id);
     return backWith(res, `/admin/channels/${row.id}`, "ok", "配置已保存");
   }
