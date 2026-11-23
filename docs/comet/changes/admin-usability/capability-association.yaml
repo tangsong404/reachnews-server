@@ -1,0 +1,154 @@
+schema: comet.capability-association.v1
+status: suggested
+workflow: native
+capability: admin-console
+current_spec: docs/comet/specs/admin-console/spec.md
+current_hash: ab2bf1a85540e4f807c3cda4f2cc9533582e8de7d417d8cd1cead96f6b69a108
+confidence: high
+query: 管理界面三处可用性问题：1) 采集时间选择器反人类，改成苹果闹钟式（一个时间 + 一个重复星期选择，每次添加一条提醒，可加多条）；2)
+  连接器选择改成胶囊式（已选显示胶囊，点击展开下拉选择，不用按 Ctrl 多选）；3) 管理员看不到最新日报，已删频道的历史日报仍要可读并标记；4)
+  频道新增标题与描述字段，用于列表与详情展示，与提示词分开。另外生产有一个卡在 collecting 的僵尸运行需要处理。
+reason: 当前总 Spec 已命中，并找到 2 个历史来源；已核对当前能力文件，匹配 8 个查询词（high）
+historical_sources:
+  - docs/comet/archive/2026-11-20-admin-ui-mobile-llm/specs/admin-console/spec.md
+  - docs/comet/archive/2026-11-21-admin-console-insights/specs/admin-console/spec.md
+evidence:
+  - source: docs/comet/specs/admin-console/spec.md
+    kind: native-spec
+    title: 管理员后台与生产验收规格
+    snippet: >-
+      # 管理员后台与生产验收规格
+
+
+      ## Requirement: admin-session
+
+
+      管理员站点必须提供用户名 + 密码表单登录。密码以 bcrypt 哈希存储于 `users` 表，只比对哈希。登录成功后签发
+      HttpOnly、SameSite=Lax 的会话 Cookie；未登录访问后台重定向到登录页。登录页不提供 Token
+      输入，也不显示账号初始化、密码存储或会话时长的说明性文案。手机端 `/api/v1/*` 继续只接受 Bearer Token。
+
+
+      ### Scenario: 登录并访问后台
+
+      - **WHEN** 管理员提交正确的用户名与密码
+
+      - **THEN** 服务端创建过期时间明确的会话，页面可通过 Cookie 访问后台，响应不回显密码或哈希
+
+      验收：A1
+
+
+      ### Scenario: 错误凭据
+
+      - **WHEN** 提交错误密码或未设置密码的用户
+
+      - **THEN** 返回登录页并给出错误提示，不签发会话
+
+      验收：A1
+
+
+      ### Scenario: 登录页不含说明文案
+
+      - **WHEN** 打开登录页
+
+      - **THEN**
+      页面只包含标题、用户名与密码表单、提交按钮和必要的错误提示；不出现引导执行初始化命令、说明密码哈希存储方式或说明会话有效期与手机端 Token
+      的文案
+
+      验收：A1
+
+
+      ### Scenario: 未授权访问
+
+      - **WHEN** 未登录访
+  - source: docs/comet/archive/2026-11-20-admin-ui-mobile-llm/specs/admin-console/spec.md
+    kind: native-archive
+    title: 管理员后台与生产验收规格
+    snippet: >-
+      # 管理员后台与生产验收规格
+
+
+      ## Requirement: 管理员会话
+
+
+      管理员站点必须提供用户名 + 密码表单登录。密码以 bcrypt 哈希存储于 `users` 表，只比对哈希。登录成功后签发
+      HttpOnly、SameSite=Lax 的会话 Cookie；未登录访问后台重定向到登录页。登录页不提供 Token 输入。手机端
+      `/api/v1/*` 继续只接受 Bearer Token。
+
+
+      ### Scenario: 登录并访问后台
+
+      - **WHEN** 管理员提交正确的用户名与密码
+
+      - **THEN** 服务端创建过期时间明确的会话，页面可通过 Cookie 访问后台，响应不回显密码或哈希
+
+
+      ### Scenario: 错误凭据
+
+      - **WHEN** 提交错误密码或未设置密码的用户
+
+      - **THEN** 返回登录页并给出错误提示，不签发会话
+
+
+      ### Scenario: 未授权访问
+
+      - **WHEN** 未登录访问后台或无效会话访问管理 API
+
+      - **THEN** 页面重定向登录，管理 API 返回 401
+
+
+      ## Requirement: 公网入口
+
+
+      管理员域名的公网入口不得再叠加 HTTP Basic Auth。访问者只看到应用自身的登录页，不出现浏览器原生账号密码弹窗。
+
+
+      ### Scenario: 直接访问
+
+      - **WHEN** 未携带任何凭据访问管理员域名
+  - source: docs/comet/archive/2026-11-21-admin-console-insights/specs/admin-console/spec.md
+    kind: native-archive
+    title: 管理员后台与生产验收规格
+    snippet: >-
+      # 管理员后台与生产验收规格
+
+
+      ## Requirement: admin-session
+
+
+      管理员站点必须提供用户名 + 密码表单登录。密码以 bcrypt 哈希存储于 `users` 表，只比对哈希。登录成功后签发
+      HttpOnly、SameSite=Lax 的会话 Cookie；未登录访问后台重定向到登录页。登录页不提供 Token
+      输入，也不显示账号初始化、密码存储或会话时长的说明性文案。手机端 `/api/v1/*` 继续只接受 Bearer Token。
+
+
+      ### Scenario: 登录并访问后台
+
+      - **WHEN** 管理员提交正确的用户名与密码
+
+      - **THEN** 服务端创建过期时间明确的会话，页面可通过 Cookie 访问后台，响应不回显密码或哈希
+
+      验收：A1
+
+
+      ### Scenario: 错误凭据
+
+      - **WHEN** 提交错误密码或未设置密码的用户
+
+      - **THEN** 返回登录页并给出错误提示，不签发会话
+
+      验收：A1
+
+
+      ### Scenario: 登录页不含说明文案
+
+      - **WHEN** 打开登录页
+
+      - **THEN**
+      页面只包含标题、用户名与密码表单、提交按钮和必要的错误提示；不出现引导执行初始化命令、说明密码哈希存储方式或说明会话有效期与手机端 Token
+      的文案
+
+      验收：A1
+
+
+      ### Scenario: 未授权访问
+
+      - **WHEN** 未登录访

@@ -442,8 +442,11 @@ test("channel pages never offer a removed connector for selection", async () => 
     assert.doesNotMatch(channelsHtml, /<b>已被移除的连接器<\/b>/, "频道页的可用连接器不得列出已移除项");
 
     const detailHtml = await (await get(`/admin/channels/${channelId}`)).text();
-    assert.doesNotMatch(detailHtml, /name="connectorIds" value="legacy-connector-2"/,
-      "已移除的连接器不能被渲染成可勾选的来源");
+    // 连接器选择已改为胶囊 + 下拉：已移除项既不能出现在下拉里，也不能作为已选胶囊或隐藏字段提交。
+    // 已移除项不得出现在「可添加」的下拉里——那是唯一能新选它的入口。
+    assert.doesNotMatch(detailHtml, /data-connector-pick="legacy-connector-2"/,
+      "已移除的连接器不能被渲染成可选来源");
+    // 仍被引用的历史记录保留只读标注，不被静默删除（与 A6 的意图一致）。
     assert.match(detailHtml, /已从代码移除/, "仍被引用的已移除连接器必须有只读标注");
   } finally {
     child.kill();
@@ -620,21 +623,32 @@ test("channel editor is one shared modal with dropdowns and time picker", async 
 
   for (const [label, modalHtml] of [["新建", newModal], ["编辑", editModal]]) {
     assert.match(modalHtml, /name="name"/, `${label}应有名称`);
+    assert.match(modalHtml, /name="title"/, `${label}应有标题`);
+    assert.match(modalHtml, /name="description"/, `${label}应有描述`);
     assert.match(modalHtml, /name="kind"/, `${label}应有类型下拉`);
     assert.match(modalHtml, /name="userId"/, `${label}应有归属用户下拉`);
     assert.match(modalHtml, /name="prompt"/, `${label}应有提示词`);
     assert.match(modalHtml, /name="tone"/, `${label}应有口吻`);
-    assert.match(modalHtml, /name="connectorIds" multiple/, `${label}连接器应为多选下拉`);
-    assert.match(modalHtml, /type="time"/, `${label}应有时间选择器`);
-    assert.match(modalHtml, /data-add-time/, `${label}应可添加时间`);
+    // 连接器：胶囊 + 下拉选择，不再是需要按 Ctrl 的原生多选
+    assert.match(modalHtml, /data-connector-picker/, `${label}连接器应为胶囊选择器`);
+    assert.match(modalHtml, /data-connector-toggle/, `${label}应有添加连接器按钮`);
+    assert.doesNotMatch(modalHtml, /multiple/, `${label}不应再有原生多选控件`);
+    assert.doesNotMatch(modalHtml, /按住 Ctrl/, `${label}不应再提示按修饰键多选`);
+    // 采集时间：闹钟式——一个时间 + 重复星期
+    assert.match(modalHtml, /data-alarm-time/, `${label}应有一个时间选择器`);
+    assert.match(modalHtml, /data-week-picker/, `${label}应有重复星期选择`);
+    assert.match(modalHtml, /data-week="mon"/, `${label}星期按钮应存在`);
+    assert.match(modalHtml, /data-alarm-add/, `${label}应有添加按钮`);
+    assert.doesNotMatch(modalHtml, /class="time-row"/, `${label}不应再按七天分行`);
+    assert.doesNotMatch(modalHtml, /data-add-time/, `${label}不应再有旧的按天添加`);
     assert.doesNotMatch(modalHtml, /type="checkbox"/, `${label}不应有复选框`);
   }
   // 采集时间不再用逗号分隔文本框
   assert.doesNotMatch(editModal, /逗号分隔/);
 
-  // 页面上有多个编辑器时，添加按钮必须按最近行取容器（不能全局 querySelector）
+  // 多个编辑器共存时，交互脚本必须就近取容器，不能全局 querySelector。
   const layoutSrc = (await import("node:fs")).readFileSync("src/admin/layout.mjs", "utf8");
-  assert.match(layoutSrc, /btn\.closest\("\.time-row"\)/, "添加时间应按最近的 time-row 取容器");
+  assert.match(layoutSrc, /closest\("\.alarm"\)|querySelectorAll\("\.alarm"\)/, "闹钟交互应按各自的 .alarm 容器处理");
   db.close();
 });
 

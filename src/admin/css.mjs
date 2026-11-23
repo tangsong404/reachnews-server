@@ -312,6 +312,34 @@ select.inp.multi option{padding:3px 4px;border-radius:4px}
 /* 连接器已选项：可移除标签 */
 .chosen-tags{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;min-height:24px}
 .connector-tag{display:inline-flex;align-items:center;gap:4px;padding:3px 4px 3px 9px;border-radius:6px;background:var(--indigo-soft);color:var(--indigo);font-size:12px;font-weight:500;border:1px solid #ddd6fe}
+
+/* ---------- 采集时间：闹钟式 ---------- */
+.alarm{display:grid;gap:12px}
+.alarm-list{display:grid;gap:6px}
+.alarm-empty{padding:12px 14px;border:1px dashed var(--line-2);border-radius:var(--radius-control);color:var(--muted-2);font-size:12px;background:var(--mist)}
+.alarm-row{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--line-2);border-radius:var(--radius-control);background:var(--card)}
+.alarm-time{font-family:var(--mono);font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--ink);min-width:52px}
+.alarm-days{flex:1;font-size:12.5px;color:var(--muted);padding-left:4px}
+.alarm-add{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.alarm-add .inp.time{width:130px;flex:none}
+.alarm-error .alarm-add .inp.time{border-color:var(--negative);box-shadow:0 0 0 3px var(--negative-soft)}
+.week-picker{display:flex;gap:4px;flex-wrap:wrap}
+.week-pill{width:32px;height:32px;border-radius:50%;border:1px solid var(--line-2);background:var(--card);color:var(--muted);font-size:12px;font-weight:500;transition:background .12s,color .12s,border-color .12s;padding:0}
+.week-pill:hover{border-color:var(--indigo);color:var(--indigo)}
+.week-pill.is-on{background:var(--indigo);border-color:var(--indigo);color:#fff}
+.alarm-hidden{display:none}
+
+/* ---------- 连接器：胶囊 + 下拉 ---------- */
+.connector-picker{display:grid;gap:8px}
+.picker-row{position:relative}
+.picker-menu{position:absolute;z-index:30;top:calc(100% + 6px);left:0;right:0;max-height:260px;overflow-y:auto;background:var(--card);border:1px solid var(--line-2);border-radius:var(--radius-control);box-shadow:var(--shadow-hover);padding:4px}
+.picker-menu[hidden]{display:none}
+.picker-item{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:8px 10px;border:0;border-radius:6px;background:transparent;color:var(--ink-2);font-size:12.5px;text-align:left}
+.picker-item:hover:not(:disabled){background:var(--mist);color:var(--ink)}
+.picker-item:disabled{color:var(--muted-2);cursor:default}
+.picker-item.is-picked{opacity:.5}
+.picker-empty{padding:10px;color:var(--muted-2);font-size:12px}
+.connector-hidden{display:none}
 .tag-remove{border:0;background:transparent;color:inherit;font-size:14px;line-height:1;width:18px;height:18px;border-radius:4px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0}
 .tag-remove:hover{background:rgba(99,102,241,.18)}
 
@@ -351,6 +379,10 @@ select.inp.multi option{padding:3px 4px;border-radius:4px}
   .stack,.cols-2,.cols-3,.cols-main{gap:12px}
   .field-row{grid-template-columns:minmax(0,1fr)}
   .time-row > label{width:100%}
+  .alarm-add{display:grid;grid-template-columns:1fr;gap:8px}
+  .alarm-add .inp.time{width:100%}
+  .week-picker{justify-content:space-between}
+  .week-pill{width:36px;height:36px}
   .modal-wide{width:calc(100vw - 16px)}
   .kv{grid-template-columns:96px minmax(0,1fr);gap:8px 12px}
   .row{padding:10px 14px;flex-wrap:wrap}

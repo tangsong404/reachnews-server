@@ -120,44 +120,240 @@ const MODAL_SCRIPT = `<script>
       if (trigger) { trigger.focus(); dialog.__trigger = null; }
     });
   });
-  // 采集时间：按天增删 time 输入。
-  // 页面上可能有多个频道编辑器弹窗，必须从按钮所在的那一行就近取容器，不能全局 querySelector。
-  document.querySelectorAll("[data-add-time]").forEach(function(btn){
-    btn.addEventListener("click", function(){
-      var day = btn.getAttribute("data-add-time");
-      var row = btn.closest(".time-row");
-      var list = row ? row.querySelector('.time-list[data-day="' + day + '"]') : null;
-      if (!list) return;
-      var chip = document.createElement("span");
-      chip.className = "time-chip";
-      chip.innerHTML = '<input class="inp time" type="time" name="sched_' + day + '">' +
-        '<button type="button" class="time-remove" data-remove-time="' + day + '" aria-label="删除">×</button>';
-      list.appendChild(chip);
-      chip.querySelector("input").focus();
+  // 采集时间：闹钟式——选一个时间、点重复的星期，点添加生成一条提醒。
+  // 页面上可能有多个频道编辑器弹窗，所有查询都从触发按钮所在的 .alarm 就近取。
+  var WEEK_KEYS = ["mon","tue","wed","thu","fri","sat","sun"];
+  var WEEK_LABELS = ["周一","周二","周三","周四","周五","周六","周日"];
+
+  function weekdayLabel(days){
+    var picked = WEEK_KEYS.filter(function(k){ return days.indexOf(k) !== -1; });
+    if (!picked.length) return "不重复";
+    if (picked.length === 7) return "每天";
+    var idx = picked.map(function(k){ return WEEK_KEYS.indexOf(k); });
+    var contiguous = idx.every(function(v, i){ return i === 0 || v === idx[i-1] + 1; });
+    var labels = picked.map(function(k){ return WEEK_LABELS[WEEK_KEYS.indexOf(k)]; });
+    if (contiguous && labels.length > 2) return labels[0] + "至" + labels[labels.length-1];
+    return labels.join("、");
+  }
+
+  function syncEmptyState(alarm){
+    var list = alarm.querySelector("[data-alarm-list]");
+    if (!list) return;
+    var hasRow = Boolean(list.querySelector("[data-alarm-row]"));
+    var empty = list.querySelector("[data-alarm-empty]");
+    if (!hasRow && !empty) {
+      var div = document.createElement("div");
+      div.className = "alarm-empty";
+      div.setAttribute("data-alarm-empty", "");
+      div.textContent = "还没有采集时间。选一个时间、勾选重复的星期，然后点添加。";
+      list.appendChild(div);
+    } else if (hasRow && empty) {
+      empty.remove();
+    }
+  }
+
+  document.querySelectorAll(".alarm").forEach(function(alarm){
+    var picker = alarm.querySelector("[data-week-picker]");
+    var timeInput = alarm.querySelector("[data-alarm-time]");
+    var addBtn = alarm.querySelector("[data-alarm-add]");
+    if (!picker || !timeInput || !addBtn) return;
+
+    picker.querySelectorAll("[data-week]").forEach(function(btn){
+      btn.addEventListener("click", function(){
+        var on = btn.getAttribute("aria-pressed") === "true";
+        btn.setAttribute("aria-pressed", on ? "false" : "true");
+        btn.classList.toggle("is-on", !on);
+      });
+    });
+
+    addBtn.addEventListener("click", function(){
+      var time = (timeInput.value || "").trim();
+      var days = Array.prototype.slice.call(picker.querySelectorAll('[data-week][aria-pressed="true"]'))
+        .map(function(b){ return b.getAttribute("data-week"); })
+        .filter(function(k){ return WEEK_KEYS.indexOf(k) !== -1; });
+      if (!time || !days.length) {
+        // 缺时间或没选星期时给出明确提示，而不是静默失败。
+        timeInput.focus();
+        alarm.classList.add("alarm-error");
+        setTimeout(function(){ alarm.classList.remove("alarm-error"); }, 1200);
+        return;
+      }
+
+      // 已经存在的同一条（同时间同星期集合）不重复添加。
+      var signature = time + "|" + days.slice().sort().join(",");
+      var exists = Array.prototype.slice.call(alarm.querySelectorAll("[data-alarm-row]")).some(function(row){
+        return row.getAttribute("data-time") + "|" + row.getAttribute("data-days").split(",").sort().join(",") === signature;
+      });
+      if (exists) { timeInput.value = ""; return; }
+
+      var row = document.createElement("div");
+      row.className = "alarm-row";
+      row.setAttribute("data-alarm-row", "");
+      row.setAttribute("data-time", time);
+      row.setAttribute("data-days", days.join(","));
+
+      var timeEl = document.createElement("span");
+      timeEl.className = "alarm-time";
+      timeEl.textContent = time;
+      var daysEl = document.createElement("span");
+      daysEl.className = "alarm-days";
+      daysEl.textContent = weekdayLabel(days);
+      var rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "time-remove";
+      rm.setAttribute("data-remove-reminder", "");
+      rm.setAttribute("aria-label", "删除这条采集时间");
+      rm.textContent = "×";
+      row.appendChild(timeEl);
+      row.appendChild(daysEl);
+      row.appendChild(rm);
+
+      days.forEach(function(day){
+        var hidden = document.createElement("input");
+        hidden.type = "hidden";
+        hidden.name = "sched_" + day;
+        hidden.value = time;
+        row.appendChild(hidden);
+      });
+
+      var list = alarm.querySelector("[data-alarm-list]");
+      list.appendChild(row);
+      syncEmptyState(alarm);
+
+      // 重置输入：清空时间、取消星期选择，方便连续添加下一条。
+      timeInput.value = "";
+      picker.querySelectorAll("[data-week]").forEach(function(b){
+        b.setAttribute("aria-pressed", "false");
+        b.classList.remove("is-on");
+      });
+      timeInput.focus();
     });
   });
+
+  // 连接器：点胶囊上的 × 移除；点「添加连接器」展开未选列表；选中后变胶囊。
+  function syncConnectorEmpty(picker){
+    var chosen = picker.querySelector("[data-chosen]");
+    if (!chosen) return;
+    var hasChip = Boolean(chosen.querySelector("[data-connector-chip]"));
+    var empty = chosen.querySelector("[data-empty]");
+    if (!hasChip && !empty) {
+      var span = document.createElement("span");
+      span.className = "meta";
+      span.setAttribute("data-empty", "");
+      span.textContent = "未选择连接器";
+      chosen.appendChild(span);
+    } else if (hasChip && empty) {
+      empty.remove();
+    }
+  }
+
+  document.querySelectorAll("[data-connector-picker]").forEach(function(picker){
+    var toggle = picker.querySelector("[data-connector-toggle]");
+    var menu = picker.querySelector("[data-connector-menu]");
+    if (!toggle || !menu) return;
+
+    function closeMenu(){
+      menu.hidden = true;
+      toggle.setAttribute("aria-expanded", "false");
+    }
+    toggle.addEventListener("click", function(e){
+      e.stopPropagation();
+      var willOpen = menu.hidden;
+      menu.hidden = !willOpen;
+      toggle.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    });
+    // Esc 关闭下拉。
+    picker.addEventListener("keydown", function(e){
+      if (e.key === "Escape" && !menu.hidden) { closeMenu(); toggle.focus(); }
+    });
+    menu.addEventListener("click", function(e){
+      var item = e.target.closest("[data-connector-pick]");
+      if (!item || item.disabled) return;
+      var cid = item.getAttribute("data-connector-pick");
+      var chosen = picker.querySelector("[data-chosen]");
+      var chip = document.createElement("span");
+      chip.className = "connector-tag";
+      chip.setAttribute("data-connector-chip", cid);
+      chip.textContent = item.getAttribute("data-name");
+      var pill = document.createElement("span");
+      pill.className = "pill";
+      pill.textContent = item.getAttribute("data-kind");
+      chip.appendChild(pill);
+      var rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "tag-remove";
+      rm.setAttribute("data-remove-connector", cid);
+      rm.setAttribute("aria-label", "移除 " + item.getAttribute("data-name"));
+      rm.textContent = "×";
+      chip.appendChild(rm);
+      chosen.appendChild(chip);
+
+      var hidden = document.createElement("input");
+      hidden.type = "hidden";
+      hidden.name = "connectorIds";
+      hidden.value = cid;
+      picker.querySelector("[data-connector-hidden]").appendChild(hidden);
+
+      item.disabled = true;
+      item.classList.add("is-picked");
+      syncConnectorEmpty(picker);
+      closeMenu();
+    });
+  });
+
+  // 点别处收起所有下拉。
   document.addEventListener("click", function(e){
+    if (!e.target.closest("[data-connector-picker]")) {
+      document.querySelectorAll("[data-connector-menu]").forEach(function(m){ m.hidden = true; });
+      document.querySelectorAll("[data-connector-toggle]").forEach(function(b){ b.setAttribute("aria-expanded", "false"); });
+    }
+  });
+
+  document.addEventListener("click", function(e){
+    // 删除一条闹钟提醒：把它的隐藏字段一并移除。
+    var rmReminder = e.target.closest("[data-remove-reminder]");
+    if (rmReminder) {
+      var row = rmReminder.closest("[data-alarm-row]");
+      var alarm = rmReminder.closest(".alarm");
+      if (row) row.remove();
+      if (alarm) syncEmptyState(alarm);
+      return;
+    }
     var rmTime = e.target.closest("[data-remove-time]");
     if (rmTime) {
       var chip = rmTime.closest(".time-chip");
       if (chip) chip.remove();
       return;
     }
-    // 移除已选连接器：同步取消 select 里对应 option 的选中，并移除标签。
+    // 移除已选连接器：同时移除隐藏字段与胶囊，并让下拉项重新可选。
     var rmConn = e.target.closest("[data-remove-connector]");
     if (rmConn) {
       var connectorId = rmConn.getAttribute("data-remove-connector");
-      var dialog = rmConn.closest("dialog");
-      var select = dialog ? dialog.querySelector('select[name="connectorIds"]') : null;
-      if (select) {
-        var opt = select.querySelector('option[value="' + connectorId + '"]');
-        if (opt) opt.selected = false;
-      }
+      var picker = rmConn.closest("[data-connector-picker]");
       var tag = rmConn.closest(".connector-tag");
       if (tag) tag.remove();
-      var wrapEl = dialog ? dialog.querySelector(".chosen-tags") : null;
-      if (wrapEl && !wrapEl.querySelector(".connector-tag")) {
-        wrapEl.innerHTML = '<span class="meta">未选择连接器</span>';
+      if (picker) {
+        var hiddenWrap = picker.querySelector("[data-connector-hidden]");
+        if (hiddenWrap) {
+          hiddenWrap.querySelectorAll('input[name="connectorIds"]').forEach(function(input){
+            if (input.value === connectorId) input.remove();
+          });
+        }
+        var item = picker.querySelector('[data-connector-pick="' + connectorId + '"]');
+        if (item) { item.disabled = false; item.classList.remove("is-picked"); }
+        syncConnectorEmpty(picker);
+      } else {
+        // 兼容旧结构（原生 select）。
+        var dialog = rmConn.closest("dialog");
+        var select = dialog ? dialog.querySelector('select[name="connectorIds"]') : null;
+        if (select) {
+          var opt = select.querySelector('option[value="' + connectorId + '"]');
+          if (opt) opt.selected = false;
+        }
+        var wrapEl = dialog ? dialog.querySelector(".chosen-tags") : null;
+        if (wrapEl && !wrapEl.querySelector(".connector-tag")) {
+          wrapEl.innerHTML = '<span class="meta">未选择连接器</span>';
+        }
       }
     }
   });

@@ -165,8 +165,15 @@ export function forkChannel(db, userId, channelId, overrides = {}) {
 
 export function createChannel(db, userId, input) {
   const channelId = id("chn"), t = now();
-  db.prepare("INSERT INTO channels(id,user_id,name,prompt,tone,schedule_json,connector_ids_json,enabled,kind,published,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(channelId, userId, input.name, input.prompt || "", input.tone || "", JSON.stringify(input.schedule || {}), JSON.stringify(input.connectorIds || []), input.enabled === false ? 0 : 1, input.kind || "channel", input.published === true ? 1 : 0, t, t);
+  db.prepare("INSERT INTO channels(id,user_id,name,prompt,tone,schedule_json,connector_ids_json,enabled,kind,published,title,description,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(channelId, userId, input.name, input.prompt || "", input.tone || "", JSON.stringify(input.schedule || {}), JSON.stringify(input.connectorIds || []), input.enabled === false ? 0 : 1, input.kind || "channel", input.published === true ? 1 : 0, input.title || "", input.description || "", t, t);
   return channelId;
+}
+
+/** 频道的展示标题：没填 title 时回退到 name，绝不留空白。 */
+export function channelDisplayTitle(channel) {
+  const title = String(channel?.title || "").trim();
+  if (title) return title;
+  return String(channel?.name || "").trim();
 }
 export function createFollowFromBrief(db, userId, briefId, input = {}) {
   const source = db.prepare("SELECT b.*, c.prompt, c.tone, c.schedule_json, c.connector_ids_json FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND c.user_id=?").get(briefId, userId);
@@ -222,6 +229,42 @@ export function transitionRun(db, runId, state, reason = null) {
   if (!allowed[row.state].includes(state)) throw new Error(`invalid transition: ${row.state} -> ${state}`);
   const t = now(); db.prepare("UPDATE runs SET state=?, missed_reason=COALESCE(?,missed_reason), started_at=CASE WHEN ?='collecting' AND started_at IS NULL THEN ? ELSE started_at END, finished_at=CASE WHEN ? IN ('failed','missed','cancelled','published') THEN ? ELSE finished_at END WHERE id=? AND state=?").run(state, reason, state, t, state, t, runId, row.state); event(db, runId, `run.${state}`, reason ? { reason } : {});
 }
+/** 运行的整体时限：超过这个时长仍在进行中的运行视为已经死掉。 */
+export const RUN_OVERALL_TIMEOUT_MS = 40 * 60 * 1000;
+/** 额外容忍窗口：让正常执行中的运行有机会自己收尾，避免边界上被误杀。 */
+export const RUN_STALE_GRACE_MS = 5 * 60 * 1000;
+
+/**
+ * 收尾超时运行。
+ *
+ * 进程中断或外部故障会让运行永久停在 queued/collecting/writing，它一直占着「活跃运行」，
+ * 该频道之后每次触发都会因 busy 被拒。这里把确实超过时限的那些改成 failed 并记原因，
+ * 释放频道。只按时间判断，不碰未超时的运行。
+ *
+ * 返回被收尾的运行 id 列表。
+ */
+export function settleStaleRuns(db, { now_ = Date.now(), timeoutMs = RUN_OVERALL_TIMEOUT_MS, graceMs = RUN_STALE_GRACE_MS } = {}) {
+  const cutoff = now_ - timeoutMs - graceMs;
+  const rows = db.prepare(
+    "SELECT id, state, created_at, started_at FROM runs WHERE state IN ('queued','collecting','writing')"
+  ).all();
+
+  const settled = [];
+  for (const row of rows) {
+    // 以「开始时间」为准；还没开始的排队运行用创建时间。
+    const since = Date.parse(row.started_at || row.created_at);
+    if (!Number.isFinite(since) || since > cutoff) continue;
+    const minutes = Math.round((now_ - since) / 60000);
+    try {
+      transitionRun(db, row.id, "failed", `stale-${row.state}-timeout-${minutes}min`);
+      settled.push(row.id);
+    } catch {
+      // 并发下状态可能已被别处推进，跳过即可，不让收尾本身失败。
+    }
+  }
+  return settled;
+}
+
 /**
  * 「这个用户能看到哪些频道」的统一条件。
  *
