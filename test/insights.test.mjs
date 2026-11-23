@@ -307,8 +307,9 @@ test("admin pages render traces, sub-agent drill-down and read-only connectors",
     assert.match(connectorsHtml, /\/toggle/, "只能启用或禁用");
 
     const briefHtml = await (await get(`/admin/briefs/${briefId}`)).text();
-    assert.match(briefHtml, /HN 首页/, "正文按连接器分组");
-    assert.match(briefHtml, /来源连接器/);
+    // 日报详情拆成两块：精写正文 + 本期全部素材（按来源连接器分组，供核对）。
+    assert.match(briefHtml, /本期全部素材/, "管理员要能看到这一期采到的全部素材");
+    assert.match(briefHtml, /HN 首页/, "全部素材按来源连接器分组");
   } finally {
     child.kill();
   }

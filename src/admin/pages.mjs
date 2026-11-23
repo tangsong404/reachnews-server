@@ -947,11 +947,33 @@ export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
 }
 
 
+/**
+ * 渲染日报正文。
+ *
+ * body 是「段落 → 行内片段」的结构，这里只负责转成可读的 HTML：
+ * 文字转义后输出，链接加 target=_blank。不做 Markdown 解析——
+ * 模型给什么结构就渲染什么，避免格式漂移导致破版。
+ */
+export function renderBody(body) {
+  if (!body || !Array.isArray(body.paragraphs)) return "";
+  return body.paragraphs.map(paragraph => {
+    const inner = (paragraph.segments || []).map(segment => {
+      if (segment.type === "link" && segment.url) {
+        return `<a href="${esc(segment.url)}" target="_blank" rel="noreferrer">${esc(segment.text || segment.url)}</a>`;
+      }
+      return esc(segment.text || "");
+    }).join("");
+    return inner ? `<p>${inner}</p>` : "";
+  }).join("");
+}
+
 export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
   const channel = ctx.get("SELECT * FROM channels WHERE id=?", brief.channel_id);
   const run = ctx.get("SELECT * FROM runs WHERE id=?", brief.run_id);
   const sections = JSON.parse(brief.sections_json || "[]");
+  const body = JSON.parse(brief.body_json || "null");
   const itemIds = [...new Set(sections.flatMap(s => (s.items || []).flatMap(i => i.itemIds || [])))];
+  const itemCount = sections.reduce((n, section) => n + (section.items || []).length, 0);
   const items = itemIds.length
     ? ctx.all(`SELECT * FROM items WHERE id IN (${itemIds.map(() => "?").join(",")})`, ...itemIds)
     : [];
@@ -962,32 +984,52 @@ export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
     return section.title || "未标注来源";
   };
 
-  const body = `
+  const itemRows = items.length
+    ? `<div class="rows">${items.map(i => `<div class="row" id="item-${esc(i.id)}">
+        <div class="t"><b class="truncate" title="${esc(i.title)}">${esc(i.title)}</b><small class="truncate" title="${esc(i.url)}">${esc(i.url)}</small></div>
+        <a class="btn sm quiet" href="${esc(i.url)}" target="_blank" rel="noreferrer">原文</a>
+      </div>`).join("")}</div>`
+    : emptyBlock("没有采集到素材");
+
+  const markup = `
     ${flashes(ok, bad)}
     <div class="cols-main">
-      <section class="card">
-        <div class="card-head"><h2>正文</h2><span class="meta">${sections.length} 个来源连接器</span></div>
-        <div class="card-body">
-          <div class="note" style="margin-bottom:14px">频道本身就是分类，正文按来源连接器分组，列出每个连接器本期采集到的信息。</div>
-          <div class="section-list">
-            ${sections.map(section => {
-              const connector = section.connectorId ? connectors.get(section.connectorId) : null;
-              return `<div class="sec">
-              <div class="sec-head">
-                ${esc(connectorTitle(section))}
-                ${connector ? `<span class="pill">${esc(connector.kind)}</span>` : ""}
-                <span class="meta">${(section.items || []).length} 条</span>
-              </div>
-              ${(section.items || []).map(it => `<div class="sec-item">
-                <h4>${esc(it.title || "未命名条目")}</h4>
-                <p>${esc(it.summary || "")}</p>
-                ${(it.itemIds || []).length ? `<div class="ids">${it.itemIds.map(id => `<a class="pill" href="#item-${esc(id)}">${esc(id.slice(0, 12))}…</a>`).join("")}</div>` : ""}
-              </div>`).join("") || `<div class="sec-item"><p class="mono">这个连接器本期没有条目</p></div>`}
-            </div>`;
-            }).join("") || emptyBlock("这一期没有结构化分节")}
+      <div class="stack">
+        <section class="card">
+          <div class="card-head"><h2>正文</h2><span class="meta">${body ? `${body.paragraphs?.length || 0} 段` : "无正文"}</span></div>
+          <div class="card-body">
+            ${body
+              ? `<div class="brief-body">${renderBody(body)}</div>`
+              : `<div class="note">这一期没有可读正文（升级前发布，或模型未产出正文）。下方「本期全部素材」仍完整可查。</div>`}
           </div>
-        </div>
-      </section>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>本期全部素材</h2><span class="meta">${itemCount} 条 · ${sections.length} 个来源</span></div>
+          <div class="card-body">
+            <div class="note" style="margin-bottom:14px">无论是否写进正文，这一期采集到的每一条都列在这里，供核对。</div>
+            <div class="section-list">
+              ${sections.map(section => {
+                const connector = section.connectorId ? connectors.get(section.connectorId) : null;
+                return `<div class="sec">
+                <div class="sec-head">
+                  ${esc(connectorTitle(section))}
+                  ${connector ? `<span class="pill">${esc(connector.kind)}</span>` : ""}
+                  <span class="meta">${(section.items || []).length} 条</span>
+                </div>
+                ${(section.items || []).map(it => {
+                  const target = (it.itemIds || []).map(id => itemMap.get(id)).find(Boolean);
+                  return `<div class="sec-item">
+                    <h4>${target ? `<a href="${esc(target.url)}" target="_blank" rel="noreferrer">${esc(it.title || "未命名条目")}</a>` : esc(it.title || "未命名条目")}</h4>
+                    <p>${esc(it.summary || "")}</p>
+                  </div>`;
+                }).join("") || `<div class="sec-item"><p class="mono">这个连接器本期没有条目</p></div>`}
+              </div>`;
+              }).join("") || emptyBlock("这一期没有结构化分节")}
+            </div>
+          </div>
+        </section>
+      </div>
 
       <div class="stack">
         <section class="card">
@@ -998,7 +1040,7 @@ export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
               <dt>频道</dt><dd><a href="/admin/channels/${esc(brief.channel_id)}">${esc(channel?.name || "—")}</a></dd>
               <dt>运行</dt><dd><a href="/admin/runs/${esc(brief.run_id)}">${shortId(brief.run_id, 12)}</a></dd>
               <dt>发布</dt><dd>${fmtTime(brief.created_at)}</dd>
-              <dt>素材</dt><dd>${itemIds.length} 条引用</dd>
+              <dt>素材</dt><dd>${itemCount} 条</dd>
             </dl>
             ${brief.memory_summary ? `<div class="note" style="margin-top:14px">${esc(brief.memory_summary)}</div>` : ""}
             <div class="form-actions" style="justify-content:flex-start;margin-top:14px">
@@ -1009,10 +1051,7 @@ export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
 
         <section class="card">
           <div class="card-head"><h2>引用素材</h2><span class="meta">${items.length} 条</span></div>
-          ${items.length ? `<div class="rows">${items.map(i => `<div class="row" id="item-${esc(i.id)}">
-              <div class="t"><b>${esc(i.title)}</b><small>${esc(i.url)}</small></div>
-              <span class="pill">${esc(i.connector_id.slice(0, 8))}</span>
-            </div>`).join("")}</div>` : emptyBlock("没有引用素材")}
+          ${itemRows}
         </section>
       </div>
     </div>`;
@@ -1023,7 +1062,7 @@ export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
     eyebrow: "日报详情",
     description: `${channel?.name || ""} · ${fmtTime(brief.created_at)}`,
     crumbs: `<a href="/admin/briefs">日报</a> <span>/</span> <span>${esc(brief.title)}</span>`,
-    body,
+    body: markup,
   });
 }
 

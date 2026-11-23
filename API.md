@@ -167,6 +167,15 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
   "id": "brf_467e276f-…",
   "channelId": "chn_381b52c9-…",
   "title": "b1",
+  "body": {
+    "paragraphs": [
+      { "segments": [
+        { "type": "text", "text": "过去 24 小时最值得动手的是 " },
+        { "type": "link", "text": "OpenSSL 的修复", "url": "https://e.test/openssl", "itemId": "itm_28be61c7-…" },
+        { "type": "text", "text": "，影响 EVP_EncodeBlock。" }
+      ] }
+    ]
+  },
   "sections": [
     {
       "title": "rss",
@@ -179,8 +188,18 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 }
 ```
 
-- `sections` 现在**按来源连接器分组**，`section.connectorId` 是该组的连接器；`title` 是连接器名。
-  模型不再自造二级分类，也不再精选条目——组内列出本期从该连接器采到的全部条目。
+**`body` 与 `sections` 是两件不同的事，两个都要读：**
+
+| 字段 | 是什么 | 给谁用 |
+|---|---|---|
+| `body` | 给人读的**精写成稿**：由模型重组、取舍、分段，在合适处挂原文链接 | 客户端正文渲染 |
+| `sections` | 本期采集到的**全部条目**，按来源连接器分组 | 兼容旧客户端、管理员核对 |
+
+- `body` 为 `null` 表示这一期没有可读正文（升级前发布，或模型未产出）。此时按 `sections` 渲染。
+- `body.paragraphs[]` 是段落，每段含 `segments[]`；segment 的 `type` 为 `text` 或 `link`。
+  `link` 一定带 `url`，且**一定指向本期真实素材**——服务端会丢弃对不上素材的引用（降级为纯文字）。
+- `body` 里**只有正文引用到的**条目；模型可以舍弃不值得写的素材，未写入的不代表没采到。
+- `sections` 与既有契约**完全一致**：按来源连接器分组，组内是本期该连接器采到的全部条目，条目带 `itemIds`。
 - 条目仍带 `itemIds` 引用，可点开原文。
 
 素材原文：

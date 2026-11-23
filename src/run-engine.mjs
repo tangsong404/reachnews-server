@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { createRun, publishBrief, transitionRun, event } from "./domain.mjs";
+import { normalizeBody } from "./brief-body.mjs";
 import { parseJson } from "./db.mjs";
 import { collect } from "./connectors.mjs";
 import { agentRuntimeAvailable, runChannelAgent, runWriterFallback } from "./agent.mjs";
@@ -116,9 +117,13 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
       })),
     }));
 
+    // 正文来自模型；缺失或全是假链接时保持 null，让客户端按 sections 降级。
+    const body = normalizeBody(parsed.body, items);
+
     return {
       title: modelSections?.title || c.name,
       sections,
+      body,
       memorySummary: modelSections?.memorySummary || `已处理 ${items.length} 条素材`,
     };
   }

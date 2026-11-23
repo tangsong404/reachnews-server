@@ -159,7 +159,24 @@ function channel(row, viewerId = null) {
   return dto;
 }
 function connector(row) { return row ? { id: row.id, name: row.name, kind: row.kind, config: parseJson(row.config_json, {}), enabled: Boolean(row.enabled), createdAt: row.created_at } : null; }
-function brief(row) { return row ? { id: row.id, channelId: row.channel_id, title: row.title, sections: parseJson(row.sections_json, []), memorySummary: row.memory_summary, createdAt: row.created_at } : null; }
+/**
+ * 日报 DTO。
+ *
+ * `body` 是给人读的精写成稿（段落 + 行内链接），历史期数与模型未产出正文时为 null；
+ * `sections` 保持原有形状与原意（按连接器分组的全量条目），旧客户端读它不受影响。
+ */
+function brief(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    channelId: row.channel_id,
+    title: row.title,
+    body: parseJson(row.body_json, null),
+    sections: parseJson(row.sections_json, []),
+    memorySummary: row.memory_summary,
+    createdAt: row.created_at,
+  };
+}
 function runDto(row) { return row ? { id: row.id, state: row.state, trigger: row.trigger, startedAt: row.started_at, finishedAt: row.finished_at, missedReason: row.missed_reason, createdAt: row.created_at } : null; }
 function audit(userId, action, entityType, entityId, payload = {}) { db.prepare("INSERT INTO audit_log(user_id,action,entity_type,entity_id,payload_json,created_at) VALUES(?,?,?,?,?,?)").run(userId, action, entityType, entityId, JSON.stringify(payload), now()); }
 function safeProvider(row) { if (!row) return null; const cfg = parseJson(row.config_json, {}); return { id: row.id, name: row.name, kind: row.kind, enabled: Boolean(row.enabled), configured: Object.keys(cfg).length > 0, baseUrl: typeof cfg.baseUrl === "string" ? cfg.baseUrl : undefined, createdAt: row.created_at }; }

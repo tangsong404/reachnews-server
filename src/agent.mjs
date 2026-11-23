@@ -1,4 +1,5 @@
 import { Type } from "typebox";
+import { normalizeBody, bodyItemIds } from "./brief-body.mjs";
 
 let piCore = null;
 let piAi = null;
@@ -106,9 +107,24 @@ function buildSystemPrompt(channel) {
     "工作方式：",
     "1. 先用 dispatch_collector 为每个启用的连接器各派一个采集子 agent；可以并行调用多个。",
     "2. 采集结果会自动汇总到素材列表，你不需要自己抓取网页。",
-    "3. 调用 publish_brief 发布这一期日报：按连接器分组，组标题必须是连接器名称，",
-    "   组内列出该连接器本期采集到的全部条目（不要筛选、不要丢弃），每条给一句摘要。",
-    "4. itemIds 只能使用素材列表里给出的 id。",
+    "3. 读完素材后，先把同一件事的多条信息合并，判断哪些真正值得写；",
+    "   然后调用 publish_brief 发布这一期日报。",
+    "",
+    "正文（body）的要求：",
+    "- 写成一篇人能顺畅读下去的成稿：有开头、有展开、有收束，段落之间是叙述关系。",
+    "- 你自己决定讲几个主题、怎么分段。不要按连接器分组，不要逐条罗列。",
+    "- 同源信息合并叙述；同一条事实只讲一次，不要重复列举。",
+    "- 可以舍弃不值得写的素材。宁可写深一点，也不要把所有条目都塞进来。",
+    "- 在提到某项具体事实时，把它的原文链接作为 link 片段挂在该处，让读者能点开核对；",
+    "  链接的 url 必须原样取自素材的 url，不要编造、不要拼接、不要缩短。",
+    "- 长度与详略由这个频道的要求决定，不设固定字数：素材少就写短，",
+    "  素材多也要保证读者能读完，不要为了凑而注水。",
+    "",
+    "groups 的要求：",
+    "- body 是你写给人读的正文；groups 是给管理员核对用的原始记录，两件事都要做。",
+    "- groups 必须覆盖本期全部素材（模型筛选只作用于 body，不作用于 groups），",
+    "  按连接器分组，组标题用连接器名称，每条给一句摘要。",
+    "- itemId 只能使用素材列表里给出的 id。",
   ].filter(Boolean).join("\n");
 }
 
@@ -172,7 +188,8 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
           collected.push(...result.items);
           collectors.set(params.connectorId, result.items);
           return {
-            content: [{ type: "text", text: JSON.stringify({ connectorId: params.connectorId, items: result.items.map(item => ({ id: item.id, title: item.title })) }) }],
+            // 必须把 url 交给模型：正文里的行内链接只能照抄素材 url，模型看不到就无法写链接。
+            content: [{ type: "text", text: JSON.stringify({ connectorId: params.connectorId, items: result.items.map(item => ({ id: item.id, title: item.title, url: item.url, summary: String(item.content || "").replace(/\s+/g, " ").slice(0, 300) })) }) }],
             details: { itemCount: result.items.length, childTraceId },
           };
         } catch (error) {
@@ -190,10 +207,31 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
     {
       name: "publish_brief",
       label: "发布日报",
-      description: "按连接器分组发布这一期日报。groups 的每一项是一个连接器分组，标题必须是连接器名称。",
+      description: [
+        "发布这一期日报。两件事必须同时给出：",
+        "1) body——给人读的精写成稿，你自己组织主题与段落，把同源信息合并叙述，在合适位置把原文链接挂成 link 片段；",
+        "   可以舍弃不值得写的素材，不要逐条罗列，不要写成「连接器 → 条目 → 一句话摘要」的清单。",
+        "2) groups——本期每条素材的一句话摘要，用于管理员核对与旧客户端；这里必须覆盖校对过的全部素材，不能只写正文用到的那些。",
+        "link 片段的 url 必须原样取自给定素材的 url，不要编造或改写。",
+      ].join("\n"),
       parameters: Type.Object({
         title: Type.String({ description: "日报标题" }),
         memorySummary: Type.String({ description: "本期记忆摘要" }),
+        body: Type.Optional(
+          Type.Object({
+            paragraphs: Type.Array(
+              Type.Object({
+                segments: Type.Array(
+                  Type.Object({
+                    type: Type.String({ description: "text 或 link" }),
+                    text: Type.String({ description: "该片段的可见文字" }),
+                    url: Type.Optional(Type.String({ description: "type=link 时为原文 URL，必须来自素材" })),
+                  }),
+                ),
+              }),
+            ),
+          }),
+        ),
         groups: Type.Array(
           Type.Object({
             connectorId: Type.String({ description: "该组对应的连接器 id" }),
@@ -241,20 +279,27 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
             })),
           });
         }
+        // 正文是可选的精写成稿：模型没给、给空了或者链接全都对不上时保持 null，
+        // 由客户端按 sections 降级——绝不在这里拼一篇假正文。
+        const body = normalizeBody(params.body, items);
         const result = {
           title: params.title || channel.name,
           sections,
+          body,
           memorySummary: params.memorySummary || `已处理 ${items.length} 条素材`,
         };
         recorder.recordToolCall({
           stepId, traceId: mainTraceId, toolName: "publish_brief",
           args: { title: params.title, groups: (params.groups || []).length },
-          resultText: `发布 ${sections.length} 组、${sections.reduce((sum, section) => sum + section.items.length, 0)} 条${unknown.length ? `；忽略未知素材 ${unknown.length} 条` : ""}`,
+          resultText: `发布 ${sections.length} 组、${sections.reduce((sum, section) => sum + section.items.length, 0)} 条；正文 ${body ? `${body.paragraphs.length} 段、引用 ${bodyItemIds(body).length} 条` : "缺失（仅结构）"}${unknown.length ? `；忽略未知素材 ${unknown.length} 条` : ""}`,
           isError: false, startedAt, durationMs: Date.now() - startedMs,
         });
-        recorder.finishStep(stepId, { status: "succeeded", detail: { sections: sections.length } });
+        recorder.finishStep(stepId, { status: "succeeded", detail: { sections: sections.length, bodyParagraphs: body?.paragraphs.length ?? 0 } });
         collected.brief = result;
-        return { content: [{ type: "text", text: `已发布，共 ${sections.length} 组` }], details: { sections: sections.length } };
+        return {
+          content: [{ type: "text", text: `已发布，共 ${sections.length} 组；正文 ${body ? `${body.paragraphs.length} 段` : "缺失"}` }],
+          details: { sections: sections.length, bodyParagraphs: body?.paragraphs.length ?? 0 },
+        };
       },
     },
     {
@@ -386,7 +431,13 @@ function attachTrace(agent, { recorder, traceId }) {
 
 export async function runWriterFallback({ channel, items, signal }) {
   const content = await chatOnce([
-    { role: "system", content: "你是日报 Writer。只输出 JSON：{title,sections:[{title,items:[{title,summary,itemIds}]}],memorySummary}。sections 必须按来源连接器分组，标题用连接器名称。" },
+    { role: "system", content: [
+      "你是日报 Writer。只输出 JSON，形如：",
+      '{"title":"…","body":{"paragraphs":[{"segments":[{"type":"text","text":"…"},{"type":"link","text":"…","url":"…"}]}]},"sections":[{"title":"连接器名","items":[{"title":"…","summary":"…","itemIds":["…"]}]}],"memorySummary":"…"}',
+      "body 是给人读的成稿：自己组织主题与段落，合并同源信息，可以舍弃不值得写的素材；",
+      "不要按连接器罗列，不要逐条摘要。提到具体事实时把素材的 url 原样挂成 link 片段，不要编造链接。",
+      "sections 仍必须按来源连接器分组并覆盖全部素材，供管理员核对。",
+    ].join("\n") },
     { role: "user", content: JSON.stringify({ channel: { name: channel.name, prompt: channel.prompt, tone: channel.tone }, items: items.map(item => ({ id: item.id, title: item.title, content: item.content, url: item.url, connectorId: item.connector_id })) }) },
   ], { signal });
   return content;
