@@ -741,121 +741,143 @@ export function agentsPage(ctx, { ok = "", bad = "" } = {}) {
 }
 
 /** 技能页：列表 + 编辑/新建 + zip 导入入口。 */
-export function skillsPage(ctx, { ok = "", bad = "", draft = null, query = {} } = {}) {
+/**
+ * 技能页。
+ *
+ * 技能只能通过上传 zip 创建——页面不提供手写的 SKILL.md 编辑器，
+ * 因此这里没有编辑态，只有「列表 + 上传入口 + 只读查看」。
+ *
+ * 上传按项目既有约定放在弹窗里；列表页只留一个触发按钮，避免常驻表单挤占版面。
+ */
+export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
   const rows = listSkills(ctx.db);
   const agentLabel = { channel: "主", collector: "采集", writer: "写作" };
-  const editing = query.edit ? rows.find(row => row.id === query.edit) : null;
-  const d = draft?.values || null;
-  const valueOf = (key, fallback) => (d ? (d[key] ?? "") : fallback);
-  const editingText = editing
-    ? [
-      "---",
-      `name: ${editing.name}`,
-      `description: ${editing.description}`,
-      ...(editing.frontmatter?.license ? [`license: ${editing.frontmatter.license}`] : []),
-      ...(editing.frontmatter?.compatibility ? [`compatibility: ${editing.frontmatter.compatibility}`] : []),
-      "---",
-      "",
-      editing.body,
-    ].join("\n")
-    : "";
+
+  const detailFiles = detail ? ctx.all("SELECT path, size FROM skill_files WHERE skill_id=? ORDER BY path", detail.id) : [];
+  const detailPanel = detail ? `<section class="card">
+      <div class="card-head">
+        <h2>${esc(detail.name)}</h2>
+        <span class="row-actions">
+          ${detail.enabled ? `<span class="badge ok">启用</span>` : `<span class="badge neutral">停用</span>`}
+          <a class="btn sm quiet" href="/admin/skills">关闭</a>
+        </span>
+      </div>
+      <div class="card-body">
+        <dl class="kv">
+          <dt>说明</dt><dd>${esc(detail.description)}</dd>
+          <dt>生效 agent</dt><dd>
+            <form method="post" action="/admin/skills/${esc(detail.id)}/agents" class="agents-form" data-skill-agents>
+              <span class="week-picker" style="gap:6px">
+                ${AGENT_ROLES.map(role => `<button type="button" class="week-pill is-wide${detail.agents.includes(role) ? " is-on" : ""}" data-skill-agent="${role}" aria-pressed="${detail.agents.includes(role) ? "true" : "false"}">${esc(agentLabel[role])}</button>`).join("")}
+              </span>
+              <span data-skill-agents-hidden>
+                ${detail.agents.map(role => `<input type="hidden" name="agents" value="${esc(role)}">`).join("")}
+              </span>
+              <button class="btn sm quiet">保存范围</button>
+            </form>
+          </dd>
+          <dt>来源</dt><dd><span class="pill">${esc(detail.source)}</span></dd>
+          <dt>更新</dt><dd>${fmtTime(detail.updatedAt)}</dd>
+        </dl>
+        <div class="field" style="margin-top:16px">
+          <label>正文（只读）</label>
+          <pre class="skill-readonly">${esc(detail.body)}</pre>
+        </div>
+        ${detailFiles.length
+          ? `<div class="field" style="margin-top:16px"><label>附属文件 ${detailFiles.length} 个</label>
+              <div class="rows">${detailFiles.map(file => `<div class="row"><div class="t"><b class="mono truncate">${esc(file.path)}</b></div><span class="meta">${file.size} B</span></div>`).join("")}</div></div>`
+          : `<div class="meta" style="margin-top:16px">这个技能没有附属文件。</div>`}
+        <div class="note" style="margin-top:16px">技能内容只能通过上传同名 zip 更新；页面不提供在线编辑。</div>
+      </div>
+    </section>` : "";
+
+  const listRows = rows.length
+    ? `<div class="rows">${rows.map(skill => `<div class="row">
+        <div class="t">
+          <b class="truncate" title="${esc(skill.name)}">${esc(skill.name)}</b>
+          <small class="truncate" title="${esc(skill.description)}">${esc(skill.description)}</small>
+        </div>
+        <div class="row-actions">
+          ${skill.agents.length
+            ? skill.agents.map(a => `<span class="pill">${esc(agentLabel[a] || a)}</span>`).join("")
+            : `<span class="badge neutral">未指定 agent</span>`}
+          ${skill.enabled ? `<span class="badge ok">启用</span>` : `<span class="badge neutral">停用</span>`}
+          <a class="btn sm quiet" href="/admin/skills?view=${esc(skill.id)}">查看</a>
+          <form method="post" action="/admin/skills/${esc(skill.id)}/toggle" style="display:inline">
+            <button class="btn sm quiet">${skill.enabled ? "停用" : "启用"}</button>
+          </form>
+          <form method="post" action="/admin/skills/${esc(skill.id)}/delete" style="display:inline"
+                onsubmit="return confirm('删除技能 ${esc(skill.name)}？附属文件会一并移除，且不可恢复。')">
+            <button class="btn sm danger">删除</button>
+          </form>
+        </div>
+      </div>`).join("")}</div>`
+    : `<div class="empty-inline">
+        <div class="empty-title">还没有技能</div>
+        <div class="empty-sub">把 SKILL.md 与附属文件打成一个 zip，点右上角「上传技能」导入。</div>
+      </div>`;
 
   const body = `
     ${flashes(ok, bad)}
-    <div class="cols-main">
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>技能</h2><span class="meta">${rows.length} 个</span></div>
-          ${rows.length ? `<div class="rows">${rows.map(skill => `<div class="row">
-            <div class="t">
-              <b class="truncate" title="${esc(skill.name)}">${esc(skill.name)}</b>
-              <small>${esc(skill.description)}</small>
-            </div>
-            <div class="row-actions">
-              ${skill.agents.length
-                ? skill.agents.map(a => `<span class="pill">${esc(agentLabel[a] || a)}</span>`).join("")
-                : `<span class="badge neutral">未指定 agent</span>`}
-              ${skill.enabled ? `<span class="badge ok">启用</span>` : `<span class="badge neutral">停用</span>`}
-              <a class="btn sm quiet" href="/admin/skills?edit=${esc(skill.id)}">编辑</a>
-              <form method="post" action="/admin/skills/${esc(skill.id)}/toggle" style="display:inline">
-                <button class="btn sm quiet">${skill.enabled ? "停用" : "启用"}</button>
-              </form>
-              <form method="post" action="/admin/skills/${esc(skill.id)}/delete" style="display:inline"
-                    onsubmit="return confirm('删除技能 ${esc(skill.name)}？附属文件会一并移除，且不可恢复。')">
-                <button class="btn sm danger">删除</button>
-              </form>
-            </div>
-          </div>`).join("")}</div>` : emptyBlock("还没有技能", "可以手写 SKILL.md，或上传按官方格式打包的 zip。")}
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2>${editing ? `编辑：${esc(editing.name)}` : "新建技能"}</h2>
-            ${editing ? `<a class="btn sm quiet" href="/admin/skills">取消编辑</a>` : ""}</div>
-          <div class="card-pad">
-            <form method="post" action="${editing ? `/admin/skills/${esc(editing.id)}` : "/admin/skills"}" class="form">
-              <div class="field">
-                <label for="sk-md">SKILL.md 全文</label>
-                <textarea class="inp mono-prompt" id="sk-md" name="markdown" rows="16" spellcheck="false" required
-                  placeholder="---&#10;name: fact-check&#10;description: 交叉核对事实性断言。当正文出现具体数字时使用。&#10;---&#10;&#10;具体步骤……">${esc(valueOf("markdown", editingText))}</textarea>
-                <span class="hint">frontmatter 只允许 name、description、license、allowed-tools、metadata、compatibility；name 必须是小写字母/数字/连字符。</span>
-              </div>
-              <div class="field">
-                <label>生效到哪些 agent（可多选）</label>
-                <div class="week-picker" style="gap:8px">
-                  ${AGENT_ROLES.map(role => {
-                    const on = d ? [].concat(d.agents || []).includes(role) : Boolean(editing?.agents.includes(role));
-                    return `<button type="button" class="week-pill is-wide${on ? " is-on" : ""}" data-skill-agent="${role}" aria-pressed="${on ? "true" : "false"}">${esc(agentLabel[role])}</button>`;
-                  }).join("")}
-                </div>
-                <div data-skill-agents-hidden>
-                  ${(d ? [].concat(d.agents || []) : (editing?.agents || [])).map(role => `<input type="hidden" name="agents" value="${esc(role)}">`).join("")}
-                </div>
-              </div>
-              <button class="btn primary">${editing ? "保存修改" : "创建技能"}</button>
-            </form>
-          </div>
-        </section>
+    ${detailPanel}
+    <section class="card">
+      <div class="card-head">
+        <h2>技能</h2>
+        <span class="meta">${rows.length} 个</span>
       </div>
+      <div class="${rows.length ? "card-body tight" : "card-body"}">${listRows}</div>
+    </section>
 
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>导入 zip 包</h2></div>
-          <div class="card-pad">
-            <form method="post" action="/admin/skills/import" enctype="multipart/form-data" class="form">
-              <div class="field">
-                <label for="sk-zip">选择 zip</label>
-                <input class="inp" id="sk-zip" name="zip" type="file" accept=".zip,.skill" required>
-                <span class="hint">包内顶层是技能目录，目录下有 SKILL.md，可带 references/、assets/、scripts/ 等附属文件。一个包可以含多个技能。</span>
-              </div>
-              <button class="btn primary">导入</button>
-            </form>
-            <div class="note" style="margin-top:12px">
-              安全限制：拒绝路径穿越、绝对路径与符号链接；解压后总大小 ≤ 10 MB、单文件 ≤ 2 MB、文件数 ≤ 200。
-              附属文件只支持文本类型；<code>scripts/</code> 里的脚本只保存，永不执行。
-            </div>
-          </div>
-        </section>
+    ${uploadSkillModal()}`;
 
-        ${editing ? `<section class="card">
-          <div class="card-head"><h2>附属文件</h2></div>
-          <div class="card-body">
-            ${(() => {
-              const files = ctx.all("SELECT path, size FROM skill_files WHERE skill_id=? ORDER BY path", editing.id);
-              return files.length
-                ? `<div class="rows">${files.map(file => `<div class="row"><div class="t"><b class="mono">${esc(file.path)}</b></div><span class="meta">${file.size} B</span></div>`).join("")}</div>`
-                : `<div class="note">这个技能没有附属文件。</div>`;
-            })()}
-          </div>
-        </section>` : ""}
-      </div>
-    </div>`;
   return pageShell(ctx, {
     active: "skills",
     title: "技能",
     eyebrow: "配置",
     description: "技能是写给 agent 的指令：平时只加载名称与说明，需要时才取正文。",
+    actions: modalButton({ id: "modal-skill-upload", label: "上传技能" }),
     body,
   });
+}
+
+/**
+ * 上传弹窗：一个可点击、可拖拽的上传区。
+ *
+ * 原生 input[type=file] 保留但视觉隐藏——它负责真正的文件选择与表单提交，
+ * 可见的虚线区域只是它的外观与拖拽落点。
+ */
+function uploadSkillModal() {
+  return `<dialog class="modal" id="modal-skill-upload" aria-labelledby="modal-skill-upload-title">
+    <form method="post" action="/admin/skills/import" enctype="multipart/form-data" class="modal-form" data-upload-form>
+      <div class="modal-head">
+        <h2 id="modal-skill-upload-title">上传技能</h2>
+        <button type="button" class="modal-close" data-modal-close aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="dropzone" data-dropzone for="sk-zip">
+          <input class="dropzone-input" id="sk-zip" name="zip" type="file" accept=".zip,.skill" required data-dropzone-input>
+          <span class="dropzone-icon" aria-hidden="true">↑</span>
+          <span class="dropzone-main" data-dropzone-main>点击选择或把 zip 拖到这里</span>
+          <span class="dropzone-sub" data-dropzone-sub>单个 zip，可包含多个技能目录</span>
+        </label>
+
+        <details class="upload-hint">
+          <summary>包结构说明</summary>
+          <div class="note">
+            包内顶层是技能目录，目录下有 <code>SKILL.md</code>，可带 <code>references/</code>、<code>assets/</code>、
+            <code>scripts/</code> 等附属文件。一个包可以含多个技能。
+            <br>安全限制：拒绝路径穿越、绝对路径与符号链接；解压后总大小 ≤ 10 MB、单文件 ≤ 2 MB、文件数 ≤ 200。
+            附属文件只支持文本类型；<code>scripts/</code> 里的脚本只保存、永不执行。
+            <br>同名技能会被本次上传覆盖（<code>name</code> 相同即视为同一个技能）。
+          </div>
+        </details>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-modal-close>取消</button>
+        <button class="btn primary" data-upload-submit disabled>导入</button>
+      </div>
+    </form>
+  </dialog>`;
 }
 
 export function connectorsPage(ctx, { ok = "", bad = "" } = {}) {

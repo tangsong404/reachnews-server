@@ -585,28 +585,19 @@ async function adminPost(req, res, path, query) {
 
   /* --------------------------------------------------------------- 技能 */
 
-  if (path === "/admin/skills") {
-    const markdown = String(input.markdown || "");
-    const validated = parseAndValidateSkill(markdown);
-    if (!validated.ok) {
-      return backWithDraft(res, "/admin/skills", "error", validated.error, user.id, "skills-editor", { markdown, agents: [].concat(input.agents || []) });
-    }
-    const agents = [].concat(input.agents || []);
-    const skillId = saveSkill(db, { ...validated.skill, agents, enabled: true, source: "inline" });
-    audit(user.id, "skill.create", "skill", skillId, { name: validated.skill.name });
-    return backWith(res, "/admin/skills", "ok", `已创建技能「${validated.skill.name}」`);
-  }
+  // 技能只能通过上传 zip 创建；这里不提供手写 SKILL.md 的入口。
 
-  const skillUpdate = path.match(/^\/admin\/skills\/([^/]+)$/);
-  if (skillUpdate) {
-    const markdown = String(input.markdown || "");
-    const validated = parseAndValidateSkill(markdown);
-    if (!validated.ok) {
-      return backWithDraft(res, `/admin/skills?edit=${encodeURIComponent(skillUpdate[1])}`, "error", validated.error, user.id, "skills-editor", { markdown, agents: [].concat(input.agents || []) });
-    }
-    const skillId = saveSkill(db, { ...validated.skill, agents: [].concat(input.agents || []), enabled: true, source: "inline" });
-    audit(user.id, "skill.update", "skill", skillId);
-    return backWith(res, "/admin/skills", "ok", `已保存技能「${validated.skill.name}」`);
+  // 生效 agent 是绑定关系，不是技能内容——允许在只读详情里单独调整。
+  const skillAgents = path.match(/^\/admin\/skills\/([^/]+)\/agents$/);
+  if (skillAgents) {
+    const skill = getSkill(db, skillAgents[1]);
+    if (!skill) return backWith(res, "/admin/skills", "error", "技能不存在");
+    const agents = [].concat(input.agents || []);
+    setSkillAgents(db, skill.id, agents);
+    audit(user.id, "skill.agents", "skill", skill.id, { agents });
+    const label = { channel: "主", collector: "采集", writer: "写作" };
+    const names = agents.map(a => label[a] || a).join("、") || "（无）";
+    return backWith(res, `/admin/skills?view=${encodeURIComponent(skill.id)}`, "ok", `已更新生效范围：${names}`);
   }
 
   const skillToggle = path.match(/^\/admin\/skills\/([^/]+)\/toggle$/);
@@ -682,9 +673,9 @@ async function adminGet(req, res, path, query) {
   if (path === "/admin/settings") return wrap(settingsPage(ctx, { ok, bad }));
   if (path === "/admin/agents") return wrap(agentsPage(ctx, { ok, bad }));
   if (path === "/admin/skills") {
-    const draft = takeFormDraft(query.searchParams.get("draft"));
-    ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
-    return wrap(skillsPage(ctx, { ok, bad, draft, query: Object.fromEntries(query.searchParams) }));
+    const viewId = query.searchParams.get("view");
+    const detail = viewId ? getSkill(db, viewId) : null;
+    return wrap(skillsPage(ctx, { ok, bad, detail }));
   }
 
   const channelMatch = path.match(/^\/admin\/channels\/([^/]+)$/);

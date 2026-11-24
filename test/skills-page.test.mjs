@@ -1,0 +1,168 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "../src/db.mjs";
+import { createUser } from "../src/domain.mjs";
+import { saveSkill, getSkill, listSkills, setSkillAgents, setSkillEnabled, skillIndexFor } from "../src/skills.mjs";
+import { buildContext, skillsPage } from "../src/admin/pages.mjs";
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "spuo-"));
+  const db = openDatabase(join(root, "s.sqlite"));
+  const user = createUser(db, { name: "admin", password: "correct-horse-battery" });
+  const ctx = buildContext(db, { user });
+  return { db, user, ctx };
+}
+
+const SKILL = { name: "fact-check", description: "核对数字", body: "1. 找数字\n2. 核对", frontmatter: {}, source: "zip" };
+
+/* ---------------------------------------------- A1 不再有手写编辑 */
+
+test("A1 skills page has no markdown editor and no edit entry", () => {
+  const { db, ctx } = fixture();
+  saveSkill(db, { ...SKILL, agents: [], enabled: false });
+  const html = skillsPage(ctx, {});
+
+  assert.doesNotMatch(html, /name="markdown"/, "没有 SKILL.md 全文输入框");
+  assert.doesNotMatch(html, /<textarea/, "页面不含任何文本框");
+  assert.doesNotMatch(html, /\?edit=/, "没有编辑态链接");
+  assert.match(html, /\?view=/, "改为只读查看入口");
+  db.close();
+});
+
+/* ---------------------------------------------- A2 空状态 */
+
+test("A2 empty state is compact and offers one upload entry", () => {
+  const { db, ctx } = fixture();
+  const html = skillsPage(ctx, {});
+
+  assert.match(html, /还没有技能/, "有明确空状态");
+  assert.match(html, /上传技能/, "有上传入口");
+  // 不再有那个占半屏的空表单
+  assert.doesNotMatch(html, /rows="16"/, "没有 16 行的空文本框");
+  assert.doesNotMatch(html, /新建技能/, "没有常驻的新建表单");
+  db.close();
+});
+
+/* ---------------------------------------------- A3/A9 上传区与弹窗 */
+
+test("A3/A9 upload lives in a modal with a dropzone, not a bare file input", () => {
+  const { db, ctx } = fixture();
+  const html = skillsPage(ctx, {});
+
+  assert.match(html, /data-dropzone/, "有拖拽区");
+  assert.match(html, /data-dropzone-input/, "文件输入被包裹在拖拽区里");
+  assert.match(html, /点击选择或把 zip 拖到这里/, "有引导文案");
+  assert.match(html, /modal-skill-upload/, "上传在弹窗内");
+  assert.match(html, /data-upload-submit[^>]*disabled/, "未选文件时导入不可用");
+  assert.match(html, /enctype="multipart\/form-data"/, "表单支持文件上传");
+  // 原生控件被视觉隐藏（class 由 CSS 负责裁剪），并且不是页面主体
+  assert.match(html, /class="dropzone-input"/, "原生输入有专门的隐藏类");
+  db.close();
+});
+
+test("A8 package notes are collapsible, not always visible", () => {
+  const { db, ctx } = fixture();
+  const html = skillsPage(ctx, {});
+  const details = /<details class="upload-hint">/.exec(html);
+  assert.ok(details, "说明放在 details 里（默认折叠）");
+  assert.doesNotMatch(details[0] + html.slice(details.index, details.index + 20), /<details[^>]*open/, "默认不展开");
+  assert.match(html, /拒绝路径穿越/, "安全限制仍可见（展开后）");
+  db.close();
+});
+
+/* ---------------------------------------------- A4/A6 选中与生效 */
+
+test("A4 selection state is driven by the dropzone script contract", async () => {
+  const { readFileSync } = await import("node:fs");
+  const layout = readFileSync("src/admin/layout.mjs", "utf8");
+  assert.match(layout, /input\.addEventListener\("change", reflect\)/, "选中文件后更新显示");
+  assert.match(layout, /submit\.disabled = false/, "选中后启用导入");
+  assert.match(layout, /dataTransfer/, "支持拖拽");
+  assert.match(layout, /不自动提交|drop[\s\S]{0,200}reflect\(\)/, "拖入只选中不提交");
+});
+
+test("A6 a skill only reaches the agents it is bound to", () => {
+  const { db } = fixture();
+  // 索引只含「已启用」的技能，所以绑定后还要启用才算真正生效。
+  const skillId = saveSkill(db, { ...SKILL, agents: ["writer"], enabled: false });
+  assert.equal(skillIndexFor(db, "writer").length, 0, "停用时即使绑定了也不生效");
+
+  setSkillEnabled(db, skillId, true);
+  assert.equal(skillIndexFor(db, "writer").length, 1, "启用且在绑定范围内才生效");
+  assert.equal(skillIndexFor(db, "channel").length, 0, "未绑定的 agent 看不到");
+
+  // 解绑后立刻消失
+  setSkillAgents(db, skillId, []);
+  assert.equal(skillIndexFor(db, "writer").length, 0, "解绑后不再出现");
+  db.close();
+});
+
+/* ---------------------------------------------- A7 只读详情 */
+
+test("A7 detail view is read-only but allows rebinding agents", () => {
+  const { db, ctx } = fixture();
+  const skillId = saveSkill(db, { ...SKILL, agents: [], enabled: false });
+  const skill = getSkill(db, skillId);
+  const html = skillsPage(ctx, { detail: skill });
+
+  assert.match(html, /skill-readonly/, "正文以只读块呈现");
+  assert.match(html, /1\. 找数字/, "正文内容可见");
+  assert.doesNotMatch(html, /<textarea/, "不可在页面里改内容");
+  assert.doesNotMatch(html, /name="markdown"/, "没有 markdown 提交入口");
+  // 绑定关系可以单独调整——否则导入的技能永远无法生效
+  assert.match(html, /data-skill-agents/, "有绑定 agent 的表单");
+  assert.match(html, /\/agents"/, "提交到绑定路由");
+  assert.match(html, /保存范围/, "有保存按钮");
+  db.close();
+});
+
+test("A7 detail lists attachments when present", () => {
+  const { db, ctx } = fixture();
+  const skillId = saveSkill(db, { ...SKILL, agents: [] });
+  db.prepare("INSERT INTO skill_files(id,skill_id,path,content,size,created_at) VALUES(?,?,?,?,?,?)")
+    .run("f1", skillId, "references/notes.md", "内容", 6, new Date().toISOString());
+  const html = skillsPage(ctx, { detail: getSkill(db, skillId) });
+  assert.match(html, /references\/notes\.md/, "附属文件可见");
+  assert.match(html, /附属文件 1 个/, "有文件计数");
+  db.close();
+});
+
+/* ---------------------------------------------- A6 启停与删除入口 */
+
+test("A6 list offers enable/disable and delete, with delete confirmation", () => {
+  const { db, ctx } = fixture();
+  saveSkill(db, { ...SKILL, agents: ["writer"], enabled: true });
+  const html = skillsPage(ctx, {});
+
+  assert.match(html, /\/toggle/, "有启停入口");
+  assert.match(html, /\/delete/, "有删除入口");
+  assert.match(html, /confirm\(/, "删除有二次确认");
+  assert.match(html, /查看/, "有查看入口");
+  db.close();
+});
+
+test("list shows bound agents and enabled state", () => {
+  const { db, ctx } = fixture();
+  saveSkill(db, { ...SKILL, agents: ["writer", "channel"], enabled: true });
+  saveSkill(db, { ...SKILL, name: "other", description: "另一个", agents: [], enabled: false });
+  const html = skillsPage(ctx, {});
+  assert.match(html, /启用/, "显示启用状态");
+  assert.match(html, /停用/, "显示停用状态");
+  assert.match(html, /未指定 agent/, "未绑定时有明确标注");
+  db.close();
+});
+
+/* ---------------------------------------------- 服务端不再接受手写创建 */
+
+test("server has no route that accepts markdown for skills", async () => {
+  const { readFileSync } = await import("node:fs");
+  const server = readFileSync("src/server.mjs", "utf8");
+  // 只允许 zip 导入创建；不应再有读取 input.markdown 的路径
+  // 只断言「不再读取 markdown 输入」：input 变量本身仍用于启停与绑定
+  assert.doesNotMatch(server, /input\.markdown/, "不再接受 markdown 提交");
+  assert.match(server, /\/admin\/skills\/import/, "保留 zip 导入");
+  assert.match(server, /\/agents\$\//, "保留只读页的绑定路由");
+});
