@@ -695,17 +695,33 @@ async function runWriterAgent({ db, runId, channel, items, recorder, parentTrace
       ].join("\n"),
     },
     ]);
-    // prompt() 的返回值在不同运行时里可能是消息对象、也可能是 undefined；
-    // 统一以事件流里捕获到的最后一段文本为准。
-    const text = readLastText();
-    const parsed = parseWriterJson(text);
-    if (!parsed) {
-      // 诊断信息要能定位问题：是结尾被截断、还是结构本身不合法。
-      const head = text.slice(0, 80).replace(/\s+/g, " ");
-      const tail = text.slice(-80).replace(/\s+/g, " ");
-      const balanced = (text.match(/\{/g) || []).length === (text.match(/\}/g) || []).length;
-      throw new Error(`写作 agent 没有返回可解析的 JSON（${text.length} 字符，括号${balanced ? "配对" : "不配对"}；头「${head}」尾「${tail}」）`);
+
+    // 解析 + 结构校验，不合格就带着具体问题重试一次。
+    // 只重试一次：连续两次说明是提示词层面的问题，继续试只是烧时间。
+    let parsed = null;
+    let failure = "";
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const text = readLastText();
+      const candidate = parseWriterJson(text);
+      if (!candidate) {
+        const head = text.slice(0, 80).replace(/\s+/g, " ");
+        const tail = text.slice(-80).replace(/\s+/g, " ");
+        failure = `没有返回可解析的 JSON（${text.length} 字符；头「${head}」尾「${tail}」）`;
+      } else {
+        // 标题段必须只含标题。模型常把标题和正文塞进同一段，
+        // 靠渲染器猜边界会把正文前几句当标题——只能让它重写。
+        const defects = findBodyStructureDefects(candidate.body);
+        if (!defects.length) { parsed = candidate; break; }
+        failure = defects.slice(0, 3).join("；");
+      }
+      if (attempt === 0) {
+        recorder.startStep({ traceId, kind: "turn", title: "按结构反馈重写" });
+        await agent.prompt([
+          { role: "user", content: `上一次输出不合格：${failure}。\n请重写，并严格遵守：每个小标题必须**单独占一个段落对象**，形如 {"segments":[{"type":"text","text":"## 一句话结论"}]}，正文另起一个段落对象。只输出 JSON。` },
+        ]);
+      }
     }
+    if (!parsed) throw new Error(`写作 agent 两次输出都不合格：${failure}`);
 
     const body = normalizeBody(parsed.body, items);
     const rawTitle = String(parsed.title || "").trim();
@@ -726,6 +742,36 @@ async function runWriterAgent({ db, runId, channel, items, recorder, parentTrace
 
 /** 写作 agent 期望的 JSON 形状，集中一处便于提示词与解析保持一致。 */
 const WRITER_JSON_SHAPE = '{"title":"本期标题","summary":"一到两句本期描述","body":{"paragraphs":[{"segments":[{"type":"text","text":"正文…"},{"type":"link","text":"原文","url":"素材里的 url"}]}]}}';
+
+/**
+ * 检查正文结构缺陷。返回问题描述数组，空数组表示合格。
+ *
+ * 只查一类问题——**标题段里混入了正文**：小标题可能短（一句结论），
+ * 一旦超过这个长度或包含句号，就说明模型把小标题和正文写在了同一段。
+ */
+export function findBodyStructureDefects(body) {
+  const problems = [];
+  const paragraphs = body?.paragraphs || [];
+  if (!Array.isArray(paragraphs) || !paragraphs.length) return ["正文为空"];
+
+  let headingCount = 0;
+  for (const [index, paragraph] of paragraphs.entries()) {
+    const text = (paragraph.segments || []).map(segment => segment.text || "").join("");
+    if (!/^\s*#{1,6}\s/.test(text)) continue;
+    headingCount += 1;
+
+    const headingText = text.replace(/^\s*#{1,6}\s+/, "").trim();
+    // 小标题是一句结论：超过 60 字、或含句末标点后还有内容，都算混入了正文
+    const sentenceBreaks = (headingText.match(/[。！？!?]/g) || []).length;
+    if (headingText.length > 60) {
+      problems.push(`第 ${index + 1} 段的标题过长（${headingText.length} 字），像把正文也写进了标题`);
+    } else if (sentenceBreaks >= 2) {
+      problems.push(`第 ${index + 1} 段的标题含多句话，正文应另起段落`);
+    }
+  }
+  if (!headingCount) problems.push("正文没有任何小标题");
+  return problems;
+}
 
 /**
  * 从模型输出里抽出 JSON。
