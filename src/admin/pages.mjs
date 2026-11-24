@@ -1,3 +1,4 @@
+import MarkdownIt from "markdown-it";
 import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtTime, shortId, initials, dataTable, modal, modalButton } from "./layout.mjs";
 import { CONNECTOR_KINDS, connectorChannels } from "../connector-catalog.mjs";
 import { CHANNEL_KINDS, CHANNEL_KIND_LABEL } from "../domain.mjs";
@@ -1211,46 +1212,44 @@ export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
 /**
  * 渲染日报正文。
  *
- * body 是「段落 → 行内片段」的结构，这里只负责转成可读的 HTML：
- * 文字转义后输出，链接加 target=_blank。不做 Markdown 解析——
- * 模型给什么结构就渲染什么，避免格式漂移导致破版。
- */
-/**
- * 渲染日报正文。
+ * 用完整 Markdown 渲染器而不是手写的两种语法：
+ * 正文里可能出现标题、列表、粗体、行内代码、引用、链接等，
+ * 手写实现只能覆盖其中一两种，其余会露出字面记号。
  *
- * body 的段落里可以带 Markdown 行内语法——小标题就是 `## 标题` 这种写法，
- * 它本来就是正文的一部分，不需要单独的字段。这里只处理最常用的两种：
- *   - 段落整体以 `#`~`######` 开头 → 渲染成对应层级的标题
- *   - 行内 `**粗体**` → `<strong>`
- * 其余字符一律转义，不做完整 Markdown 解析（避免引入渲染器与 XSS 面）。
+ * 安全：`html: false` 禁止内联 HTML——正文里出现 `<script>` 这类内容只作为文本转义输出。
+ * 这既保留完整 Markdown 能力，又不给注入留口子。
  */
+const markdown = new MarkdownIt({
+  html: false,      // 不允许内联 HTML
+  linkify: true,    // 裸 URL 自动成链
+  breaks: true,     // 单个换行即换行（模型输出常这样）
+  typographer: false,
+});
+
+/** link 片段里的 url 必须是 http(s)，避免 javascript: 之类的协议。 */
+function safeUrl(url) {
+  const value = String(url || "").trim();
+  return /^https?:\/\//i.test(value) ? value : null;
+}
+
 export function renderBody(body) {
   if (!body || !Array.isArray(body.paragraphs)) return "";
 
-  const inline = text => esc(text || "")
-    // 转义之后再做粗体，只处理 **…**，且不跨越标签
-    .replace(/\*\*([^*<>]+)\*\*/g, "<strong>$1</strong>");
-
-  return body.paragraphs.map(paragraph => {
+  // 先把结构化段落还原成 Markdown 文本：link 片段渲染成 [text](url)，
+  // 免得它被 Markdown 当成纯文本而丢掉链接。
+  const source = body.paragraphs.map(paragraph => {
     const segments = paragraph.segments || [];
-    const plain = segments.map(segment => segment.text || "").join("");
-
-    // 整段就是一个 Markdown 标题
-    const heading = /^\s*(#{1,6})\s+(.+?)\s*$/.exec(plain);
-    if (heading) {
-      // 限制在 h2–h4：页面已有 h1，正文小标题不该抢占顶层
-      const level = Math.min(6, Math.max(2, heading[1].length));
-      return `<h${level}>${inline(heading[2])}</h${level}>`;
-    }
-
-    const inner = segments.map(segment => {
-      if (segment.type === "link" && segment.url) {
-        return `<a href="${esc(segment.url)}" target="_blank" rel="noreferrer">${inline(segment.text || segment.url)}</a>`;
+    return segments.map(segment => {
+      if (segment.type === "link") {
+        const url = safeUrl(segment.url);
+        const label = String(segment.text || segment.url || "").replace(/[[\]]/g, "");
+        return url ? `[${label}](${url})` : label;
       }
-      return inline(segment.text || "");
+      return segment.text || "";
     }).join("");
-    return inner ? `<p>${inner}</p>` : "";
-  }).join("");
+  }).join("\n\n");
+
+  return markdown.render(source);
 }
 
 export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { openDatabase } from "../src/db.mjs";
 import { createUser } from "../src/domain.mjs";
 import { saveSkill, getSkill, listSkills, setSkillAgents, setSkillEnabled, skillIndexFor } from "../src/skills.mjs";
-import { buildContext, skillsPage } from "../src/admin/pages.mjs";
+import { buildContext, skillsPage, renderBody } from "../src/admin/pages.mjs";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "spuo-"));
@@ -198,4 +198,60 @@ test("rows container can shrink so long descriptions do not push actions out", a
   assert.match(css, /\.rows > \.row\{min-width:0\}/, "行可收缩");
   assert.match(css, /\.row \.t\{[^}]*overflow:hidden/, "文本区裁剪溢出");
   assert.match(css, /\.row \.row-actions\{flex:none/, "操作区不参与压缩");
+});
+
+/* ---------------------------- body 用完整 Markdown 渲染 */
+
+test("body renders full markdown: headings, lists, bold, code, quotes", () => {
+  const { db, ctx } = fixture();
+  const html = renderBody({
+    paragraphs: [
+      { segments: [{ type: "text", text: "## 小标题一" }] },
+      { segments: [{ type: "text", text: "正文含 **粗体** 与 `行内代码`" }] },
+      { segments: [{ type: "text", text: "- 列表一\n- 列表二\n\n1. 有序一\n2. 有序二" }] },
+      { segments: [{ type: "text", text: "> 引用一段" }] },
+      { segments: [{ type: "text", text: "```js\nconst a = 1;\n```" }] },
+    ],
+  });
+  assert.match(html, /<h2>小标题一<\/h2>/, "标题");
+  assert.match(html, /<strong>粗体<\/strong>/, "粗体");
+  assert.match(html, /<code>行内代码<\/code>/, "行内代码");
+  assert.match(html, /<ul>[\s\S]*<li>列表一<\/li>/, "无序列表");
+  assert.match(html, /<ol>[\s\S]*<li>有序一<\/li>/, "有序列表");
+  assert.match(html, /<blockquote>/, "引用");
+  assert.match(html, /<pre><code/, "代码块");
+  db.close();
+});
+
+test("markdown renderer escapes inline html and blocks unsafe urls", () => {
+  const html = renderBody({
+    paragraphs: [
+      { segments: [{ type: "text", text: "<script>alert(1)</script>" }] },
+      { segments: [{ type: "link", text: "坏链接", url: "javascript:alert(1)" }] },
+      { segments: [{ type: "text", text: "<img src=x onerror=alert(1)>" }] },
+    ],
+  });
+  assert.doesNotMatch(html, /<script>/, "内联 script 不能执行");
+  assert.match(html, /&lt;script&gt;/, "按文本转义输出");
+  assert.doesNotMatch(html, /javascript:/, "危险协议不出现在输出里");
+  // onerror 以转义文本形式存在是正常的；关键是它没有成为真实标签属性
+  assert.doesNotMatch(html, /<img[^>]*onerror/, "不能生成带事件属性的 img 标签");
+  assert.match(html, /&lt;img/, "按文本转义输出");
+});
+
+test("structured link segments survive markdown rendering", () => {
+  const html = renderBody({
+    paragraphs: [{ segments: [
+      { type: "text", text: "参考 " },
+      { type: "link", text: "原文", url: "https://e.test/a" },
+      { type: "text", text: " 的说明" },
+    ] }],
+  });
+  assert.match(html, /<a href="https:\/\/e\.test\/a">原文<\/a>/, "link 片段渲染为链接而非纯文本");
+});
+
+test("empty or missing body renders nothing", () => {
+  assert.equal(renderBody(null), "");
+  assert.equal(renderBody({}), "");
+  assert.equal(renderBody({ paragraphs: [] }), "");
 });
