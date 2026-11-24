@@ -9,6 +9,7 @@ import { syncConnectors } from "./connector-catalog.mjs";
 import { AGENT_ROLES, setAgentPrompt } from "./agent-config.mjs";
 import { parseAndValidateSkill, saveSkill, getSkill, setSkillEnabled, setSkillAgents, deleteSkill } from "./skills.mjs";
 import { extractSkillsFromZip } from "./skill-package.mjs";
+import { materializeSkillFiles, removeSkillDir } from "./skill-exec.mjs";
 import { traceById } from "./trace.mjs";
 import {
   buildContext,
@@ -395,6 +396,8 @@ async function adminPost(req, res, path, query) {
           db.prepare("INSERT INTO skill_files(id,skill_id,path,content,size,created_at) VALUES(?,?,?,?,?,?)")
             .run(crypto.randomUUID(), skillId, file.path, file.content, file.size, now());
         }
+        // 脚本要能真的跑，文件必须落到磁盘：数据库里的文本没法执行。
+        materializeSkillFiles(skill.name, skill.files);
         imported += 1;
       }
       audit(user.id, "skill.import", "skill", null, { imported, rejected: rejected.length });
@@ -614,6 +617,7 @@ async function adminPost(req, res, path, query) {
     const skill = getSkill(db, skillDelete[1]);
     if (!skill) return backWith(res, "/admin/skills", "error", "技能不存在");
     deleteSkill(db, skill.id);
+    removeSkillDir(skill.name);
     audit(user.id, "skill.delete", "skill", skill.id, { name: skill.name });
     return backWith(res, "/admin/skills", "ok", `已删除技能「${skill.name}」及其附属文件`);
   }

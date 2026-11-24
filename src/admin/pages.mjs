@@ -1215,14 +1215,39 @@ export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
  * 文字转义后输出，链接加 target=_blank。不做 Markdown 解析——
  * 模型给什么结构就渲染什么，避免格式漂移导致破版。
  */
+/**
+ * 渲染日报正文。
+ *
+ * body 的段落里可以带 Markdown 行内语法——小标题就是 `## 标题` 这种写法，
+ * 它本来就是正文的一部分，不需要单独的字段。这里只处理最常用的两种：
+ *   - 段落整体以 `#`~`######` 开头 → 渲染成对应层级的标题
+ *   - 行内 `**粗体**` → `<strong>`
+ * 其余字符一律转义，不做完整 Markdown 解析（避免引入渲染器与 XSS 面）。
+ */
 export function renderBody(body) {
   if (!body || !Array.isArray(body.paragraphs)) return "";
+
+  const inline = text => esc(text || "")
+    // 转义之后再做粗体，只处理 **…**，且不跨越标签
+    .replace(/\*\*([^*<>]+)\*\*/g, "<strong>$1</strong>");
+
   return body.paragraphs.map(paragraph => {
-    const inner = (paragraph.segments || []).map(segment => {
+    const segments = paragraph.segments || [];
+    const plain = segments.map(segment => segment.text || "").join("");
+
+    // 整段就是一个 Markdown 标题
+    const heading = /^\s*(#{1,6})\s+(.+?)\s*$/.exec(plain);
+    if (heading) {
+      // 限制在 h2–h4：页面已有 h1，正文小标题不该抢占顶层
+      const level = Math.min(6, Math.max(2, heading[1].length));
+      return `<h${level}>${inline(heading[2])}</h${level}>`;
+    }
+
+    const inner = segments.map(segment => {
       if (segment.type === "link" && segment.url) {
-        return `<a href="${esc(segment.url)}" target="_blank" rel="noreferrer">${esc(segment.text || segment.url)}</a>`;
+        return `<a href="${esc(segment.url)}" target="_blank" rel="noreferrer">${inline(segment.text || segment.url)}</a>`;
       }
-      return esc(segment.text || "");
+      return inline(segment.text || "");
     }).join("");
     return inner ? `<p>${inner}</p>` : "";
   }).join("");

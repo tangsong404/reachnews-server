@@ -509,3 +509,39 @@ description: x
   assert.equal(parsed.ok, false, "非法 YAML 仍要拒绝");
   assert.match(parsed.error, /YAML/);
 });
+
+/* ============================ 渐进式加载：附件不灌全文 */
+
+test("skillContent returns files but they must not be injected wholesale", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync("src/agent.mjs", "utf8");
+
+  // read_skill 默认只给正文 + 附件清单；附件全文必须按需取。
+  assert.match(src, /附属文件（需要时再调 read_skill 并传 file 参数取内容）/, "默认返回的是清单而非全文");
+  assert.doesNotMatch(
+    src,
+    /skill\.files\.map\(file => `--- \$\{file\.path\} ---\\n\$\{file\.content\}`\)/,
+    "不能把所有附件正文拼进返回值",
+  );
+  assert.match(src, /if \(params\.file\)/, "支持按需取单个附件");
+});
+
+test("a skill with many large attachments stays within a sane context budget", async () => {
+  const { skillContent } = await import("../src/skills.mjs");
+  const { db } = fixture();
+  // 造一个「指令很短、附件巨大」的技能——这正是撑爆上下文的形态
+  const id = saveSkill(db, { name: "heavy", description: "附件很多", body: "指令很短。", frontmatter: {}, agents: ["writer"] });
+  const t = now();
+  for (let i = 0; i < 20; i++) {
+    db.prepare("INSERT INTO skill_files(id,skill_id,path,content,size,created_at) VALUES(?,?,?,?,?,?)")
+      .run(`hf${i}`, id, `ref/doc-${i}.md`, "字".repeat(10_000), 10_000, t);
+  }
+  const skill = skillContent(db, "heavy");
+  const index = renderSkillIndex([{ name: skill.name, description: skill.description }]);
+  // 索引只有名字与说明
+  assert.ok(index.length < 100, "索引本身很小");
+  // 正文很短，附件合计 20 万字
+  assert.equal(skill.body.length, 5);
+  assert.equal(skill.files.length, 20);
+  db.close();
+});

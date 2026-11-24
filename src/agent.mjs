@@ -2,6 +2,7 @@ import { Type } from "typebox";
 import { normalizeBody, bodyItemIds } from "./brief-body.mjs";
 import { getAgentPrompt, renderPromptTemplate } from "./agent-config.mjs";
 import { renderSkillIndex, skillIndexFor, skillContent } from "./skills.mjs";
+import { runSkillCommand } from "./skill-exec.mjs";
 
 let piCore = null;
 let piAi = null;
@@ -36,8 +37,8 @@ function buildModel() {
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128000,
-    // 写作 agent 要一次性吐出 20 条素材的完整 JSON，4096 会被硬截断成不可解析的输出。
-    maxTokens: 16000,
+    // 输出上限交给模型自己决定（不设硬顶），避免长正文/长 JSON 被截断成不可解析的部分输出。
+    // 若 provider 强制要求 max_tokens，由它自己兜底；这里不主动设限。
   };
 }
 
@@ -190,6 +191,110 @@ function buildUserPrompt(channel, connectors) {
     "",
     "先为每个连接器各派一次 dispatch_collector，拿回素材清单后再调用 publish_brief。",
   ].join("\n");
+}
+
+/**
+ * read_skill 工具：按名字取出某个技能的正文与附属文件。
+ *
+ * 主 agent 与写作 agent 共用同一份实现——之前只有主 agent 有这个工具，
+ * 写作 agent 的技能清单因此无法取正文，技能等于失效。
+ */
+function makeReadSkillTool({ db, recorder, traceId }) {
+  return {
+    name: "read_skill",
+    label: "读取技能正文",
+    description: "取出某个技能的正文与附件清单。给了 file 参数则只返回该附件的内容。技能清单里只有名称与说明，决定使用时要先取正文。",
+    parameters: Type.Object({
+      name: Type.String({ description: "技能名称（清单里的 name）" }),
+      file: Type.Optional(Type.String({ description: "只取某个附属文件的内容，例如 references/criteria.md" })),
+    }),
+    execute: async (toolCallId, params) => {
+      const stepId = recorder.startStep({ traceId, kind: "tool", title: `读取技能：${params.name}${params.file ? `/${params.file}` : ""}` });
+      const startedAt = new Date().toISOString();
+      const startedMs = Date.now();
+      const skill = skillContent(db, params.name);
+      if (!skill) {
+        recorder.recordToolCall({
+          stepId, traceId, toolName: "read_skill", args: { name: params.name },
+          resultText: "技能不存在或已停用", isError: true, startedAt, durationMs: Date.now() - startedMs,
+        });
+        recorder.finishStep(stepId, { status: "failed", detail: { name: params.name } });
+        return { content: [{ type: "text", text: `没有可用技能：${params.name}` }], details: { found: false } };
+      }
+      // 附件默认只列清单，不灌全文：
+      // 有个技能带了 20 个附件、合计 20 万字（约 28 万 token），一次性返回直接撑爆上下文，
+      // 后面真正的写作就没有空间了。需要哪个附件再调 read_skill 并传 file 参数。
+      const fileList = skill.files.length
+        ? `\n\n附属文件（需要时再调 read_skill 并传 file 参数取内容）：\n${skill.files.map(file => `- ${file.path}（${file.content.length} 字）`).join("\n")}`
+        : "";
+      recorder.recordToolCall({
+        stepId, traceId, toolName: "read_skill", args: { name: params.name },
+        resultText: `已返回正文 ${skill.body.length} 字${skill.files.length ? `，附属文件 ${skill.files.length} 个` : ""}`,
+        isError: false, startedAt, durationMs: Date.now() - startedMs,
+      });
+      recorder.finishStep(stepId, { status: "succeeded", detail: { name: params.name } });
+
+      // 指定了文件就只返回该文件，避免把整个附件包塞进上下文
+      if (params.file) {
+        const wanted = skill.files.find(file => file.path === params.file);
+        if (!wanted) {
+          return {
+            content: [{ type: "text", text: `技能 ${params.name} 没有附件 ${params.file}。可用附件：\n${skill.files.map(f => `- ${f.path}`).join("\n")}` }],
+            details: { found: false },
+          };
+        }
+        return { content: [{ type: "text", text: wanted.content }], details: { found: true, file: wanted.path } };
+      }
+
+      return {
+        content: [{ type: "text", text: `${skill.body}${fileList}` }],
+        details: { found: true, files: skill.files.length },
+      };
+    },
+  };
+}
+
+/**
+ * run_skill_script 工具：在技能自己的目录里执行一条只读命令。
+ *
+ * 技能可以带 `scripts/`（比如检测脚本）。没有这个工具，技能里写的
+ * 「先跑 detect.py」这类步骤就是死条款——模型只能干看着。
+ *
+ * 限制在 skill-exec 里：白名单命令、拒绝写入/删除/联网/提权、固定工作目录、超时。
+ */
+function makeRunSkillScriptTool({ recorder, traceId }) {
+  return {
+    name: "run_skill_script",
+    label: "执行技能脚本",
+    description: [
+      "在某个技能的目录里执行一条只读命令，用于跑该技能自带的脚本（如 python3 scripts/detect.py）。",
+      "只支持只读类命令；不允许写入、删除、联网、提权或安装依赖。工作目录固定为技能目录，超时 60 秒。",
+    ].join(""),
+    parameters: Type.Object({
+      skill: Type.String({ description: "技能名称（清单里的 name）" }),
+      command: Type.String({ description: "要执行的命令，例如 python3" }),
+      args: Type.Optional(Type.Array(Type.String(), { description: '命令参数，例如 ["scripts/detect.py", "."]' })),
+    }),
+    execute: async (toolCallId, params) => {
+      const stepId = recorder.startStep({ traceId, kind: "tool", title: `执行脚本：${params.command} ${(params.args || []).join(" ")}`.slice(0, 80) });
+      const startedAt = new Date().toISOString();
+      const startedMs = Date.now();
+      const result = await runSkillCommand(params.skill, params.command, params.args || []);
+      const resultText = result.ok
+        ? (result.stdout || "(无输出)").slice(0, 4000)
+        : (result.error || result.stderr || `退出码 ${result.code}`).slice(0, 2000);
+      recorder.recordToolCall({
+        stepId, traceId, toolName: "run_skill_script",
+        args: { skill: params.skill, command: params.command, args: params.args || [] },
+        resultText, isError: !result.ok, startedAt, durationMs: Date.now() - startedMs,
+      });
+      recorder.finishStep(stepId, { status: result.ok ? "succeeded" : "failed", detail: { code: result.code } });
+      return {
+        content: [{ type: "text", text: result.ok ? result.stdout || "(无输出)" : `执行失败：${result.error || result.stderr}` }],
+        details: { ok: result.ok, code: result.code, truncated: result.truncated },
+      };
+    },
+  };
 }
 
 function buildChannelTools({ db, runId, channel, connectors, items, recorder, mainTraceId, collected, signal }) {
@@ -349,40 +454,8 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
         };
       },
     },
-    {
-      name: "read_skill",
-      label: "读取技能正文",
-      description: "取出某个技能的完整步骤。技能清单里只有名称与说明；决定使用某个技能时，先用这个工具取正文再照做。",
-      parameters: Type.Object({ name: Type.String({ description: "技能名称（清单里的 name）" }) }),
-      execute: async (toolCallId, params) => {
-        const stepId = recorder.startStep({ traceId: mainTraceId, kind: "tool", title: `读取技能：${params.name}` });
-        const startedAt = new Date().toISOString();
-        const startedMs = Date.now();
-        const skill = skillContent(db, params.name);
-        if (!skill) {
-          recorder.recordToolCall({
-            stepId, traceId: mainTraceId, toolName: "read_skill", args: { name: params.name },
-            resultText: "技能不存在或已停用", isError: true, startedAt, durationMs: Date.now() - startedMs,
-          });
-          recorder.finishStep(stepId, { status: "failed", detail: { name: params.name } });
-          return { content: [{ type: "text", text: `没有可用技能：${params.name}` }], details: { found: false } };
-        }
-        // 附属文件一并给出，方便照着 references/ 里的资料做；scripts/ 只作为文本，永不执行。
-        const fileList = skill.files.length
-          ? `\n\n附属文件：\n${skill.files.map(file => `--- ${file.path} ---\n${file.content}`).join("\n\n")}`
-          : "";
-        recorder.recordToolCall({
-          stepId, traceId: mainTraceId, toolName: "read_skill", args: { name: params.name },
-          resultText: `已返回正文 ${skill.body.length} 字${skill.files.length ? `，附属文件 ${skill.files.length} 个` : ""}`,
-          isError: false, startedAt, durationMs: Date.now() - startedMs,
-        });
-        recorder.finishStep(stepId, { status: "succeeded", detail: { name: params.name } });
-        return {
-          content: [{ type: "text", text: `${skill.body}${fileList}` }],
-          details: { found: true, files: skill.files.length },
-        };
-      },
-    },
+    makeReadSkillTool({ db, recorder, traceId: mainTraceId }),
+    makeRunSkillScriptTool({ recorder, traceId: mainTraceId }),
     {
       name: "dispatch_writer",
       label: "派发写作 agent",
@@ -593,13 +666,15 @@ async function runWriterAgent({ db, runId, channel, items, recorder, parentTrace
     })),
   };
 
+  // 写作 agent 也要能取技能正文，否则技能清单只是摆设。
+  const writerTools = [makeReadSkillTool({ db, recorder, traceId }), makeRunSkillScriptTool({ recorder, traceId })];
   const agent = new piCore.Agent({
     streamFn,
     initialState: {
       model,
       systemPrompt: [base, skillText ? `\n${skillText}` : ""].filter(Boolean).join("\n"),
       messages: [],
-      tools: [],
+      tools: writerTools,
     },
     sessionId: `${runId}:writer:${traceId}`,
   });
