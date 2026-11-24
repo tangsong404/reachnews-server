@@ -43,13 +43,18 @@
 - **WHEN** 工具调用的参数或结果很长，且在窄屏打开运行轨迹
 - **THEN** 默认显示摘要并提供展开方式，页面不产生横向溢出
 
-## Requirement: complete-admin-modules
+## Requirement: complete-admin-modules 后台模块完整
 
-后台必须展示并提供操作入口给用户、Channel/Follow、预设、Connector、模型 Provider、并发设置、运行监控、审计和 Pending Change；Provider 的敏感配置只能展示配置状态或掩码。
+后台必须展示并提供操作入口给用户、Channel/Follow、频道公开与订阅、Connector、模型 Provider、并发设置、运行监控、审计和 Pending Change；Provider 的敏感配置只能展示配置状态或掩码。
 
 ### Scenario: 敏感配置脱敏
 - **WHEN** 管理员打开 Provider 模块
 - **THEN** 页面和管理 API 不输出 API key、token、secret 或密码原文
+
+### Scenario: 订阅可见
+- **WHEN** 管理员打开某个频道的详情
+- **THEN** 能看到该频道的公开状态与当前订阅人数，并能进一步查看订阅者列表
+
 
 ## Requirement: agent-run-trace
 
@@ -141,9 +146,9 @@
 - **THEN** 既有的登录、频道、日报、运行、连接器、用户、审计等页面与操作入口全部保留，信息不因换肤而丢失或隐藏
 
 
-## Requirement: connector-instance-catalog
+## Requirement: connector-instance-catalog 连接器实例目录
 
-连接器实例由代码注册表声明，必须覆盖 RSS、Hacker News、GitHub 三类，且提供足够多的真实可用来源供预设频道使用。后台仍只能启用或禁用。
+连接器实例由代码注册表声明，必须覆盖 RSS、Hacker News、GitHub 三类，且提供足够多的真实可用来源供公开频道使用。后台仍只能启用或禁用。
 
 ### Scenario: 实例数量与类型
 - **WHEN** 管理员打开连接器模块
@@ -158,12 +163,13 @@
 - **WHEN** 频道启用上述任一连接器并触发运行
 - **THEN** 该连接器的地址可被实际抓取并产出素材；不可用的来源不得写入代码清单
 
-## Requirement: add-forms-as-modals
+
+## Requirement: add-forms-as-modals 添加表单使用模态框
 
 添加类操作使用模态框承载表单，页面上只保留触发按钮，避免常驻表单挤占列表空间。
 
 ### Scenario: 默认收起
-- **WHEN** 管理员打开频道、Provider、预设或用户页面
+- **WHEN** 管理员打开频道、Provider 或用户页面
 - **THEN** 页面只显示数据列表与「添加/新建」按钮，表单默认不可见
 
 ### Scenario: 打开与关闭
@@ -180,22 +186,23 @@
 - **THEN** 面板接近全宽、内容可滚动，页面与面板均不产生横向溢出
 
 
-## Requirement: page-layout-fill
+## Requirement: page-layout-fill 页面布局铺满内容区
 
 后台每个页面的布局必须跟随其内容：没有真实右侧内容时使用单列并铺满内容区，存在副栏内容时才使用双列。不得因残留栅格留下大面积空白。
 
 ### Scenario: 内容铺满
-- **WHEN** 在 1440px 宽度打开概览、频道、日报、运行、连接器、模型、用户、预设、待确认、审计、设置任一页面
+- **WHEN** 在 1440px 宽度打开概览、频道、日报、运行、连接器、模型、用户、待确认、审计、设置任一页面
 - **THEN** 页面主要内容（最宽卡片或表格）占内容区宽度的 90% 以上，右侧不出现整列空白
 - 验收：A21
 
 ### Scenario: 双列只在有内容时使用
-- **WHEN** 页面确实存在副栏内容（如概览的快捷入口与状态分布、频道页的可用连接器）
+- **WHEN** 页面确实存在副栏内容（如概览的快捷入口与状态分布）
 - **THEN** 使用双列并明确左右职责；否则使用单列，不保留空列
 
 ### Scenario: 表格页铺满
-- **WHEN** 打开以表格为主体的页面（用户、预设、审计、运行、连接器）
+- **WHEN** 打开以表格为主体的页面（用户、审计、运行、连接器）
 - **THEN** 表格容器占满内容宽度，长文本列自适应分配空间
+
 
 ## Requirement: density-and-text-fit
 
@@ -259,30 +266,13 @@
 - **THEN** 侧栏只有两个分组：数据（频道、日报、运行记录、用户）与配置（模型、连接器、设置）；总览作为首页入口不在分组内
 - 验收：A25
 
-## Requirement: presets-as-channel-kind
-
-预设是频道的类型之一，不再作为独立页面存在。
-
-### Scenario: 频道类型筛选
-- **WHEN** 管理员打开频道页
-- **THEN** 可按类型筛选（全部 / 用户频道 / 用户跟踪 / 预设），每行显示其类型
-- 验收：A26
-
-### Scenario: 从预设实例化
-- **WHEN** 在类型为预设的频道上执行「创建副本」
-- **THEN** 复制其提示词、口吻、时间表与连接器，生成一个类型为用户频道的新频道，原预设不变
-
-### Scenario: 预设页已移除
-- **WHEN** 访问旧的 /admin/presets
-- **THEN** 不再渲染独立预设管理页（重定向到频道页或返回 404），导航中也没有预设入口
-
-## Requirement: unified-channel-editor
+## Requirement: unified-channel-editor 统一的频道编辑器
 
 频道的新建与编辑使用同一个弹窗表单，字段完整一致。
 
 ### Scenario: 字段一致
 - **WHEN** 分别打开新建频道与编辑某个频道
-- **THEN** 两者是同一个表单，包含名称、类型、归属用户、提示词、口吻、连接器、采集时间七个字段
+- **THEN** 两者是同一个表单，包含名称、类型、归属用户、提示词、口吻、连接器、采集时间与公开状态八个字段
 - 验收：A27
 
 ### Scenario: 连接器下拉多选
@@ -339,7 +329,7 @@
 - **THEN** 两者都被拒绝（401 / 重定向登录），互不通用
 
 
-## Requirement: mobile-api-completeness
+## Requirement: mobile-api-completeness 手机端 API 完整性
 
 手机端 API 必须与管理员页看到的数据一致，不得返回指向已删除频道的内容，也不得让客户端依赖 N 次 fan-out。
 
@@ -348,9 +338,9 @@
 - **THEN** 该频道的日报与频道变更都不出现
 - 验收：A32
 
-### Scenario: 预设不调度但可作模板
-- **WHEN** 用户打开新建频道
-- **THEN** 可列出所有预设模板作为起点并实例化为自己的频道；预设本身不产生任何日报，也不能被 PATCH 或触发运行
+### Scenario: 订阅频道共用日报端点
+- **WHEN** 客户端读取订阅频道的日报
+- **THEN** `/briefs`、`/channels/:id/briefs`、`/briefs/:id` 与 `/cursor` 都与自建频道走同一批端点并返回同一份服务端产出的日报
 - 验收：A33
 
 ### Scenario: 日报与运行端点对已删频道 404
@@ -443,9 +433,9 @@
 - **THEN** 显示的是当前配置的时区，不是硬编码文本
 
 
-## Requirement: channel-crud-on-mobile
+## Requirement: channel-crud-on-mobile 手机端频道增删改
 
-手机端必须能独立创建频道并管理其连接器，不依赖预设，也不需要用 UUID 展示连接器。
+手机端必须能独立创建频道并管理其连接器，不需要任何模板或订阅关系，也不需要用 UUID 展示连接器。
 
 ### Scenario: 频道带连接器名称
 - **WHEN** 客户端读取任意 channel DTO
@@ -457,14 +447,15 @@
 - **THEN** 整体替换生效；数组为空表示不启用任何连接器；含不可用 id 时返回 `400 invalid_connector` 且不修改
 - 验收：A46
 
-### Scenario: 无预设也能建频道
+### Scenario: 不依赖模板建频道
 - **WHEN** 客户端 `POST /api/v1/channels` 提交名称、提示词与连接器
-- **THEN** 创建成功并返回完整 DTO，`kind` 为 `channel`；缺必填项或连接器非法时 400；用户不能自建 `preset`
+- **THEN** 创建成功并返回完整 DTO，`kind` 为 `channel`；缺必填项或连接器非法时 400；客户端不能借此把频道设为公开
 - 验收：A47
 
 ### Scenario: 时间表结构
 - **WHEN** 客户端提交 `schedule`
 - **THEN** 结构为 `{ day: ["HH:MM", ...] }`，每天可含多个时刻，非法值被拒绝
+
 
 ## Requirement: mobile-channel-delete-and-settings
 
@@ -498,3 +489,79 @@
 ### Scenario: 一期真实发布
 - **WHEN** 使用生产配置触发验收 Channel 的 Run
 - **THEN** Run 为 published，Brief 可通过 Bearer API 读取，其 sections 的 itemIds 均可读取 Item 原文，管理员页可见同一 Channel/Run
+
+## Requirement: channel-publication-and-subscriptions 频道公开与订阅
+
+订阅是「用户 × 频道」上的一种关系，不是一种频道类型。管理员先把频道公开；公开频道由服务端统一调度、产出一期日报，所有订阅者读同一份。订阅者相对该频道只是订阅者：除自己的颜色外，提示词、口吻、时间表、连接器与推送时间全部由创建者与管理员决定。订阅者可以 fork 成自己的一份，fork 后原订阅自动取消；也可以随时取消订阅。
+
+向普通用户开放「公开自己的频道」本期不做，只有管理员能切换公开状态。
+
+### Scenario: 管理员公开频道
+- **WHEN** 管理员在频道页把某个频道设为公开或取消公开
+- **THEN** 公开状态持久化，只有公开频道出现在可订阅列表中，私有频道对非创建者不可见
+- 验收：A10
+
+### Scenario: 订阅幂等
+- **WHEN** 用户对同一已公开频道重复发起订阅
+- **THEN** 返回现有订阅而不是创建第二条记录；订阅项带用户自选颜色
+- 验收：A11
+
+### Scenario: 订阅者只能改颜色
+- **WHEN** 订阅者提交除颜色以外的字段（提示词、口吻、时间表、连接器）修改订阅
+- **THEN** 这些字段被拒绝或忽略，订阅项只有颜色发生变化
+- 验收：A12
+
+### Scenario: 一份日报发给所有订阅者
+- **WHEN** 一个有多名订阅者的公开频道按时间表到点
+- **THEN** 服务端只产生一期运行与一份日报，全部订阅者读到同一份，订阅人数不增加运行次数
+- 验收：A13
+
+### Scenario: 取消订阅立即不可见
+- **WHEN** 用户取消对某频道的订阅
+- **THEN** 该频道立即从列表、详情、日报与 cursor 中消失，频道本身及其已发布日报不被删除
+- 验收：A14
+
+### Scenario: fork 后自动取消订阅
+- **WHEN** 订阅者把订阅频道 fork 成自己的频道
+- **THEN** 复制提示词、口吻、时间表与连接器生成自建频道，原频道不变，同时原订阅被自动取消
+- 验收：A15
+
+### Scenario: 订阅者不能写频道
+- **WHEN** 订阅者尝试 `PATCH` 订阅频道、触发其运行或删除它
+- **THEN** 请求返回 403 或 409 且不产生任何变更
+- 验收：A54
+
+### Scenario: 发现可订阅频道
+- **WHEN** 客户端请求 `GET /api/v1/channels?discover=1`
+- **THEN** 返回全部已公开频道（含自己创建的），每条带 `subscribed` 布尔与 `subscriptionColor`，未公开频道不出现
+- 验收：A50
+
+### Scenario: 默认列表只含自己的与已订阅的
+- **WHEN** 客户端请求 `GET /api/v1/channels`
+- **THEN** 只返回自己创建或已订阅的频道，订阅频道带订阅关系标识与 `subscriptionColor`，可与自建频道区分
+- 验收：A51
+
+### Scenario: 管理员频道页展示公开与订阅
+- **WHEN** 管理员打开频道页
+- **THEN** 可按「全部 / 已公开 / 私有」筛选，每行显示公开状态与订阅人数，不再有「预设」类型
+- 验收：A26
+
+### Scenario: 集中验证订阅行为
+- **WHEN** 提交本节实现
+- **THEN** 新增的订阅、取消、fork、discover 与迁移测试与既有测试一起通过
+- 验收：A9
+
+## Requirement: subscription-migration 存量预设迁移与旧入口下线
+
+旧的「预设」类型与实例化入口整体下线，改成公开与订阅。迁移只做一次，不猜测归属。
+
+### Scenario: 存量预设迁移
+- **WHEN** 服务启动并执行迁移
+- **THEN** 每个 `kind='preset'` 频道变成普通频道，`published=1`、`enabled=0`，此后任何接口都不再返回 `preset` 这一 kind
+- 验收：A52
+
+### Scenario: 旧入口下线
+- **WHEN** 客户端调用 `GET /api/v1/presets` 或 `POST /api/v1/presets/:id/instantiate`，或管理员打开旧预设页
+- **THEN** 预设接口不再提供（404 或明确下线），频道页的「实例化」按钮移除，旧 `/admin/presets` 继续重定向到频道页
+- 验收：A53
+

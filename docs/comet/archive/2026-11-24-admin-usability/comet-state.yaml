@@ -2,8 +2,8 @@
 schema: comet.native.v4
 name: admin-usability
 language: zh-CN
-phase: build
-status: active
+phase: archive
+status: done
 state_version: 3
 brief: brief.md
 document_constraints_version: 3

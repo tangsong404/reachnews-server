@@ -2,9 +2,9 @@
 schema: comet.native.v4
 name: agent-skills-trace-ui
 language: zh-CN
-phase: build
-status: active
-state_version: 5
+phase: archive
+status: done
+state_version: 8
 brief: brief.md
 document_constraints_version: 3
 spec_changes:

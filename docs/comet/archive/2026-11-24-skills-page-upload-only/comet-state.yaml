@@ -2,9 +2,9 @@
 schema: comet.native.v4
 name: skills-page-upload-only
 language: zh-CN
-phase: build
-status: active
-state_version: 3
+phase: archive
+status: done
+state_version: 6
 brief: brief.md
 document_constraints_version: 3
 spec_changes:
