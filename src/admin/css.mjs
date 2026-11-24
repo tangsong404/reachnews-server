@@ -284,11 +284,62 @@ textarea.inp{min-height:80px;resize:vertical}
 .brief-summary{margin:0 0 18px;padding:12px 14px;border-left:3px solid var(--indigo);background:var(--indigo-soft);border-radius:0 var(--radius-control) var(--radius-control) 0;font-size:13.5px;line-height:1.7;color:var(--ink-2)}
 
 /* 日报正文：成稿要读得舒服，行宽与行距按长文排版，不按表格密度。 */
-.brief-body{max-width:72ch}
-.brief-body p{margin:0 0 14px;font-size:14px;line-height:1.75;color:var(--ink-2)}
+/* 日报正文：完整 Markdown 渲染后的排版。
+   全局 reset 把 h1-h4 的 margin 清零了，这里必须逐个补回间距，
+   否则小标题会紧贴下一段，整篇糊成一片。 */
+.brief-body{max-width:72ch;font-size:14px;line-height:1.75;color:var(--ink-2)}
+.brief-body > :first-child{margin-top:0}
+.brief-body p{margin:0 0 14px}
 .brief-body p:last-child{margin-bottom:0}
+
+/* 小标题：与上文拉开、与自己的正文贴近 */
+.brief-body h1,.brief-body h2,.brief-body h3,.brief-body h4,.brief-body h5,.brief-body h6{
+  color:var(--ink);font-weight:600;line-height:1.45;letter-spacing:-0.01em}
+.brief-body h1{font-size:19px;margin:26px 0 10px}
+.brief-body h2{font-size:17px;margin:26px 0 10px}
+.brief-body h3{font-size:15.5px;margin:22px 0 8px}
+.brief-body h4,.brief-body h5,.brief-body h6{font-size:14px;margin:18px 0 8px}
+.brief-body h1:first-child,.brief-body h2:first-child,.brief-body h3:first-child{margin-top:0}
+/* 标题后面紧跟的段落不要额外上边距，但要有行距 */
+.brief-body h1 + p,.brief-body h2 + p,.brief-body h3 + p,
+.brief-body h4 + p,.brief-body h5 + p,.brief-body h6 + p{margin-top:0}
+
 .brief-body a{color:var(--indigo);text-decoration:underline;text-underline-offset:2px;text-decoration-thickness:1px}
 .brief-body a:hover{color:var(--indigo-dark)}
+
+/* 列表 */
+.brief-body ul,.brief-body ol{margin:0 0 14px;padding-left:22px}
+.brief-body li{margin:0 0 6px}
+.brief-body li:last-child{margin-bottom:0}
+.brief-body ul ul,.brief-body ol ol,.brief-body ul ol,.brief-body ol ul{margin:6px 0 0}
+.brief-body ul{list-style:disc}
+.brief-body ol{list-style:decimal}
+
+/* 引用 */
+.brief-body blockquote{margin:0 0 14px;padding:2px 0 2px 14px;border-left:3px solid var(--line-2);color:var(--muted)}
+.brief-body blockquote p{margin:0 0 8px}
+.brief-body blockquote p:last-child{margin-bottom:0}
+
+/* 行内代码与代码块 */
+.brief-body code{font-family:var(--mono);font-size:12.5px;background:var(--mist);border:1px solid var(--line);
+  border-radius:4px;padding:1px 5px;color:var(--ink)}
+.brief-body pre{margin:0 0 14px;padding:12px 14px;background:var(--mist);border:1px solid var(--line);
+  border-radius:var(--radius-control);overflow-x:auto}
+.brief-body pre code{background:none;border:0;padding:0;font-size:12px;line-height:1.6;white-space:pre}
+
+/* 分隔线与表格 */
+.brief-body hr{margin:22px 0;border:0;border-top:1px solid var(--line-2)}
+.brief-body table{margin:0 0 14px;border-collapse:collapse;width:100%;font-size:13px}
+.brief-body th,.brief-body td{border:1px solid var(--line-2);padding:6px 10px;text-align:left;vertical-align:top}
+.brief-body th{background:var(--mist);font-weight:600;color:var(--ink)}
+
+/* 强调 */
+.brief-body strong{font-weight:600;color:var(--ink)}
+.brief-body em{font-style:italic}
+.brief-body del{color:var(--muted-2)}
+
+/* 图片不撑破容器 */
+.brief-body img{max-width:100%;height:auto;border-radius:var(--radius-control)}
 
 /* Agent 轨迹 */
 .agent{border:1px solid var(--line-2);border-radius:var(--radius-card);margin-bottom:16px;overflow:hidden;background:var(--card)}

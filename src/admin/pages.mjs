@@ -1226,6 +1226,48 @@ const markdown = new MarkdownIt({
   typographer: false,
 });
 
+/**
+ * 拆分「标题与正文粘在同一段」的情况。
+ *
+ * 模型经常输出 `## 结论句。正文接着写……` —— 标题与正文之间没有换行。
+ * Markdown 要求标题独占一行，否则整段退化成普通文字、`##` 原样露出。
+ *
+ * 只在**确实粘连**时动手：若 `##` 之后第一个句子（以句末标点结尾）之后还有内容，
+ * 就把第一句当标题、其余当正文。整段只有一句话时视为纯标题，不做拆分。
+ */
+export function splitGluedHeading(text) {
+  const value = String(text || "");
+  const m = /^\s*(#{1,6})(\s+)([\s\S]*)$/.exec(value);
+  if (!m) return value;
+  const [, hashes, space, rest] = m;
+
+  // 已有换行说明模型自己分好了，不要碰
+  if (rest.includes("\n")) return value;
+
+  // 优先用第一个句末标点作为标题边界；标题通常是一句结论。
+  // 中文标题有时以数字或英文结尾、后面直接接正文（如「…10GB三条消息指向…」），
+  // 没有标点也没有空格，这种情况需要一个兜底：按长度上限切。
+  const sentenceEnd = /[。！？!?]/.exec(rest);
+  let cut = sentenceEnd ? sentenceEnd.index + 1 : -1;
+
+  if (cut === -1) {
+    // 没有任何句末标点：若整段很长，取前 40 字作为标题边界（尽量落在词边界）
+    if (rest.length <= 60) return value;
+    cut = 40;
+    const spaceAfter = rest.indexOf(" ", 20);
+    if (spaceAfter > 0 && spaceAfter < 50) cut = spaceAfter;
+  }
+
+  const heading = rest.slice(0, cut).trim();
+  const body = rest.slice(cut).trim();
+  if (!body) return value;
+
+  // 标题过长时多半是判断错了，保持原样交给上层渲染
+  if (heading.length > 60) return value;
+
+  return `${hashes}${space}${heading}\n\n${body}`;
+}
+
 /** link 片段里的 url 必须是 http(s)，避免 javascript: 之类的协议。 */
 function safeUrl(url) {
   const value = String(url || "").trim();
@@ -1247,7 +1289,12 @@ export function renderBody(body) {
       }
       return segment.text || "";
     }).join("");
-  }).join("\n\n");
+  })
+    // 模型常把标题和正文写在同一段里（`## 结论正文……`，中间不换行）。
+    // Markdown 要求标题独占一行，否则整段会当作普通文字、`##` 原样露出。
+    // 这里在「行首的 ## 标题」之后补一个空行，把这处粘连拆开。
+    .map(text => splitGluedHeading(text))
+    .join("\n\n");
 
   return markdown.render(source);
 }

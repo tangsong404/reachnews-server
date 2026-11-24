@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { openDatabase } from "../src/db.mjs";
 import { createUser } from "../src/domain.mjs";
 import { saveSkill, getSkill, listSkills, setSkillAgents, setSkillEnabled, skillIndexFor } from "../src/skills.mjs";
-import { buildContext, skillsPage, renderBody } from "../src/admin/pages.mjs";
+import { buildContext, skillsPage, renderBody, splitGluedHeading } from "../src/admin/pages.mjs";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "spuo-"));
@@ -254,4 +254,28 @@ test("empty or missing body renders nothing", () => {
   assert.equal(renderBody(null), "");
   assert.equal(renderBody({}), "");
   assert.equal(renderBody({ paragraphs: [] }), "");
+});
+
+/* ---------------------------- 标题与正文粘连 */
+
+test("glued heading and body are split so the heading still renders", () => {
+  // 真实出现过：## 标题句。正文接着写在同一个段落里
+  const glued = "## 权重放开、架构换血、27B 压进 10GB。三条消息指向同一股力。Cloudflare 更新了。";
+  const out = splitGluedHeading(glued);
+  assert.match(out, /^## [^\n]+\n\n/, "标题后应有空行");
+  const html = renderBody({ paragraphs: [{ segments: [{ type: "text", text: glued }] }] });
+  assert.match(html, /<h2>/, "应渲染出标题");
+  assert.doesNotMatch(html, />## /, "不应露出字面 ##");
+});
+
+test("already-correct headings and heading-less paragraphs are untouched", () => {
+  assert.equal(splitGluedHeading("## 正常标题\n\n正文。"), "## 正常标题\n\n正文。", "已分好的不碰");
+  assert.equal(splitGluedHeading("普通段落没有井号。"), "普通段落没有井号。", "无标题的不碰");
+  assert.equal(splitGluedHeading("## 只有标题没有正文"), "## 只有标题没有正文", "纯标题不拆");
+});
+
+test("long glued block with no punctuation gets a fallback split", () => {
+  const long = "## " + "很长的标题文字".repeat(10) + " 正文跟在这里";
+  const out = splitGluedHeading(long);
+  assert.ok(out.includes("\n\n"), "长块应被拆开，避免整段被当成一个标题");
 });
