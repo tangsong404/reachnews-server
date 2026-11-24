@@ -242,13 +242,18 @@ textarea.inp{min-height:80px;resize:vertical}
 .kv dt{color:var(--muted);font-size:12px}
 .kv dd{margin:0;min-width:0;color:var(--ink-2)}
 .kv dd.mono{overflow-wrap:anywhere}
-.rows{display:grid}
+/* grid 项默认 min-width:auto，会被长文本撑开；这里强制可收缩，否则操作按钮被挤出可视区 */
+.rows{display:grid;grid-template-columns:minmax(0,1fr)}
+.rows > .row{min-width:0}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line);min-height:44px}
 .row:last-child{border-bottom:0}
 .row:hover{background:var(--mist)}
-.row .t{min-width:0;flex:1}
+.row .t{min-width:0;flex:1 1 auto;overflow:hidden}
 .row .t b{display:block;font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.row .t small{display:block;font-size:11px;color:var(--muted-2);margin-top:1px}
+.row .t small{display:block;font-size:11px;color:var(--muted-2);margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .t .cell-link{display:block;font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 行内操作区不参与压缩：否则长描述会把按钮挤出可视区 */
+.row .row-actions{flex:none;display:flex;align-items:center;gap:6px;flex-wrap:nowrap}
 .searchbar{display:flex;gap:8px;align-items:center;margin-bottom:16px;flex-wrap:wrap}
 .searchbar .inp{max-width:280px}
 .pager{display:flex;justify-content:space-between;align-items:center;padding:12px 20px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}

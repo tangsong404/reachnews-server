@@ -791,10 +791,12 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
       </div>
     </section>` : "";
 
+  const needsAttention = rows.some(skill => !skill.agents.length || !skill.enabled);
+
   const listRows = rows.length
     ? `<div class="rows">${rows.map(skill => `<div class="row">
         <div class="t">
-          <b class="truncate" title="${esc(skill.name)}">${esc(skill.name)}</b>
+          <a class="cell-link truncate" href="/admin/skills?view=${esc(skill.id)}" title="${esc(skill.name)}">${esc(skill.name)}</a>
           <small class="truncate" title="${esc(skill.description)}">${esc(skill.description)}</small>
         </div>
         <div class="row-actions">
@@ -802,7 +804,7 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
             ? skill.agents.map(a => `<span class="pill">${esc(agentLabel[a] || a)}</span>`).join("")
             : `<span class="badge neutral">未指定 agent</span>`}
           ${skill.enabled ? `<span class="badge ok">启用</span>` : `<span class="badge neutral">停用</span>`}
-          <a class="btn sm quiet" href="/admin/skills?view=${esc(skill.id)}">查看</a>
+          <a class="btn sm" href="/admin/skills?view=${esc(skill.id)}">查看详情</a>
           <form method="post" action="/admin/skills/${esc(skill.id)}/toggle" style="display:inline">
             <button class="btn sm quiet">${skill.enabled ? "停用" : "启用"}</button>
           </form>
@@ -820,6 +822,10 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
   const body = `
     ${flashes(ok, bad)}
     ${detailPanel}
+    ${needsAttention ? `<div class="note" style="margin-bottom:12px">
+      有 ${rows.filter(r => !r.agents.length || !r.enabled).length} 个技能还没有生效：
+      点技能名进入详情，指定生效到哪个 agent 并启用后，它才会进入对应 agent 的上下文。
+    </div>` : ""}
     <section class="card">
       <div class="card-head">
         <h2>技能</h2>

@@ -166,3 +166,36 @@ test("server has no route that accepts markdown for skills", async () => {
   assert.match(server, /\/admin\/skills\/import/, "保留 zip 导入");
   assert.match(server, /\/agents\$\//, "保留只读页的绑定路由");
 });
+
+/* ---------------------------- 技能详情入口与列表可收缩性 */
+
+test("skill name links to detail and a labeled detail button exists", () => {
+  const { db, ctx } = fixture();
+  saveSkill(db, { ...SKILL, agents: [], enabled: false });
+  const html = skillsPage(ctx, {});
+
+  // 名字本身可点进详情——比把入口藏在操作区里更容易发现
+  assert.match(html, /<a class="cell-link[^"]*" href="\/admin\/skills\?view=/, "技能名是详情链接");
+  assert.match(html, /查看详情/, "操作区有明确文案的按钮");
+  assert.doesNotMatch(html, />查看<\/a>/, "不再使用容易忽略的「查看」");
+  db.close();
+});
+
+test("skills with no agent or disabled are called out", () => {
+  const { db, ctx } = fixture();
+  saveSkill(db, { ...SKILL, agents: [], enabled: false });
+  const html = skillsPage(ctx, {});
+  assert.match(html, /还没有生效/, "提示技能尚未生效");
+  assert.match(html, /点技能名进入详情/, "提示该走哪个入口");
+  db.close();
+});
+
+test("rows container can shrink so long descriptions do not push actions out", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync("src/admin/css.mjs", "utf8");
+  // grid 项默认 min-width:auto 会被长文本撑开，必须显式约束
+  assert.match(css, /\.rows\{display:grid;grid-template-columns:minmax\(0,1fr\)\}/, "grid 列可收缩");
+  assert.match(css, /\.rows > \.row\{min-width:0\}/, "行可收缩");
+  assert.match(css, /\.row \.t\{[^}]*overflow:hidden/, "文本区裁剪溢出");
+  assert.match(css, /\.row \.row-actions\{flex:none/, "操作区不参与压缩");
+});
