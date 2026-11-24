@@ -427,3 +427,85 @@ test("unparseable writer output returns null instead of throwing", async () => {
   assert.equal(parseWriterJson("完全不是 JSON"), null);
   assert.equal(parseWriterJson('{"title": '), null);
 });
+
+/* ============================ frontmatter 是标准 YAML，不能被误判 */
+
+test("block scalars in frontmatter are valid YAML and must be accepted", () => {
+  const literal = `---
+name: block-literal
+description: |
+  第一行说明。
+  第二行说明，可以换行。
+  触发词：日报、速览
+---
+
+正文。
+`;
+  const parsed = parseSkillMarkdown(literal);
+  assert.equal(parsed.ok, true, "字面块标量应能解析");
+  const v = validateSkill(parsed);
+  assert.equal(v.ok, true, "字面块标量应通过校验");
+  assert.match(v.skill.description, /第一行说明/, "块内容被保留");
+  assert.match(v.skill.description, /触发词/, "多行内容完整");
+
+  const folded = literal.replace("description: |", "description: >");
+  const foldedV = validateSkill(parseSkillMarkdown(folded));
+  assert.equal(foldedV.ok, true, "折叠块标量同样合法");
+});
+
+test("chomping indicators and nested structures parse correctly", () => {
+  const text = `---
+name: nested-demo
+description: 简单描述
+license: MIT
+allowed-tools:
+  - read_skill
+  - dispatch_writer
+metadata:
+  owner: team-a
+  level: 2
+compatibility: |
+  需要 Node 26。
+  需要网络。
+---
+
+正文。
+`;
+  const v = validateSkill(parseSkillMarkdown(text));
+  assert.equal(v.ok, true, v.error || "");
+  assert.deepEqual(v.skill.frontmatter["allowed-tools"], ["read_skill", "dispatch_writer"], "列表被解析");
+  assert.equal(v.skill.frontmatter.metadata.owner, "team-a", "嵌套 map 被解析");
+  assert.match(v.skill.frontmatter.compatibility, /Node 26/, "嵌套块标量被解析");
+});
+
+test("a real-world style SKILL.md with multiline description validates", () => {
+  // 这是曾经被误判为「不是合法 YAML」的真实形态
+  const real = `---
+name: daily-brief-writing
+description: |
+  每日盘点写作：从一批候选项中挑出 3–8 条，每条一个小标题加一段正文，
+  整篇另有标题与摘要。触发词：每日日报、日报、速览、daily brief
+---
+
+# 每日盘点写作
+
+一份盘点由整篇标题、整篇摘要和 3–8 个小标题段落组成。
+`;
+  const v = validateSkill(parseSkillMarkdown(real));
+  assert.equal(v.ok, true, v.error || "");
+  assert.equal(v.skill.name, "daily-brief-writing");
+  assert.ok(v.skill.description.length > 30);
+});
+
+test("genuinely invalid YAML is still rejected with a clear reason", () => {
+  const broken = `---
+name: [unclosed
+description: x
+---
+
+正文。
+`;
+  const parsed = parseSkillMarkdown(broken);
+  assert.equal(parsed.ok, false, "非法 YAML 仍要拒绝");
+  assert.match(parsed.error, /YAML/);
+});

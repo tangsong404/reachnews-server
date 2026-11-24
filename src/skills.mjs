@@ -11,6 +11,7 @@
  * `name` 必须 kebab-case、不超过 64 字符。
  */
 
+import YAML from "yaml";
 import { id as makeId, now } from "./db.mjs";
 
 /** 官方 quick_validate.py 允许的全部 frontmatter 字段。 */
@@ -40,7 +41,7 @@ export function parseSkillMarkdown(text) {
   const [, rawYaml, body] = match;
   let frontmatter;
   try {
-    frontmatter = parseSimpleYaml(rawYaml);
+    frontmatter = parseFrontmatterYaml(rawYaml);
   } catch (error) {
     return { ok: false, error: `frontmatter 不是合法的 YAML：${error.message}` };
   }
@@ -56,70 +57,15 @@ export function parseSkillMarkdown(text) {
  * 自己实现而不是引入依赖，是因为 frontmatter 的形状很有限，
  * 而一个完整 YAML 解析器会引入额外体积与「支撑任意 YAML」的假象。
  */
-export function parseSimpleYaml(text) {
-  const out = {};
-  const lines = String(text || "").split(/\r?\n/);
-  let currentKey = null;
-  let currentIndent = 0;
-  let nested = null;
-
-  const parseScalar = (raw) => {
-    const value = raw.trim();
-    if (value === "") return null;
-    if (value === "true") return true;
-    if (value === "false") return false;
-    if (value === "null" || value === "~") return null;
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      return value.slice(1, -1);
-    }
-    if (value.startsWith("[") && value.endsWith("]")) {
-      return value.slice(1, -1).split(",").map(item => parseScalar(item)).filter(item => item !== null);
-    }
-    return value;
-  };
-
-  for (const line of lines) {
-    if (!line.trim() || line.trim().startsWith("#")) continue;
-    const indent = line.length - line.trimStart().length;
-    const stripped = line.trim();
-
-    // 列表项：归属上一个 key
-    if (stripped.startsWith("- ")) {
-      if (!currentKey) throw new Error("列表项缺少所属字段");
-      if (indent > currentIndent && nested) {
-        if (!Array.isArray(nested)) throw new Error(`字段 ${currentKey} 不能同时是列表与映射`);
-        nested.push(parseScalar(stripped.slice(2)));
-      } else {
-        if (!Array.isArray(out[currentKey])) out[currentKey] = [];
-        out[currentKey].push(parseScalar(stripped.slice(2)));
-      }
-      continue;
-    }
-
-    const colon = stripped.indexOf(":");
-    if (colon === -1) throw new Error(`无法解析的行：${stripped}`);
-    const key = stripped.slice(0, colon).trim();
-    const rest = stripped.slice(colon + 1).trim();
-
-    if (indent > currentIndent && currentKey) {
-      // 一层嵌套 map（metadata 用得到）
-      if (Array.isArray(out[currentKey])) continue;
-      if (!out[currentKey] || typeof out[currentKey] !== "object") out[currentKey] = {};
-      if (!nested) nested = out[currentKey];
-      out[currentKey][key] = parseScalar(rest);
-      continue;
-    }
-
-    currentKey = key;
-    currentIndent = indent;
-    nested = null;
-    if (rest === "") {
-      out[key] = null;
-    } else {
-      out[key] = parseScalar(rest);
-    }
-  }
-  return out;
+/**
+ * 解析 frontmatter。
+ *
+ * frontmatter 就是标准 YAML——块标量（`|`/`>`）、嵌套 map、列表、引号与多行字符串
+ * 都是合法写法。这里用 yaml 库解析，不再自己实现：
+ * 手写解析器必然漏掉某些语法分支，会把合法的 SKILL.md 误判成不合法。
+ */
+export function parseFrontmatterYaml(text) {
+  return YAML.parse(String(text ?? ""));
 }
 
 /**
