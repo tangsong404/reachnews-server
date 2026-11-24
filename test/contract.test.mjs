@@ -18,7 +18,10 @@ test.before(async () => {
   const db = openDatabase(dbPath);
   const user = createUser(db, { name: "owner", password: "owner-secret" });
   const other = createUser(db, { name: "other", password: "other-secret" });
-  channelId = createChannel(db, user.id, { name: "AI", prompt: "p", tone: "t", schedule: { mon: ["08:00"] }, connectorIds: [] });
+  // 父频道要挂真实连接器：从日报派生 follow 时会继承它，而空连接器的频道
+  // 在新规则下不允许存在（ADR 0014）。connector id 取自代码清单，与服务启动时同步的一致。
+  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
+  channelId = createChannel(db, user.id, { name: "AI", prompt: "p", tone: "t", schedule: { mon: ["08:00"] }, connectorIds: [CONNECTOR_INSTANCES[0].id] });
   const runId = createRun(db, channelId);
   transitionRun(db, runId, "collecting");
   itemId = addItem(db, { runId, connectorId: "rss", title: "i1", url: "https://e.test/1", content: "raw-1", root });
@@ -74,7 +77,10 @@ test("channel detail exposes prompt, tone, schedule and connectors", async () =>
   assert.equal(body.prompt, "p");
   assert.equal(body.tone, "t");
   assert.deepEqual(body.schedule, { mon: ["08:00"] });
-  assert.deepEqual(body.connectorIds, []);
+  // 频道必须至少挂一个可用连接器（ADR 0014），detail 也要把它展开成 connectors。
+  assert.ok(body.connectorIds.length >= 1, "频道应至少有一个连接器");
+  assert.equal(body.connectors.length, body.connectorIds.length);
+  assert.equal(typeof body.connectors[0].name, "string");
 });
 
 test("brief detail returns structured sections with itemIds", async () => {
@@ -124,13 +130,14 @@ test("run creation, status polling and run history", async () => {
 });
 
 test("patch channel rejects while a run is active and accepts when idle", async () => {
-  const active = await fetch(`${base}/api/v1/channels/${channelId}/run`, { method: "POST", headers: auth() });
-  assert.equal(active.status, 202);
+  // 运行可能在毫秒级结束，因此用「手工插入一条 queued 运行」制造确定的忙碌状态，
+  // 而不是依赖一次真实运行的时序。
+  const probe = openDatabase(dbPath);
+  createRun(probe, channelId);
+  probe.close();
   const busy = await fetch(`${base}/api/v1/channels/${channelId}`, { method: "PATCH", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify({ name: "next" }) });
-  if (busy.status === 409) {
-    const body = await busy.json();
-    assert.equal(body.error.code, "busy");
-  }
+  assert.equal(busy.status, 409, "有未结束运行时必须拒绝修改");
+  assert.equal((await busy.json()).error.code, "busy");
 });
 
 test("follow creation from a brief inherits source configuration", async () => {
@@ -646,17 +653,19 @@ test("A46 connectorIds can be replaced wholesale, invalid ids rejected", async (
   let got = await (await get(`/api/v1/channels/${ch.id}`)).body;
   assert.deepEqual(got.connectorIds, [a, b]);
 
-  // 清空
-  assert.equal((await patch([])).status, 200);
+  // 清空被拒绝：频道必须至少挂一个可用连接器（ADR 0014）
+  const emptied = await patch([]);
+  assert.equal(emptied.status, 400);
+  assert.equal((await emptied.json()).error.code, "connector_required");
   got = await (await get(`/api/v1/channels/${ch.id}`)).body;
-  assert.deepEqual(got.connectorIds, [], "空数组表示不启用任何连接器");
+  assert.deepEqual(got.connectorIds, [a, b], "清空请求不应修改");
 
   // 非法 id 被拒且不改动
   const bad = await patch(["does-not-exist"]);
   assert.equal(bad.status, 400);
   assert.equal((await bad.json()).error.code, "invalid_connector");
   got = await (await get(`/api/v1/channels/${ch.id}`)).body;
-  assert.deepEqual(got.connectorIds, [], "非法请求不应修改");
+  assert.deepEqual(got.connectorIds, [a, b], "非法请求不应修改");
 });
 
 test("A47 mobile can create a channel without any preset", async () => {
@@ -692,7 +701,8 @@ test("A47 mobile can create a channel without any preset", async () => {
   // 试图自建 preset 应被忽略，仍是 channel
   const asPreset = await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ name: "冒充预设", prompt: "p", kind: "preset" }),
+    // 必须带连接器，否则会先被 ADR 0014 的规则挡在 connector_required，测不到 kind。
+    body: JSON.stringify({ name: "冒充预设", prompt: "p", kind: "preset", connectorIds: [CONNECTOR_INSTANCES[0].id] }),
   });
   assert.equal((await asPreset.json()).kind, "channel", "kind 不可被客户端指定");
 
@@ -753,7 +763,8 @@ test("A48b cannot delete another user's channel, nor a busy one", async () => {
   // 自己但有运行在跑
   const mine = await (await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ name: "忙碌频道", prompt: "p" }),
+    // 必须带连接器（ADR 0014），否则这一步就先失败了。
+    body: JSON.stringify({ name: "忙碌频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] }),
   })).json();
   const probe = openDatabase(dbPath);
   createRun(probe, mine.id);
@@ -813,18 +824,22 @@ test("A34 invalid JSON on admin api returns 400", async () => {
 });
 
 test("A113 schedule rejects out-of-range times", async () => {
+  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
+  const connectorIds = [CONNECTOR_INSTANCES[0].id];
   for (const bad of ["25:99", "99:99", "12:75", "08:60", "24:00", "-1:30"]) {
     const res = await fetch(base + "/api/v1/channels", {
       method: "POST", headers: { ...auth(), "content-type": "application/json" },
-      body: JSON.stringify({ name: "越界", prompt: "p", schedule: { mon: [bad] } }),
+      // 带上连接器，否则会先被 ADR 0014 的规则拦成 connector_required，测不到时刻校验。
+      body: JSON.stringify({ name: "越界", prompt: "p", connectorIds, schedule: { mon: [bad] } }),
     });
     assert.equal(res.status, 400, `时刻 ${bad} 应被拒绝，实际 ${res.status}`);
+    assert.equal((await res.json()).error.code, "invalid_input", `时刻 ${bad} 应报 invalid_input`);
   }
   // 合法边界应通过
   for (const good of ["00:00", "23:59", "08:30"]) {
     const res = await fetch(base + "/api/v1/channels", {
       method: "POST", headers: { ...auth(), "content-type": "application/json" },
-      body: JSON.stringify({ name: `边界${good}`, prompt: "p", schedule: { mon: [good] } }),
+      body: JSON.stringify({ name: `边界${good}`, prompt: "p", connectorIds, schedule: { mon: [good] } }),
     });
     assert.equal(res.status, 201, `时刻 ${good} 应被接受`);
   }

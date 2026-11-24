@@ -88,6 +88,9 @@ function migrate(db) {
   if (!briefColumns.has("body_json")) db.exec("ALTER TABLE briefs ADD COLUMN body_json TEXT");
   // 日报自己的描述：由模型按本期内容写一到两句，与 memory_summary（运行记忆）分开。
   if (!briefColumns.has("summary")) db.exec("ALTER TABLE briefs ADD COLUMN summary TEXT");
+  // 日报软删除：deleted_at 非空表示管理员已把它移出列表，记录与素材仍可追溯。
+  // 与频道的软删除同一思路——删的是「可见性」，不是数据。
+  if (!briefColumns.has("deleted_at")) db.exec("ALTER TABLE briefs ADD COLUMN deleted_at TEXT");
   // 索引建在迁移之后：旧库的 channels 还没有 published 列，先建索引会报 no such column。
   db.exec("CREATE INDEX IF NOT EXISTS idx_channels_published ON channels(published, deleted_at)");
   // 存量预设降级为普通频道：已公开但停用，由管理员决定何时启用。

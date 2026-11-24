@@ -14,6 +14,8 @@
   响应 `{ items: [...], nextCursor: string | null }`。`cursor` 是整数偏移，不是 opaque token。
 - 错误：非 2xx 一律 `{ "error": { "code": "...", "message": "..." } }`。
 - 请求体不是合法 JSON → `400 invalid_input`（不是 500）。
+- 与连接器相关的错误码（ADR 0018）：`400 connector_required`（频道没有可用连接器）、
+  `400 invalid_connector`（id 未知或已停用）、管理端 `409 connector_in_use`（停用会让频道失去最后来源）。
 
 ## 鉴权（与上一版完全不同）
 
@@ -299,17 +301,18 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 
 - `{ "sourceBriefId": "brf_…" }` — 从某期日报派生，继承父频道 `prompt`/`tone`/`schedule`/`connectorIds`，
   名称默认 `Follow: <日报标题>`。父日报不存在 → `404`。
-- `{ "prompt": "跟踪这个项目" }` — 手动新建，`schedule` 为空 `{}`（**不会自动调度**），`connectorIds` 为空。
-- 也接受 `connectorIds`（会校验，未知 id → `400 invalid_connector`）。
+- `{ "prompt": "跟踪这个项目" }` — 手动新建，`schedule` 为空 `{}`（**不会自动调度**）。
+- **必须带 `connectorIds`**（ADR 0018）：手动新建时缺省或为空 → `400 connector_required`；
+  从 `sourceBriefId` 派生时若父频道没有可用连接器，同样 `400 connector_required`。
+  未知或已停用的 id → `400 invalid_connector`。
 
 ## 已知缺口（实测确认）
 
 1. **`Ask` 不接 LLM。** 返回固定拼接文本，响应里带 `deterministic: true` 自曝这一点。
    设计里「让 agent 通过连接器补充内容」「调整口吻需确认」都还没有落地链路。
-2. **「至少一个连接器」仍未被强制。** 创建/修改频道都允许 `connectorIds: []`。
-   实测：这样的频道 `enabled: true` 可以正常存在，触发运行会**立刻 `missed`（`no-material`）**，
-   因为 `run-engine` 的 `!connectors.length` 分支直接跳过采集。
-   设计 Q3/Q28 要求的「开启频道至少一个连接器」目前只在运行时退化为 Missed，没有前置校验。
+2. ~~「至少一个连接器」未被强制~~ — **已修复（ADR 0018）**。创建、修改、派生 follow 都要求至少一个
+   可用连接器，空数组或缺席返回 `400 connector_required`；停用连接器时若会让某个频道失去最后一个来源，
+   返回 `409 connector_in_use` 并列出受影响的频道。运行时不再依赖 `missed (no-material)` 兜底。
 3. **未实现的方法返回 `404` 而非 `405`**：实测 `PUT /api/v1/channels` → `404 not_found`。
    客户端无法据此区分「路径写错」与「方法不对」。管理 API 的 connector 端点倒是正确返回 405。
 4. **`regenerate` 不保证复用素材。** 它创建 `trigger: "regenerate"` 的新运行并重新走整条流程；

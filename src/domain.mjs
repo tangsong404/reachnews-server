@@ -276,6 +276,30 @@ export function settleStaleRuns(db, { now_ = Date.now(), timeoutMs = RUN_OVERALL
  *
  * 所有频道级读取路径都复用这一条，避免某个端点忘了过滤、把别人的私有频道漏出去。
  */
+/**
+ * 未删除日报的过滤条件。
+ *
+ * 日报可以被管理员软删除（`deleted_at` 非空）。删除只改变可见性：
+ * 正文、素材引用与运行记录全部保留，便于事后追溯与审计。
+ * 所有「读日报」的查询都应当带上这一段，避免已删除的日报从列表里消失
+ * 却仍然出现在详情、Ask 或手机端接口里。
+ */
+export const VISIBLE_BRIEFS_SQL = `b.deleted_at IS NULL`;
+
+/**
+ * 软删除一条日报。
+ *
+ * 幂等：重复删除不报错，只返回是否真的改变过。
+ */
+export function softDeleteBrief(db, briefId) {
+  const row = db.prepare("SELECT id, deleted_at FROM briefs WHERE id=?").get(briefId);
+  if (!row) return { found: false, changed: false };
+  if (row.deleted_at) return { found: true, changed: false };
+  db.prepare("UPDATE briefs SET deleted_at=? WHERE id=?").run(now(), briefId);
+  event(db, null, "brief.deleted", { briefId });
+  return { found: true, changed: true };
+}
+
 export const VISIBLE_CHANNELS_SQL = `
   c.deleted_at IS NULL
   AND (c.user_id = ? OR (c.published = 1 AND EXISTS (
@@ -291,7 +315,7 @@ export function liveBrief(db, briefId, userId) {
   return db.prepare(`
     SELECT b.* FROM briefs b
     JOIN channels c ON c.id = b.channel_id
-    WHERE b.id = ? AND ${VISIBLE_CHANNELS_SQL}
+    WHERE b.id = ? AND ${VISIBLE_BRIEFS_SQL} AND ${VISIBLE_CHANNELS_SQL}
   `).get(briefId, userId, userId);
 }
 

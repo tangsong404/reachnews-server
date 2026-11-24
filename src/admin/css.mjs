@@ -102,6 +102,10 @@ input,select,textarea{font:inherit;color:inherit}
 .card-body{padding:20px}
 .card-body.tight{padding:0}
 .stack{display:grid;gap:16px}
+/* 凭据行内表单：一个输入 + 保存/清除，避免为每个键放一个常驻大表单 */
+.row-form{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center;margin-top:8px}
+.row-form .inp{min-width:0}
+.stack-sm{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .cols-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:stretch}
 /* cols-2 内卡片内容区撑满，避免一高一矮 */
 .cols-2 > .card{display:flex;flex-direction:column}
@@ -234,6 +238,8 @@ textarea.inp{min-height:80px;resize:vertical}
 .flash.ok{background:var(--positive-soft);border-color:#a7f3d0;color:#047857}
 .flash.bad{background:var(--negative-soft);border-color:#fecaca;color:#b91c1c}
 .note{background:var(--mist);border:1px solid var(--line-2);border-radius:var(--radius-control);padding:10px 12px;font-size:12px;color:var(--muted)}
+/* 警示型说明：失效连接器引用这类「需要用户动手处理」的信息不能和普通灰底提示混在一起 */
+.note.warn{background:var(--warning-soft);border-color:rgba(245,158,11,.35);color:#b45309}
 .note code{font-family:var(--mono);font-size:11.5px;background:#fff;padding:1px 5px;border-radius:4px;border:1px solid var(--line-2)}
 .empty{padding:32px 20px;text-align:center;color:var(--muted);font-size:13px}
 .empty .em{font-size:14px;font-weight:500;color:var(--ink-2);display:block;margin-bottom:4px}

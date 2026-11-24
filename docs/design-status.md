@@ -85,18 +85,19 @@ Ask 是就某一期 Brief 与该期 agent 对话，可通过连接器补充内�
 |---|---|---|
 | 9 | Agent 轨迹在执行时落库，不由事后推断 | [0009](adr/0009-agent-traces-are-recorded-during-execution.md) |
 | 10 | 连接器由代码声明，后台只能启停 | [0010](adr/0010-connectors-are-declared-in-code.md) |
-| 11 | ~~预设是频道的第三种 `kind`~~ → 已被 ADR 0014 取代 | [0011](adr/0011-presets-are-a-channel-kind.md) |
+| 11 | ~~预设是频道的第三种 `kind`~~ → 已被 ADR 0014（订阅关系）取代 | [0011](adr/0011-presets-are-a-channel-kind.md) |
 | 12 | 手机端改为登录换会话，长期 Bearer Token 全部废弃 | [0012](adr/0012-mobile-auth-is-login-not-long-lived-token.md) |
 | 13 | 日报正文按来源连接器分组，模型只写摘要 | [0013](adr/0013-brief-sections-are-grouped-by-connector.md) |
 | 14 | 订阅是关系而非类型：频道公开 + 订阅 + fork | [0014](adr/0014-subscriptions-are-a-relation-not-a-channel-kind.md) |
 | 15 | 日报正文是精写成稿，原始条目单独保全 | [0015](adr/0015-brief-body-is-a-written-piece.md) |
 | 16 | 管理界面输入要可用：闹钟式时间、胶囊连接器、历史可见 | [0016](adr/0016-admin-inputs-should-be-usable.md) |
 | 17 | 标题与描述属于每一期日报，不属于频道 | [0017](adr/0017-brief-owns-its-title-and-summary.md) |
+| 18 | 频道必须至少有一个可用连接器，停用连接器要跨表检查 | [0018](adr/0018-channels-require-a-usable-connector.md) |
 
 ## 与早期设计的偏离（实现后的事实）
 
 - **频道可被手机端创建与软删除**：早期只能由管理员建。现已由 `POST`/`DELETE /api/v1/channels` 提供。
-- **预设彻底移除**：`kind='preset'` 已被 ADR 0014 取消，改为「频道公开 + 订阅」。旧 `/admin/presets` 仍重定向到频道页；
+- **预设彻底移除**：`kind='preset'` 已被 ADR 0014（订阅关系）取消，改为「频道公开 + 订阅」。旧 `/admin/presets` 仍重定向到频道页；
   `/api/v1/presets` 返回 `404 presets_removed`。存量预设频道迁移为「已公开 + 停用」的普通频道。
 - **日报有跨频道端点** `GET /api/v1/briefs`，带 `channelName` / `channelKind`。
 - **时区可配**：由 `admin_settings.timeZone` 驱动，`GET /api/v1/settings` 对外暴露只读值，默认 `Asia/Shanghai`。
@@ -104,7 +105,8 @@ Ask 是就某一期 Brief 与该期 agent 对话，可通过连接器补充内�
 ## 仍未实现（设计已定但代码没有）
 
 - **Ask 不调用 LLM**：返回字符串拼接，响应带 `deterministic: true` 自曝。
-- **「至少一个连接器」未强制**：空连接器频道可启用，运行必然 `missed (no-material)`。设计要求 Q3/Q28 是前置校验。
+- ~~「至少一个连接器」未强制~~ — **已实现（ADR 0018）**：频道创建/修改/派生 follow 均要求至少一个可用连接器，
+  错误码 `connector_required`；停用连接器若会让频道失去最后来源则被拒绝（`connector_in_use`）。
 
 ## 环境事实
 

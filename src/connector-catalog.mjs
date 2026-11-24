@@ -1,118 +1,283 @@
 import { now } from "./db.mjs";
-import { collectHN, collectGitHub, collectRSS } from "./connectors.mjs";
 
 /**
  * 连接器注册表。
  *
  * 连接器的种类与实例都由这里声明，管理员界面只能启用或禁用，
- * 不能新建、删除或修改定义性字段（URL、凭证等）。
+ * 不能新建、删除或修改定义性字段（URL、抓取参数等）。
+ * 唯一的例外是**凭据**：它由管理员在后台填写、加密存库（见 connector-credentials.mjs），
+ * 因为凭据会轮换，写死在代码里意味着每次换 token 都要发版。
  *
- * 新增或删除连接器 = 改这个文件并重启，不与后台表单相关。
+ * 实例清单采用 Horizon 官方示例配置（data/config.example.json）的来源集，
+ * 覆盖 10 个种类、共 17 个实例。新增或删除连接器 = 改这个文件并重启。
  */
+
+/** 凭据字段：声明每个种类可能需要哪些凭据，以及是否必需。 */
+const CREDENTIALS = Object.freeze({
+  github: [{ key: "GITHUB_TOKEN", label: "GitHub Token", required: false, hint: "可选。配置后限额 5000 次/小时；不配置为 60 次/小时" }],
+  twitter: [{ key: "APIFY_TOKEN", label: "Apify Token", required: true, hint: "必填。X/Twitter 抓取经 Apify actor 执行" }],
+  openbb: [
+    { key: "OPENBB_API_KEY", label: "OpenBB API Key", required: true, hint: "必填。OpenBB Platform HTTP 端点的凭据" },
+    { key: "OPENBB_BASE_URL", label: "OpenBB Base URL", required: false, hint: "可选。默认 https://api.openbb.co/v1" },
+  ],
+});
+
 export const CONNECTOR_KINDS = Object.freeze({
   rss: {
     label: "RSS / Atom",
-    description: "按 Feed 地址抓取条目；适用于新闻站、博客、arXiv、hnrss 等任何 RSS/Atom 源。",
+    description: "按 Feed 地址抓取条目；支持 CDATA、content:encoded、Atom rel=alternate，可逐源开启全文提取。",
     defaultUrl: "",
-    configFields: ["url"],
-    collect: collectRSS,
+    requiredConfig: ["url"],
+    configFields: ["url", "category", "contentExtractor"],
+    supportsFullText: true,
+    minIntervalMs: 1_000,
   },
-  hn: {
+  hackernews: {
     label: "Hacker News",
-    description: "抓取 Hacker News 首页条目；未配置地址时使用 hnrss 首页源。",
-    defaultUrl: "https://hnrss.org/frontpage",
-    configFields: ["url"],
-    collect: collectHN,
+    description: "按分数取热门条目，附分数、评论数与前若干条评论；走 hn.algolia.com。",
+    defaultUrl: "https://hn.algolia.com/api/v1/search",
+    requiredConfig: [],
+    configFields: ["fetchTopStories", "minScore", "fetchComments"],
+    supportsFullText: false,
   },
   github: {
     label: "GitHub",
-    description: "抓取某个仓库的发布记录；需要仓库 API 地址。",
-    defaultUrl: "https://api.github.com/repos/nodejs/node/releases",
-    configFields: ["url", "headers"],
-    collect: collectGitHub,
+    description: "用户公开动态（user_events）或仓库 Release（repo_releases）。未配 token 时受 60 次/小时限频。",
+    defaultUrl: "https://api.github.com",
+    requiredConfig: [],
+    configFields: ["type", "username", "owner", "repo", "fetchLimit"],
+    credentials: CREDENTIALS.github,
+    supportsFullText: false,
+  },
+  reddit: {
+    label: "Reddit",
+    description: "Subreddit 帖子或用户动态，可附热门评论；JSON 优先、RSS 兜底。",
+    defaultUrl: "https://www.reddit.com",
+    requiredConfig: [],
+    configFields: ["target", "subreddit", "username", "sort", "timeFilter", "fetchLimit", "minScore", "fetchComments"],
+    supportsFullText: false,
+  },
+  telegram: {
+    label: "Telegram",
+    description: "抓公开频道的网页预览（t.me/s/<channel>）并转纯文本。",
+    defaultUrl: "https://t.me/s",
+    requiredConfig: ["channel"],
+    configFields: ["channel", "fetchLimit"],
+    supportsFullText: false,
+  },
+  twitter: {
+    label: "Twitter / X",
+    description: "经 Apify actor 抓用户推文与关键词搜索，需要 APIFY_TOKEN。",
+    defaultUrl: "https://api.apify.com/v2",
+    requiredConfig: [],
+    configFields: ["users", "keywords", "fetchLimit", "actorId", "fetchReplyText"],
+    credentials: CREDENTIALS.twitter,
+    supportsFullText: false,
+  },
+  openbb: {
+    label: "OpenBB",
+    description: "按观察列表取金融公司新闻，走 OpenBB Platform 的 HTTP 端点（不依赖 Python SDK）。",
+    defaultUrl: "https://api.openbb.co/v1",
+    requiredConfig: ["watchlists"],
+    configFields: ["watchlists"],
+    credentials: CREDENTIALS.openbb,
+    supportsFullText: false,
+  },
+  ossinsight: {
+    label: "OSS Insight",
+    description: "按周期与语言取 star 增速排行；上游自报数据质量不可用时如实报失败。",
+    defaultUrl: "https://api.ossinsight.io/v1/trends/repos",
+    requiredConfig: [],
+    configFields: ["period", "languages", "keywords", "minStars", "maxItems"],
+    supportsFullText: false,
+  },
+  gdelt: {
+    label: "GDELT",
+    description: "按查询词取全球新闻；遵守每 5 秒一次请求的上游限制。",
+    defaultUrl: "https://api.gdeltproject.org/api/v2/doc/doc",
+    requiredConfig: ["query"],
+    configFields: ["query", "mode", "maxRecords", "timespan", "language", "country", "category"],
+    supportsFullText: false,
+  },
+  google_news: {
+    label: "Google News",
+    description: "通过 news.google.com/rss/search 按查询词搜新闻，复用 RSS 解析。",
+    defaultUrl: "https://news.google.com/rss/search",
+    requiredConfig: ["query"],
+    configFields: ["query", "language", "country", "ceid", "maxResults", "category"],
+    supportsFullText: false,
   },
 });
 
 /**
- * 连接器实例清单。
+ * 连接器实例清单（Horizon data/config.example.json 的来源集）。
  *
  * id 是稳定标识：数据库里已有同 id 记录时沿用它，保证频道引用不断。
  * 这里删掉一条定义后，数据库中未被引用的记录会在同步时被标记为已移除。
  */
 export const CONNECTOR_INSTANCES = Object.freeze([
-  // Hacker News 三路：首页做综合、高分降噪、Show 看新项目。
+  // GitHub：用户动态 + 仓库 Release
   {
-    id: "b5abd909-8bad-43e2-bcd3-b9b0a3d9838d",
-    name: "HN 首页",
-    kind: "hn",
-    config: { url: "https://hnrss.org/frontpage" },
-    note: "Hacker News 首页最新条目",
+    id: "gh-torvalds-events",
+    name: "GitHub · torvalds 动态",
+    kind: "github",
+    config: { type: "user_events", username: "torvalds", fetchLimit: 30 },
+    note: "torvalds 的公开动态",
     enabledByDefault: true,
   },
   {
-    id: "c1a7f2d4-3b58-4e6a-9d21-7f0c8b5e4a13",
-    name: "HN 高分",
-    kind: "hn",
-    config: { url: "https://hnrss.org/newest?points=100" },
-    note: "24 小时内 100 分以上的条目，用于降噪",
+    id: "gh-astral-uv-releases",
+    name: "GitHub · astral-sh/uv Release",
+    kind: "github",
+    config: { type: "repo_releases", owner: "astral-sh", repo: "uv", fetchLimit: 20 },
+    note: "uv 的版本发布",
     enabledByDefault: true,
   },
+  // Hacker News
   {
-    id: "e2b8c3a5-1d47-4f9e-8c62-3a5d9e0b7f24",
-    name: "HN Show",
-    kind: "hn",
-    config: { url: "https://hnrss.org/show" },
-    note: "Show HN：新项目与新工具",
+    id: "hn-top",
+    name: "Hacker News",
+    kind: "hackernews",
+    config: { fetchTopStories: 20, minScore: 100, fetchComments: 5 },
+    note: "按分数排序的热门条目，附热门评论",
     enabledByDefault: true,
   },
-  // RSS：论文、工程师社区、个人技术博客、基础设施官方博客。
+  // RSS：AI/工程/金融/硬件
   {
-    id: "a3c9d1e6-7f28-4b53-91ae-5c2d4f8e6b35",
-    name: "arXiv cs.AI",
-    kind: "rss",
-    config: { url: "https://rss.arxiv.org/rss/cs.AI" },
-    note: "AI 方向新论文摘要",
-    enabledByDefault: true,
-  },
-  {
-    id: "f4d2e7b9-9a31-4c68-b5d0-2e7f1a9c8d46",
-    name: "Lobsters",
-    kind: "rss",
-    config: { url: "https://lobste.rs/rss" },
-    note: "偏工程的社区讨论",
-    enabledByDefault: true,
-  },
-  {
-    id: "b5e3f8c0-2c49-4d7a-86f1-9b3e6d0a5c57",
+    id: "rss-simon-willison",
     name: "Simon Willison",
     kind: "rss",
-    config: { url: "https://simonwillison.net/atom/everything/" },
-    note: "AI 与开发实践的个人博客",
+    config: { url: "https://simonwillison.net/atom/everything/", category: "ai-tools" },
+    note: "LLM 工具与实验",
     enabledByDefault: true,
   },
   {
-    id: "d6f4a9d1-4e5b-4f82-97a2-1c5b7e3f0d68",
-    name: "Cloudflare Blog",
+    id: "rss-vllm-blog",
+    name: "vLLM Blog",
     kind: "rss",
-    config: { url: "https://blog.cloudflare.com/rss/" },
-    note: "基础设施、网络与安全动态",
-    enabledByDefault: true,
-  },
-  // GitHub releases：运行时与前端框架的版本发布。
-  {
-    id: "e7a5b0e2-5f6c-4093-a8b3-2d6c8f4a1e79",
-    name: "GitHub · Node.js",
-    kind: "github",
-    config: { url: "https://api.github.com/repos/nodejs/node/releases" },
-    note: "Node.js 版本发布；未配 token 时受 GitHub 限频",
+    config: { url: "https://vllm.ai/blog/rss.xml", category: "llm-inference", contentExtractor: true },
+    note: "推理引擎的更新与实践",
     enabledByDefault: true,
   },
   {
-    id: "f8b6c1f3-6a7d-4104-b9c4-3e7d9a5b2f8a",
-    name: "GitHub · React",
-    kind: "github",
-    config: { url: "https://api.github.com/repos/facebook/react/releases" },
-    note: "React 版本发布；未配 token 时受 GitHub 限频",
+    id: "rss-sean-goedecke",
+    name: "Sean Goedecke",
+    kind: "rss",
+    config: { url: "https://www.seangoedecke.com/rss.xml", category: "software-engineering", contentExtractor: true },
+    note: "软件工程与工程实践",
+    enabledByDefault: true,
+  },
+  {
+    id: "rss-cnbc-finance",
+    name: "CNBC Finance",
+    kind: "rss",
+    config: {
+      url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
+      category: "finance",
+      contentExtractor: true,
+    },
+    note: "金融市场新闻",
+    enabledByDefault: true,
+  },
+  {
+    id: "rss-nvidia-cuda",
+    name: "NVIDIA CUDA Blog",
+    kind: "rss",
+    config: { url: "https://developer.nvidia.com/blog/tag/cuda/feed/", category: "cuda", contentExtractor: true },
+    note: "CUDA 技术博客",
+    enabledByDefault: true,
+  },
+  {
+    id: "rss-lwn-fulltext",
+    name: "LWN.net 订阅全文",
+    kind: "rss",
+    config: { url: "https://lwn.net/headlines/full_text?key=${LWN_API_KEY}", category: "linux" },
+    credentials: [{ key: "LWN_API_KEY", label: "LWN 订阅 Key", required: true, hint: "LWN 全文 feed 需要订阅 key；缺失时该来源报 403" }],
+    note: "需 LWN 订阅 key；缺凭据时如实报失败",
+    enabledByDefault: true,
+  },
+  // Reddit
+  {
+    id: "reddit-machinelearning",
+    name: "Reddit · r/MachineLearning",
+    kind: "reddit",
+    config: { target: "subreddit", subreddit: "MachineLearning", sort: "hot", timeFilter: "day", fetchLimit: 15, minScore: 50, fetchComments: 5 },
+    note: "机器学习研究讨论",
+    enabledByDefault: true,
+  },
+  {
+    id: "reddit-iamthatis",
+    name: "Reddit · 用户 iamthatis",
+    kind: "reddit",
+    config: { target: "user", username: "iamthatis", sort: "new", fetchLimit: 10 },
+    note: "指定用户的提交",
+    enabledByDefault: true,
+  },
+  // Telegram
+  {
+    id: "telegram-zaihuapd",
+    name: "Telegram · zaihuapd",
+    kind: "telegram",
+    config: { channel: "zaihuapd", fetchLimit: 20 },
+    note: "公开频道消息",
+    enabledByDefault: true,
+  },
+  // Twitter / X
+  {
+    id: "twitter-core",
+    name: "Twitter / X",
+    kind: "twitter",
+    config: {
+      users: ["karpathy", "ylecun"],
+      keywords: [],
+      fetchLimit: 10,
+      fetchReplyText: false,
+      maxRepliesPerTweet: 3,
+      maxTweetsToExpand: 10,
+      replyMinLikes: 5,
+      actorId: "altimis~scweet",
+    },
+    note: "需要 APIFY_TOKEN；缺凭据时如实报失败",
+    enabledByDefault: true,
+  },
+  // OpenBB
+  {
+    id: "openbb-megacaps",
+    name: "OpenBB · megacaps",
+    kind: "openbb",
+    config: {
+      watchlists: [
+        { name: "megacaps", enabled: true, provider: "yfinance", fetchLimit: 20, category: "equities", symbols: ["AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA"] },
+      ],
+    },
+    note: "需要 OPENBB_API_KEY",
+    enabledByDefault: true,
+  },
+  // OSS Insight
+  {
+    id: "ossinsight-trending",
+    name: "OSS Insight 趋势仓库",
+    kind: "ossinsight",
+    config: { period: "past_24_hours", languages: ["All", "Python", "TypeScript"], keywords: [], minStars: 10, maxItems: 30 },
+    note: "按 star 增速的热门仓库",
+    enabledByDefault: true,
+  },
+  // GDELT
+  {
+    id: "gdelt-ai",
+    name: "GDELT",
+    kind: "gdelt",
+    config: { query: "artificial intelligence", mode: "ArtList", maxRecords: 75, category: "news" },
+    note: "按查询词搜全球新闻；上游限制每 5 秒一次请求",
+    enabledByDefault: true,
+  },
+  // Google News
+  {
+    id: "google-news-ai",
+    name: "Google News",
+    kind: "google_news",
+    config: { query: "artificial intelligence", language: "en", country: "US", maxResults: 100, category: "news" },
+    note: "按查询词搜新闻",
     enabledByDefault: true,
   },
 ]);
@@ -126,11 +291,28 @@ export function hasConnectorKind(kind) {
 }
 
 /**
+ * 该连接器需要哪些凭据：实例级声明优先，其次看种类级声明。
+ *
+ * 传进来的通常是数据库行（不含代码里的声明字段），所以按 id 回查一次实例声明；
+ * 找不到时才退回种类级声明。这样实例级特例（如 LWN 的订阅 key）不会在界面上失踪。
+ */
+export function connectorCredentials(connector) {
+  const inline = Array.isArray(connector?.credentials) ? connector.credentials : null;
+  if (inline?.length) return inline;
+  const instance = connector?.id ? CONNECTOR_INSTANCES.find(entry => entry.id === connector.id) : null;
+  if (Array.isArray(instance?.credentials) && instance.credentials.length) return instance.credentials;
+  return CONNECTOR_KINDS[connector?.kind]?.credentials || [];
+}
+
+/**
  * 把代码里的实例同步到数据库。
  *
  * - 代码声明的实例：不存在则创建，已存在则更新名称/种类/配置（定义性字段以代码为准）。
  * - 代码已移除的实例：不删除记录，只标记 `removed`，保留频道引用可追溯。
  * - 代码声明的实例重新出现时，清掉 `removed` 标记并恢复为可用。
+ *
+ * 注意：这里**不动 enabled**（已存在的记录）——管理员停用过的连接器
+ * 不该因为一次重启就被悄悄打开。只有新建时才用 enabledByDefault。
  */
 export function syncConnectors(db) {
   const columns = new Set(db.prepare("PRAGMA table_info(connectors)").all().map(column => column.name));

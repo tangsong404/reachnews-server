@@ -1,30 +1,63 @@
-import { addItem } from "./domain.mjs";
+/**
+ * 采集模块的对外兼容层。
+ *
+ * 真正的实现在 `src/collector/` 下（按来源一个适配器 + 共享 HTTP 层 + 结果类型）。
+ * 这里保留既有的 `collect(db, runId, connector, opts)` 出口签名，
+ * 让 run-engine 与采集 agent 不必因为内部重构而改调用方式。
+ *
+ * 语义变化（有意为之）：不再「任一来源抛错就整批失败」。
+ * 现在返回统一结果，失败按来源记在 `failures` 里，健康来源的素材照常落库。
+ */
+import { collectAndStore, collect as collectSource, createResult, resultStatus, describeResult } from "./collector/index.mjs";
+import { credentialsForConnectors } from "./connector-credentials.mjs";
+import { connectorCredentials } from "./connector-catalog.mjs";
 
-function decodeXml(value = "") {
-  return String(value).replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&(amp|lt|gt|quot|apos);/g, (_, name) => ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }[name]));
+/**
+ * 抓取并把条目写进 items 表。
+ *
+ * @returns 新建的 item id 数组（与旧实现的返回值一致）。
+ *          需要失败详情时用 `collectDetailed`。
+ */
+export async function collect(db, runId, connector, { signal, credentials = null, root, ...options } = {}) {
+  const resolved = credentials || resolveCredentials(db, connector);
+  const outcome = await collectAndStore(db, runId, connector, { credentials: resolved, signal, root, ...options });
+  return outcome.ids;
 }
-const text = (value) => decodeXml(value).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-function rawField(block, tag) { return block.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"))?.[1] || ""; }
-export async function collectRSS(db, runId, connector, { fetchImpl = fetch, signal } = {}) {
-  const response = await fetchImpl(connector.config?.url, { signal, headers: connector.config?.headers || {} });
-  if (!response.ok) throw new Error(`RSS ${response.status}`);
-  const xml = await response.text(); const out = [];
-  const blocks = [...xml.matchAll(/<(?:item|entry)\b[^>]*>([\s\S]*?)<\/(?:item|entry)>/gi)];
-  for (const match of blocks) {
-    const block = match[1]; const rawLink = rawField(block, "link");
-    const url = text(rawLink) || block.match(/<link\b[^>]*href=["']([^"']+)["'][^>]*\/?\s*>/i)?.[1] || "";
-    if (!url) continue;
-    const rawTitle = rawField(block, "title"); const rawDescription = rawField(block, "description") || rawField(block, "summary") || rawField(block, "content");
-    const raw = [rawTitle, rawDescription, rawLink].filter(Boolean).join("\n\n");
-    out.push(addItem(db, { runId, connectorId: connector.id, title: text(rawTitle) || url, url, content: raw, metadata: { source: "rss", rawFormat: "xml" } }));
+
+/** 与 `collect` 相同，但返回完整结果（含 failures 与状态）。 */
+export async function collectDetailed(db, runId, connector, { signal, credentials = null, root, ...options } = {}) {
+  const resolved = credentials || resolveCredentials(db, connector);
+  return collectAndStore(db, runId, connector, { credentials: resolved, signal, root, ...options });
+}
+
+/** 只抓不落库：给需要先看内容再决定是否入库的调用方。 */
+export { collectSource, createResult, resultStatus, describeResult };
+
+function resolveCredentials(db, connector) {
+  if (!db) return {};
+  try {
+    return credentialsForConnectors(db, [connector], { declare: connectorCredentials }).get(connector.id) || {};
+  } catch {
+    // 凭据表还没建、或密钥不可用时，按「没有凭据」处理：
+    // 需要凭据的来源会如实报失败，而不是让整轮采集崩掉。
+    return {};
   }
-  return out;
 }
-export async function collectGitHub(db, runId, connector, { fetchImpl = fetch, signal } = {}) {
-  const r = await fetchImpl(connector.config?.url || "https://api.github.com/repos/nodejs/node/releases", { signal, headers: { "user-agent": "reach-news", ...(connector.config?.headers || {}) } });
-  if (!r.ok) throw new Error(`GitHub ${r.status}`);
-  const value = await r.json(); if (!Array.isArray(value)) throw new Error("GitHub response must be an array");
-  return value.slice(0, 20).map(x => addItem(db, { runId, connectorId: connector.id, title: x.name || x.tag_name || x.html_url, url: x.html_url, content: JSON.stringify(x), publishedAt: x.published_at, metadata: { source: "github", rawFormat: "json" } }));
+
+/**
+ * 历史导出名保留。
+ *
+ * 旧代码里有 `collectRSS` / `collectGitHub` / `collectHN` 三个直连函数。
+ * 它们已由适配器取代；保留薄封装只为不破坏外部脚本，内部一律走统一出口。
+ */
+export async function collectRSS(db, runId, connector, opts = {}) {
+  return collect(db, runId, { ...connector, kind: "rss" }, opts);
 }
-export async function collectHN(db, runId, connector, opts = {}) { return collectRSS(db, runId, { ...connector, config: { ...connector.config, url: connector.config?.url || "https://hnrss.org/frontpage" } }, opts); }
-export async function collect(db, runId, connector, opts = {}) { if (connector.kind === "rss") return collectRSS(db, runId, connector, opts); if (connector.kind === "github") return collectGitHub(db, runId, connector, opts); if (connector.kind === "hn") return collectHN(db, runId, connector, opts); return []; }
+
+export async function collectGitHub(db, runId, connector, opts = {}) {
+  return collect(db, runId, { ...connector, kind: "github" }, opts);
+}
+
+export async function collectHN(db, runId, connector, opts = {}) {
+  return collect(db, runId, { ...connector, kind: "hackernews" }, opts);
+}

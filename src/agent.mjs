@@ -543,20 +543,36 @@ async function runCollectorAgent({ db, runId, connector, channel, recorder, chil
         const startedAt = new Date().toISOString();
         const startedMs = Date.now();
         try {
-          const { collect } = await import("./connectors.mjs");
-          const ids = await collect(db, runId, connector, { signal });
+          const { collectDetailed } = await import("./connectors.mjs");
+          const outcome = await collectDetailed(db, runId, connector, { signal });
+          const ids = outcome.ids || [];
           const rows = ids.map(id => db.prepare("SELECT * FROM items WHERE id=?").get(id)).filter(Boolean);
           saved.push(...rows);
+          const failures = Object.values(outcome.failures || {});
+          // 「失败但有条目」与「完全失败」要分开表达：前者素材可用，后者必须让 agent 知道没取到。
+          const failureText = failures.length ? `\n抓取告警（${outcome.status}）：${failures.join("；")}` : "";
           recorder.recordToolCall({
             stepId, traceId: childTraceId, toolName: "fetch_source",
             args: { connectorId: connector.id, note: params.note },
-            resultText: `保存 ${rows.length} 条：${rows.map(row => row.title).slice(0, 10).join("；")}`,
+            resultText: `保存 ${rows.length} 条：${rows.map(row => row.title).slice(0, 10).join("；")}${failureText}`,
             isError: false, startedAt, durationMs: Date.now() - startedMs,
           });
-          recorder.finishStep(stepId, { status: "succeeded", detail: { count: rows.length } });
+          recorder.finishStep(stepId, {
+            status: "succeeded",
+            detail: { count: rows.length, status: outcome.status, failures: outcome.failures || {} },
+          });
+          // 来源失败不再抛给模型：把原因作为工具结果交回去，agent 据此如实回报。
           return {
-            content: [{ type: "text", text: JSON.stringify(rows.map(row => ({ id: row.id, title: row.title }))) }],
-            details: { count: rows.length },
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                status: outcome.status,
+                count: rows.length,
+                items: rows.map(row => ({ id: row.id, title: row.title })),
+                failures: outcome.failures || {},
+              }),
+            }],
+            details: { count: rows.length, status: outcome.status },
           };
         } catch (error) {
           recorder.recordToolCall({

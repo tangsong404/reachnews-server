@@ -1,6 +1,6 @@
 import MarkdownIt from "markdown-it";
 import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtTime, shortId, initials, dataTable, modal, modalButton } from "./layout.mjs";
-import { CONNECTOR_KINDS, connectorChannels } from "../connector-catalog.mjs";
+import { CONNECTOR_KINDS, connectorChannels, connectorCredentials } from "../connector-catalog.mjs";
 import { CHANNEL_KINDS, CHANNEL_KIND_LABEL } from "../domain.mjs";
 import { loadTraces, traceById } from "../trace.mjs";
 import { getAllAgentPrompts, AGENT_ROLES } from "../agent-config.mjs";
@@ -18,7 +18,7 @@ export function buildContext(db, extras = {}) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const counts = {
     channels: get("SELECT count(*) c FROM channels").c,
-    briefs: get("SELECT count(*) c FROM briefs").c,
+    briefs: get("SELECT count(*) c FROM briefs WHERE deleted_at IS NULL").c,
     subscriptions: get("SELECT count(*) c FROM channel_subscriptions").c,
     runs: get("SELECT count(*) c FROM runs").c,
     connectors: get("SELECT count(*) c FROM connectors").c,
@@ -42,13 +42,13 @@ function reopenFrom(ctx) {
 
 export function overviewPage(ctx) {
   const { all, get } = ctx;
-  const published = get("SELECT count(*) c FROM briefs").c;
+  const published = get("SELECT count(*) c FROM briefs WHERE deleted_at IS NULL").c;
   const runs = get("SELECT count(*) c FROM runs").c;
   const failed = get("SELECT count(*) c FROM runs WHERE state IN ('failed','missed')").c;
   const activeChannels = get("SELECT count(*) c FROM channels WHERE enabled=1 AND deleted_at IS NULL").c;
 
   const recentRuns = all(`SELECT r.*, c.name AS channel_name FROM runs r JOIN channels c ON c.id=r.channel_id ORDER BY r.created_at DESC LIMIT 6`);
-  const recentBriefs = all(`SELECT b.*, c.name AS channel_name FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC LIMIT 5`);
+  const recentBriefs = all(`SELECT b.*, c.name AS channel_name FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.deleted_at IS NULL ORDER BY b.created_at DESC LIMIT 5`);
 
   const body = `
     <div class="metrics">
@@ -139,13 +139,17 @@ export function overviewPage(ctx) {
 export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} } = {}) {
   // 筛选改为按公开状态：预设类型已取消，订阅是关系而不是类型。
   const publishedFilter = ["published", "private"].includes(query.published) ? query.published : "";
-  const rows = ctx.all(`SELECT c.*, (SELECT count(*) FROM briefs b WHERE b.channel_id=c.id) AS brief_count,
+  const rows = ctx.all(`SELECT c.*, (SELECT count(*) FROM briefs b WHERE b.channel_id=c.id AND b.deleted_at IS NULL) AS brief_count,
       (SELECT count(*) FROM runs r WHERE r.channel_id=c.id) AS run_count,
       (SELECT count(*) FROM channel_subscriptions s WHERE s.channel_id=c.id) AS subscriber_count
     FROM channels c WHERE c.deleted_at IS NULL ${publishedFilter ? "AND c.published=?" : ""} ORDER BY c.created_at DESC`,
     ...(publishedFilter ? [publishedFilter === "published" ? 1 : 0] : []));
   const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
-  const connectors = ctx.all("SELECT id,name,kind FROM connectors WHERE removed=0 ORDER BY name");
+  // 只列出「可用」连接器（未移除且已启用）：下拉里出现一个选了就会被拒的选项，
+  // 等于把服务端校验错误变成用户看不见的陷阱。
+  const connectors = ctx.all("SELECT id,name,kind FROM connectors WHERE removed=0 AND enabled=1 ORDER BY name");
+  // 失效引用要能报出名字（而不是一串 UUID）：这里连带已停用/已移除的也查出来只作显示用。
+  const knownConnectorNames = Object.fromEntries(ctx.all("SELECT id,name FROM connectors").map(row => [row.id, row.name]));
 
   const body = `
     ${flashes(ok, bad)}
@@ -181,7 +185,7 @@ export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} 
       }
     </section>
 
-    ${rows.map(c => channelEditorModal({ id: channelModalId(c.id), users, connectors, channel: c, timeZone: currentTimeZone(ctx) })).join("")}
+    ${rows.map(c => channelEditorModal({ id: channelModalId(c.id), users, connectors, channel: c, timeZone: currentTimeZone(ctx), knownConnectorNames })).join("")}
     ${rows.map(c => subscribersModal(ctx, c)).join("")}
     ${rows.map(c => deleteChannelModal(c)).join("")}
     ${channelEditorModal({ id: "modal-channel-new", users, connectors, channel: null, timeZone: currentTimeZone(ctx), draft: draft?.modalId === "modal-channel-new" ? draft.values : null })}`;
@@ -204,11 +208,23 @@ const channelModalId = id => `modal-ch-${id}`;
 const WEEK = [["mon", "周一"], ["tue", "周二"], ["wed", "周三"], ["thu", "周四"], ["fri", "周五"], ["sat", "周六"], ["sun", "周日"]];
 
 /** 新建与编辑共用的同一个表单：字段完全一致。 */
-export function channelEditorModal({ id, users, connectors, channel = null, timeZone = "Asia/Shanghai", draft = null }) {
+export function channelEditorModal({ id, users, connectors, channel = null, timeZone = "Asia/Shanghai", draft = null, knownConnectorNames = {} }) {
   const isNew = !channel;
   // 草稿优先：提交失败后回填用户刚填的内容。
   const schedule = draft?.schedule ?? (isNew ? {} : JSON.parse(channel.schedule_json || "{}"));
-  const selected = new Set(draft?.connectorIds ?? (isNew ? [] : JSON.parse(channel.connector_ids_json || "[]")));
+  // 只保留「界面上真的能看见」的连接器。
+  //
+  // 频道可能还挂着已被停用或已从代码移除的连接器：它们不在可选项里，画不出胶囊，
+  // 但若照原样塞进隐藏字段，就会变成一个用户既看不见、又删不掉、还会让保存失败的幽灵。
+  // 编辑器提交的内容必须与用户所见一致，所以这里先剔除。
+  const selectableIds = new Set(connectors.map(c => c.id));
+  const rawSelected = draft?.connectorIds ?? (isNew ? [] : JSON.parse(channel.connector_ids_json || "[]"));
+  const staleSelected = rawSelected.filter(cid => !selectableIds.has(cid));
+  // 提示里优先用名字，拿不到名字（实例已从代码删除）时只报数量，不把内部 UUID 摆给用户看。
+  const staleNames = staleSelected
+    .map(cid => knownConnectorNames[cid])
+    .filter(Boolean);
+  const selected = new Set(rawSelected.filter(cid => selectableIds.has(cid)));
   const kind = draft?.kind || channel?.kind || "channel";
   // 草稿不覆盖公开状态时沿用频道现值；新建默认私有。
   const published = draft?.published !== undefined ? draft.published === "1" : Boolean(channel?.published);
@@ -271,6 +287,9 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
               ${[...selected].map(cid => `<input type="hidden" name="connectorIds" value="${esc(cid)}">`).join("")}
             </div>
           </div>
+          ${staleSelected.length
+            ? `<div class="note warn">这个频道还引用着 ${staleSelected.length} 个已停用或已移除的连接器${staleNames.length ? `（${esc(staleNames.join("、"))}）` : ""}。保存后这些引用会被移除——请从下拉里重新选择一个可用来源。</div>`
+            : ""}
           <span class="hint">点「添加连接器」从下拉里挑选；点胶囊上的 × 移除。</span>
         </div>
         <div class="field">
@@ -375,6 +394,32 @@ function deleteChannelModal(c) {
   </dialog>`;
 }
 
+/**
+ * 删除日报的二次确认。
+ *
+ * 说清代价：这是软删除，正文与素材都还在，能在运行记录里追溯——
+ * 否则用户会以为删掉就是销毁证据，反而不敢清理。
+ */
+function deleteBriefModal(b) {
+  const safe = esc(b.id);
+  return `<dialog class="modal" id="modal-brief-del-${safe}" aria-labelledby="modal-brief-del-${safe}-title">
+    <form method="post" action="/admin/briefs/${safe}/delete" class="modal-form">
+      <div class="modal-head">
+        <h2 id="modal-brief-del-${safe}-title">删除日报</h2>
+        <button type="button" class="modal-close" data-modal-close aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0">确定要删除这一期日报吗？</p>
+        <div class="note"><b>${esc(b.title)}</b><br>删除后它会从日报列表、频道详情和手机端接口中消失；正文、素材引用与运行记录仍然保留，可以在运行记录里追溯。</div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-modal-close>取消</button>
+        <button class="btn danger">确认删除</button>
+      </div>
+    </form>
+  </dialog>`;
+}
+
 /** 订阅者列表：公开频道产出一份日报，订阅者只是读，不改任何配置。 */
 export function subscribersModal(ctx, c) {
   const subs = ctx.all(
@@ -403,12 +448,14 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
   const allConnectors = ctx.all("SELECT * FROM connectors ORDER BY name");
   const enabledIds = new Set(JSON.parse(channel.connector_ids_json || "[]"));
   const runs = ctx.all(`SELECT * FROM runs WHERE channel_id=? ORDER BY created_at DESC LIMIT 10`, channel.id);
-  const briefs = ctx.all(`SELECT * FROM briefs WHERE channel_id=? ORDER BY created_at DESC LIMIT 10`, channel.id);
+  const briefs = ctx.all(`SELECT * FROM briefs WHERE channel_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 10`, channel.id);
   const schedule = JSON.parse(channel.schedule_json || "{}");
   const dayNames = [["mon", "周一"], ["tue", "周二"], ["wed", "周三"], ["thu", "周四"], ["fri", "周五"], ["sat", "周六"], ["sun", "周日"]];
   const busy = runs.some(r => ["queued", "collecting", "writing"].includes(r.state));
   const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
-  const selectable = allConnectors.filter(row => !row.removed);
+  // 与列表页同一口径：已停用的连接器不能出现在编辑器里，否则选择一个已停用的来源会保存失败。
+  const selectable = allConnectors.filter(row => !row.removed && row.enabled);
+  const knownConnectorNames = Object.fromEntries(allConnectors.map(row => [row.id, row.name]));
 
   const scheduleText = dayNames
     .filter(([k]) => Array.isArray(schedule[k]) && schedule[k].length)
@@ -497,7 +544,7 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
       </div>
     </div>
 
-    ${channelEditorModal({ id: editModalId, users, connectors: selectable, channel, timeZone: currentTimeZone(ctx), draft: draft?.modalId === editModalId ? draft.values : null })}`;
+    ${channelEditorModal({ id: editModalId, users, connectors: selectable, channel, timeZone: currentTimeZone(ctx), draft: draft?.modalId === editModalId ? draft.values : null, knownConnectorNames })}`;
 
   return pageShell(ctx, {
     active: "channels",
@@ -887,12 +934,19 @@ function uploadSkillModal() {
   </dialog>`;
 }
 
-export function connectorsPage(ctx, { ok = "", bad = "" } = {}) {
+export function connectorsPage(ctx, { ok = "", bad = "", credentialKeysFor = () => [], proxy = null } = {}) {
   const rows = ctx.all("SELECT * FROM connectors ORDER BY removed, name");
   const removed = rows.filter(row => row.removed);
   const active = rows.filter(row => !row.removed);
   const catalog = connectorCatalog();
   const channelsOf = row => connectorChannels(ctx.db, row.id);
+  const credentialStateOf = row => {
+    // 走共享解析：实例级声明（如 LWN 的订阅 key）优先于种类级声明。
+    const declared = connectorCredentials(row);
+    if (!declared.length) return null;
+    const configured = new Set(credentialKeysFor(row.id));
+    return declared.map(entry => ({ ...entry, configured: configured.has(entry.key) }));
+  };
 
   const body = `
     ${flashes(ok, bad)}
@@ -910,6 +964,15 @@ export function connectorsPage(ctx, { ok = "", bad = "" } = {}) {
                 return `<span class="pill">${esc(kind?.label || c.kind)}</span>`;
               } },
             { label: "状态", cell: c => enabledBadge(c.enabled) },
+            { label: "凭据", optional: true, cell: c => {
+                const state = credentialStateOf(c);
+                if (!state) return `<span class="meta">无需凭据</span>`;
+                const chips = state.map(entry => entry.configured
+                  ? `<span class="badge ok">${esc(entry.key)} 已配置</span>`
+                  : `<span class="badge ${entry.required ? "warn" : ""}">${esc(entry.key)} ${entry.required ? "未配置（必需）" : "未配置"}</span>`);
+                return `<div class="stack-sm">${chips.join(" ")}</div>
+                  <button type="button" class="btn sm" data-modal-open="modal-credential-${esc(c.id)}">填写</button>`;
+              } },
             { label: "定义", cls: "mono", optional: true, cell: c => {
                 const cfg = JSON.parse(c.config_json || "{}");
                 return cfg.url ? esc(cfg.url) : Object.keys(cfg).length ? "已配置（只读）" : "无配置";
@@ -953,6 +1016,47 @@ export function connectorsPage(ctx, { ok = "", bad = "" } = {}) {
         : ""
     }
 
+    ${
+      proxy
+        ? `<section class="card">
+            <div class="card-head"><h2>出口代理</h2><span class="meta">${proxy.configured ? "已配置" : "未配置"}</span></div>
+            <div class="card-body">
+              <div class="note">采集层按 <code>HTTPS_PROXY</code> / <code>HTTP_PROXY</code> / <code>NO_PROXY</code> 决定是否经代理出网。地址加密存储，页面只显示掩码。</div>
+              <dl class="kv" style="margin-top:12px">
+                ${proxy.keys.map(key => `<dt>${esc(key)}</dt><dd class="mono">${proxy.masked?.[key] ? esc(proxy.masked[key]) : `<span class="meta">未配置</span>`}</dd>`).join("")}
+              </dl>
+            </div>
+            <div class="card-body">
+              ${proxy.keys.map(key => `<form method="post" action="/admin/connectors/proxy" class="row-form">
+                <input type="hidden" name="key" value="${esc(key)}">
+                <input class="inp mono" name="value" placeholder="${esc(key)} 地址，如 http://user:pass@proxy:8080" autocomplete="off">
+                <button class="btn sm primary">保存</button>
+                <button class="btn sm" name="clear" value="1">清除</button>
+              </form>`).join("")}
+            </div>
+          </section>`
+        : ""
+    }
+
+    ${active.filter(c => credentialStateOf(c)).map(c => modal({
+      id: `modal-credential-${c.id}`,
+      title: `${c.name} · 凭据`,
+      formAction: `/admin/connectors/${c.id}/credentials`,
+      submitLabel: "保存凭据",
+      body: `
+        <div class="note">凭据加密存储，保存后只显示掩码，不会回显原文。种类、地址与抓取参数仍由代码声明。</div>
+        ${credentialStateOf(c).map(entry => `
+          <div class="field">
+            <label for="cred-${esc(c.id)}-${esc(entry.key)}">${esc(entry.label)} <span class="pill">${esc(entry.key)}</span></label>
+            <input class="inp mono" id="cred-${esc(c.id)}-${esc(entry.key)}" name="value" type="password" autocomplete="off"
+                   placeholder="${entry.configured ? "已配置，留空则保持不变" : (entry.required ? "必需" : "可选")}">
+            <div class="hint">${esc(entry.hint || "")}</div>
+            <input type="hidden" name="key" value="${esc(entry.key)}">
+          </div>
+        `).join("")}
+      `,
+    })).join("\n")}
+
     <section class="card">
       <div class="card-head"><h2>可用类型</h2><span class="meta">${Object.keys(catalog).length} 种</span></div>
       <div class="card-body">
@@ -965,7 +1069,7 @@ export function connectorsPage(ctx, { ok = "", bad = "" } = {}) {
     active: "connectors",
     title: "连接器",
     eyebrow: "Infrastructure",
-    description: "连接器的种类与实例由代码声明；频道启用它只是表示允许从这里取信息，管理员只负责启停。",
+    description: "连接器的种类与实例由代码声明，管理员负责启停；凭据是唯一可写的连接器字段，加密存储且只回显掩码。",
     body,
   });
 }
@@ -1084,7 +1188,7 @@ export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
   const channel = ctx.get("SELECT * FROM channels WHERE id=?", run.channel_id);
   const items = ctx.all("SELECT * FROM items WHERE run_id=? ORDER BY created_at", run.id);
   const events = ctx.all("SELECT * FROM events WHERE run_id=? ORDER BY id", run.id);
-  const briefRow = ctx.get("SELECT * FROM briefs WHERE run_id=? ORDER BY created_at DESC LIMIT 1", run.id);
+  const briefRow = ctx.get("SELECT * FROM briefs WHERE run_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1", run.id);
   const resumable = run.state === "failed" && run.resume_count < 1;
   const traces = loadTraces(ctx.db, run.id);
   const traceCount = traces.all.length;
@@ -1174,7 +1278,7 @@ export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
 export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
   // 管理员看全部历史：频道被软删后，它产出的日报仍要能读，只标注「频道已删除」。
   const rows = ctx.all(`SELECT b.*, c.name AS channel_name, c.deleted_at AS channel_deleted_at
-    FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC`);
+    FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.deleted_at IS NULL ORDER BY b.created_at DESC`);
   const body = `
     ${flashes(ok, bad)}
     <section class="card">
@@ -1192,13 +1296,17 @@ export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
                 return `${sections.length} 节 / ${items} 条`;
               } },
             { label: "发布", cls: "nowrap", cell: b => fmtTime(b.created_at) },
-            { label: "操作", cell: b => `<a class="btn sm quiet" href="/admin/briefs/${esc(b.id)}">阅读</a>` },
+            { label: "操作", cls: "nowrap", cell: b => `<span class="row-actions">
+                <a class="btn sm quiet" href="/admin/briefs/${esc(b.id)}">阅读</a>
+                <button type="button" class="btn sm danger" data-modal-open="modal-brief-del-${esc(b.id)}">删除</button>
+              </span>` },
           ],
           rows,
           empty: emptyBlock("还没有日报", "完成一次成功运行后会出现。"),
         })
       }
-    </section>`;
+    </section>
+    ${rows.map(deleteBriefModal).join("")}`;
   return pageShell(ctx, {
     active: "briefs",
     title: "日报",
@@ -1380,6 +1488,7 @@ export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
             ${brief.memory_summary ? `<div class="note" style="margin-top:14px">${esc(brief.memory_summary)}</div>` : ""}
             <div class="form-actions" style="justify-content:flex-start;margin-top:14px">
               <form method="post" action="/admin/briefs/${esc(brief.id)}/regenerate"><button class="btn sm">重新生成一期</button></form>
+              <button type="button" class="btn sm danger" data-modal-open="modal-brief-del-${esc(brief.id)}">删除这一期</button>
             </div>
           </div>
         </section>
@@ -1397,7 +1506,7 @@ export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
     eyebrow: "日报详情",
     description: `${channel?.name || ""} · ${fmtTime(brief.created_at)}`,
     crumbs: `<a href="/admin/briefs">日报</a> <span>/</span> <span>${esc(brief.title)}</span>`,
-    body: markup,
+    body: `${markup}${deleteBriefModal(brief)}`,
   });
 }
 

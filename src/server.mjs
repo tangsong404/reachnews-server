@@ -2,10 +2,11 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, SUBSCRIPTION_COLOR_MAX } from "./domain.mjs";
+import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
-import { syncConnectors } from "./connector-catalog.mjs";
+import { syncConnectors, connectorCredentials } from "./connector-catalog.mjs";
+import { saveCredential, clearCredential, configuredKeys, saveProxySetting, readProxySettings, proxyConfigured, applyProxySettings, maskValue, PROXY_KEYS } from "./connector-credentials.mjs";
 import { AGENT_ROLES, setAgentPrompt } from "./agent-config.mjs";
 import { parseAndValidateSkill, saveSkill, getSkill, setSkillEnabled, setSkillAgents, deleteSkill } from "./skills.mjs";
 import { extractSkillsFromZip } from "./skill-package.mjs";
@@ -24,6 +25,9 @@ import {
 const db = openDatabase();
 // 连接器由代码声明；每次启动都按代码清单与数据库对齐。
 syncConnectors(db);
+// 库里保存的出口代理在启动时应用一次，供采集层的 proxyConfig() 读取。
+// 密钥缺失时静默跳过：没有 REACH_CREDENTIAL_KEY 就说明这个部署不用后台凭据。
+try { applyProxySettings(db); } catch (error) { console.log(JSON.stringify({ service: "reach-news", proxySettings: "skipped", reason: error.message })); }
 // 启动时收尾上次进程遗留的超时运行：它们会永久占用频道，让后续触发一直 busy。
 const staleSettled = settleStaleRuns(db);
 if (staleSettled.length) console.log(JSON.stringify({ service: "reach-news", settledStaleRuns: staleSettled.length }));
@@ -143,6 +147,64 @@ function validateConnectorIds(ids) {
   return ids.filter(id => !available.has(String(id)));
 }
 
+/**
+ * 频道必须至少挂一个可用连接器（ADR 0018）。
+ *
+ * 校验顺序固定为「先逐个判合法性、再判数量」：否则用户传了一个不存在的 id，
+ * 会被告知「你没选连接器」，而真正的问题是他选的连接器不可用。
+ *
+ * 对「混着失效引用」的请求只剔除失效项、不整体拒绝：
+ * 频道可能还挂着已被停用或已从代码移除的连接器，而编辑器画不出它们的胶囊。
+ * 此时用户确实选了可用的来源，整单拒绝会让他反复遇到一个自己看不见的拦路虎。
+ * 只有「剔除后一个可用来源都不剩」才是真的错误。
+ */
+function requireUsableConnectors(ids) {
+  if (!Array.isArray(ids)) return { code: "invalid_input", message: "connectorIds must be an array" };
+  const unknown = validateConnectorIds(ids);
+  if (unknown.length) return { code: "invalid_connector", message: `Unknown or disabled connector: ${unknown.join(", ")}` };
+  if (!ids.length) return { code: "connector_required", message: "A channel needs at least one usable connector; add one in its settings" };
+  return null;
+}
+
+/**
+ * 把提交的 connectorIds 收敛成「确实可用」的集合。
+ *
+ * - 去掉不存在、已停用、已移除的 id（编辑器不会提交它们，旧页面或脚本可能会）。
+ * - 返回 `{ ids, dropped }`；`dropped` 供调用方决定是否提示。
+ */
+function usableConnectorIds(ids) {
+  const available = new Set(db.prepare("SELECT id FROM connectors WHERE enabled = 1 AND removed = 0").all().map(r => r.id));
+  const kept = [];
+  const dropped = [];
+  for (const id of ids) {
+    if (available.has(String(id))) kept.push(String(id));
+    else dropped.push(String(id));
+  }
+  return { ids: kept, dropped };
+}
+
+/**
+ * 停用连接器前的连带破坏检查（ADR 0018）。
+ *
+ * 只保护「未删除且启用中」的频道：停用后它们会失去最后一个可用来源。
+ * 返回受影响的频道名列表；空数组表示可以安全停用。
+ */
+function channelsLosingLastConnector(connectorId) {
+  const rows = db.prepare("SELECT id,name,connector_ids_json FROM channels WHERE deleted_at IS NULL AND enabled=1").all();
+  const available = new Set(
+    db.prepare("SELECT id FROM connectors WHERE enabled = 1 AND removed = 0 AND id != ?").all(connectorId).map(r => r.id)
+  );
+  return rows
+    .filter(row => {
+      let ids = [];
+      try { ids = JSON.parse(row.connector_ids_json || "[]"); } catch { return false; }
+      if (!ids.includes(connectorId)) return false;
+      // 去掉待停用的这个之后，还剩几个可用？
+      return !ids.some(other => other !== connectorId && available.has(other));
+    })
+    .map(row => row.name);
+}
+
 /** 校验时间表结构：{ mon: ["08:00"], ... }，非法返回 null。 */
 function validateSchedule(schedule) {
   if (schedule === undefined || schedule === null) return {};
@@ -187,7 +249,7 @@ function pageFrom(req, rows) { const u = new URL(req.url, "http://localhost"); r
 function channel(row, viewerId = null) {
   if (!row) return null;
   const schedule = parseJson(row.schedule_json, {}); const connectorIds = parseJson(row.connector_ids_json, []);
-  const last = db.prepare("SELECT created_at FROM briefs WHERE channel_id=? ORDER BY created_at DESC LIMIT 1").get(row.id);
+  const last = db.prepare("SELECT created_at FROM briefs WHERE channel_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1").get(row.id);
   const connectors = connectorIds.map(id => {
     const c = db.prepare("SELECT id,name,kind,removed FROM connectors WHERE id=?").get(id);
     // 已从代码移除的连接器仍给原名，客户端可据此提示「已失效」而不是显示裸 UUID。
@@ -417,6 +479,9 @@ async function adminPost(req, res, path, query) {
   if (path === "/admin/channels") {
     const chDraft = { name: input.name || "", prompt: input.prompt || "", tone: input.tone || "", kind: input.kind || "channel", userId: input.userId || "", connectorIds: readConnectorIds(input) };
     if (!input.name || !input.prompt || !input.userId) return backWithDraft(res, "/admin/channels", "error", "名称、提示词和归属用户都是必填项", user.id, "modal-channel-new", chDraft);
+    const createdConnectors = usableConnectorIds(readConnectorIds(input));
+    const connectorProblem = requireUsableConnectors(createdConnectors.ids);
+    if (connectorProblem) return backWithDraft(res, "/admin/channels", "error", "请至少选择一个可用连接器（频道没有来源就产不出日报）", user.id, "modal-channel-new", chDraft);
     const schedule = readSchedule(input);
     if (schedule === null) return backWithDraft(res, "/admin/channels", "error", "采集时间格式不正确，应为 00:00–23:59 的 HH:MM", user.id, "modal-channel-new", chDraft);
     const created = createChannel(db, input.userId, {
@@ -426,7 +491,7 @@ async function adminPost(req, res, path, query) {
       kind: ["channel", "follow"].includes(input.kind) ? input.kind : "channel",
       published: input.published === "1",
       schedule,
-      connectorIds: readConnectorIds(input),
+      connectorIds: createdConnectors.ids,
     });
     audit(user.id, "channel.create", "channel", created, { kind: input.kind || "channel" });
     return backWith(res, "/admin/channels", "ok", "频道已创建");
@@ -455,14 +520,18 @@ async function adminPost(req, res, path, query) {
     }
     const schedule = readSchedule(input);
     if (schedule === null) return backWithDraft(res, `/admin/channels/${row.id}`, "error", "采集时间格式不正确，应为 00:00–23:59 的 HH:MM", user.id, editModal, editDraft);
-    const ids = readConnectorIds(input);
+    // 旧页面或频道里残留的失效引用在这里被剔除；只要还剩一个可用来源就照常保存。
+    const { ids, dropped } = usableConnectorIds(readConnectorIds(input));
+    const connectorProblem = requireUsableConnectors(ids);
+    if (connectorProblem) return backWithDraft(res, `/admin/channels/${row.id}`, "error", "请至少保留一个可用连接器（删掉最后一个会让这个频道再也产不出日报）", user.id, editModal, editDraft);
     const kind = ["channel", "follow"].includes(input.kind) ? input.kind : row.kind;
     // published 未出现在表单里（如旧页面）时保持原值，避免编辑器把它悄悄关掉。
     const published = input.published === undefined ? row.published : (input.published === "1" ? 1 : 0);
     db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, kind=?, published=?, schedule_json=?, connector_ids_json=?, updated_at=? WHERE id=?")
       .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, published, JSON.stringify(schedule), JSON.stringify(ids), now(), row.id);
     audit(user.id, "channel.update", "channel", row.id);
-    return backWith(res, `/admin/channels/${row.id}`, "ok", "配置已保存");
+    const droppedNote = dropped.length ? `（已自动移除 ${dropped.length} 个失效连接器引用）` : "";
+    return backWith(res, `/admin/channels/${row.id}`, "ok", `配置已保存${droppedNote}`);
   }
 
   const channelRun = path.match(/^\/admin\/channels\/([^/]+)\/run$/);
@@ -479,7 +548,7 @@ async function adminPost(req, res, path, query) {
   if (channelDelete) {
     const row = db.prepare("SELECT * FROM channels WHERE id=?").get(channelDelete[1]);
     if (!row) return backWith(res, "/admin/channels", "error", "频道不存在");
-    const briefs = db.prepare("SELECT count(*) c FROM briefs WHERE channel_id=?").get(row.id).c;
+    const briefs = db.prepare("SELECT count(*) c FROM briefs WHERE channel_id=? AND deleted_at IS NULL").get(row.id).c;
     const runs = db.prepare("SELECT count(*) c FROM runs WHERE channel_id=?").get(row.id).c;
     try {
       softDeleteChannel(db, row.id);
@@ -502,9 +571,21 @@ async function adminPost(req, res, path, query) {
     catch (e) { return backWith(res, `/admin/runs/${retry[1]}`, "error", e.message); }
   }
 
+  // 删除日报：软删除，正文、素材与运行记录都保留，只把它移出列表。
+  // 用 POST 而不是 GET——GET 删除会被浏览器预取或误点触发。
+  const briefDelete = path.match(/^\/admin\/briefs\/([^/]+)\/delete$/);
+  if (briefDelete) {
+    const row = db.prepare("SELECT * FROM briefs WHERE id=?").get(briefDelete[1]);
+    if (!row) return backWith(res, "/admin/briefs", "error", "日报不存在");
+    const outcome = softDeleteBrief(db, row.id);
+    if (!outcome.changed) return backWith(res, "/admin/briefs", "ok", "该日报已经删除过");
+    audit(user.id, "brief.delete", "brief", row.id, { channelId: row.channel_id, title: row.title });
+    return backWith(res, "/admin/briefs", "ok", `已删除日报「${row.title}」；正文与素材仍保留，可在运行记录里追溯`);
+  }
+
   const regenerate = path.match(/^\/admin\/briefs\/([^/]+)\/regenerate$/);
   if (regenerate) {
-    const row = db.prepare("SELECT * FROM briefs WHERE id=?").get(regenerate[1]);
+    const row = db.prepare("SELECT * FROM briefs WHERE id=? AND deleted_at IS NULL").get(regenerate[1]);
     if (!row) return backWith(res, "/admin/briefs", "error", "日报不存在");
     const runId = createRun(db, row.channel_id, "regenerate");
     runEngine.drain(1);
@@ -518,9 +599,61 @@ async function adminPost(req, res, path, query) {
     if (!row) return backWith(res, "/admin/connectors", "error", "连接器不存在");
     if (row.removed) return backWith(res, "/admin/connectors", "error", "该连接器已从代码移除，只能修改代码后重启");
     const next = row.enabled ? 0 : 1;
+    // 停用会连带让某些频道失去最后一个来源时拒绝（ADR 0018）。
+    if (!next) {
+      const broken = channelsLosingLastConnector(row.id);
+      if (broken.length) {
+        return backWith(res, "/admin/connectors", "error",
+          `无法停用 ${row.name}：${broken.join("、")} 只挂了它一个连接器，停用后这些频道将产不出日报。请先给这些频道加上别的来源。`);
+      }
+    }
     db.prepare("UPDATE connectors SET enabled=? WHERE id=?").run(next, row.id);
     audit(user.id, next ? "connector.enable" : "connector.disable", "connector", row.id);
     return backWith(res, "/admin/connectors", "ok", next ? `${row.name} 已启用` : `${row.name} 已停用`);
+  }
+
+  // 连接器凭据：唯一可在后台写入的连接器字段（定义性字段仍只读）。
+  // 审计只记「谁对哪个连接器改了哪个键」，绝不记录凭据值。
+  const credentialSave = path.match(/^\/admin\/connectors\/([^/]+)\/credentials$/);
+  if (credentialSave) {
+    const row = db.prepare("SELECT * FROM connectors WHERE id=?").get(credentialSave[1]);
+    if (!row) return backWith(res, "/admin/connectors", "error", "连接器不存在");
+    const key = String(input.key || "").trim();
+    const declared = connectorCredentials(row);
+    if (!declared.some(entry => entry.key === key)) {
+      return backWith(res, "/admin/connectors", "error", `该连接器不接受凭据键：${key || "（空）"}`);
+    }
+    try {
+      if (input.clear === "1") {
+        clearCredential(db, { connectorId: row.id, key, userId: user.id });
+        audit(user.id, "connector.credential.clear", "connector", row.id, { key });
+        return backWith(res, "/admin/connectors", "ok", `${row.name} 的 ${key} 已清除`);
+      }
+      if (!String(input.value || "").trim()) return backWith(res, "/admin/connectors", "error", "凭据不能为空");
+      saveCredential(db, { connectorId: row.id, key, value: String(input.value).trim(), userId: user.id });
+      audit(user.id, "connector.credential.save", "connector", row.id, { key });
+      return backWith(res, "/admin/connectors", "ok", `${row.name} 的 ${key} 已保存`);
+    } catch (error) {
+      return backWith(res, "/admin/connectors", "error", `保存失败：${error.message}`);
+    }
+  }
+
+  // 出口代理：采集层读取 HTTPS_PROXY / HTTP_PROXY / NO_PROXY，同样加密存储、只回显掩码。
+  const proxySave = path.match(/^\/admin\/connectors\/proxy$/);
+  if (proxySave) {
+    const key = String(input.key || "").trim();
+    try {
+      if (input.clear === "1") {
+        saveProxySetting(db, { key, value: "", userId: user.id });
+        audit(user.id, "connector.proxy.clear", "setting", key);
+        return backWith(res, "/admin/connectors", "ok", `${key} 已清除`);
+      }
+      saveProxySetting(db, { key, value: String(input.value || "").trim(), userId: user.id });
+      audit(user.id, "connector.proxy.save", "setting", key);
+      return backWith(res, "/admin/connectors", "ok", `${key} 已保存`);
+    } catch (error) {
+      return backWith(res, "/admin/connectors", "error", `保存失败：${error.message}`);
+    }
   }
 
   if (path === "/admin/providers") {
@@ -659,7 +792,11 @@ async function adminGet(req, res, path, query) {
   }
   if (path === "/admin/briefs") return wrap(briefsPage(ctx, { ok, bad }));
   if (path === "/admin/runs") return wrap(runsPage(ctx, { query: Object.fromEntries(query.searchParams) }));
-  if (path === "/admin/connectors") return wrap(connectorsPage(ctx, { ok, bad }));
+  if (path === "/admin/connectors") return wrap(connectorsPage(ctx, {
+    ok, bad,
+    credentialKeysFor: id => configuredKeys(db, id),
+    proxy: { configured: proxyConfigured(db), keys: PROXY_KEYS, masked: Object.fromEntries(Object.entries(readProxySettings(db)).map(([k, v]) => [k, maskValue(v)])) },
+  }));
   if (path === "/admin/providers") {
     const draft = takeFormDraft(query.searchParams.get("draft"));
     ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
@@ -693,7 +830,7 @@ async function adminGet(req, res, path, query) {
 
   const briefMatch = path.match(/^\/admin\/briefs\/([^/]+)$/);
   if (briefMatch) {
-    const row = db.prepare("SELECT * FROM briefs WHERE id=?").get(briefMatch[1]);
+    const row = db.prepare("SELECT * FROM briefs WHERE id=? AND deleted_at IS NULL").get(briefMatch[1]);
     if (!row) return html(res, 404, loginPage("日报不存在"));
     return wrap(briefDetailPage(ctx, { brief: row, ok, bad }));
   }
@@ -767,7 +904,7 @@ async function route(req, res) {
         }
         return json(res, 200, { ...channel(db.prepare("SELECT * FROM channels WHERE id=?").get(row.id), admin.id), subscribers: subscriptionCount(db, row.id) });
       }
-      if (method === "POST" && path === "/admin/api/channels") { const input = await body(req); if (!input.userId || !input.name || !input.prompt) return error(res, 400, "invalid_input", "userId, name and prompt are required"); const owner = db.prepare("SELECT id FROM users WHERE id=?").get(input.userId); if (!owner) return error(res, 404, "not_found", "User not found"); const id = createChannel(db, input.userId, input); audit(admin.id, "channel.create", "channel", id, input); return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(id))); }
+      if (method === "POST" && path === "/admin/api/channels") { const input = await body(req); if (!input.userId || !input.name || !input.prompt) return error(res, 400, "invalid_input", "userId, name and prompt are required"); const owner = db.prepare("SELECT id FROM users WHERE id=?").get(input.userId); if (!owner) return error(res, 404, "not_found", "User not found"); const connectorProblem = requireUsableConnectors(input.connectorIds ?? []); if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message); const id = createChannel(db, input.userId, input); audit(admin.id, "channel.create", "channel", id, input); return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(id))); }
       if (method === "POST" && path === "/admin/api/users") {
         const input = await body(req);
         const name = (input.name || "").trim();
@@ -788,6 +925,14 @@ async function route(req, res) {
         if (!row) return error(res, 404, "not_found", "Connector not found");
         if (row.removed) return error(res, 409, "connector_removed", "This connector is no longer declared in code; change the code and restart");
         if (typeof input.enabled !== "boolean") return error(res, 400, "invalid_input", "enabled must be a boolean");
+        // 停用前的连带破坏检查：列出会因此失去最后一个可用来源的频道（ADR 0018）。
+        if (!input.enabled) {
+          const broken = channelsLosingLastConnector(row.id);
+          if (broken.length) {
+            return error(res, 409, "connector_in_use",
+              `Cannot disable this connector: ${broken.join(", ")} would be left without any usable connector. Add another source to those channels first.`);
+          }
+        }
         db.prepare("UPDATE connectors SET enabled=? WHERE id=?").run(input.enabled ? 1 : 0, row.id);
         audit(admin.id, input.enabled ? "connector.enable" : "connector.disable", "connector", row.id);
         return json(res, 200, connector(db.prepare("SELECT * FROM connectors WHERE id=?").get(row.id)));
@@ -799,7 +944,7 @@ async function route(req, res) {
       if (method === "POST" && path === "/admin/api/providers") { const input = await body(req); if (!input.name || !input.kind) return error(res, 400, "invalid_input", "name and kind are required"); const providerId = crypto.randomUUID(); db.prepare("INSERT INTO model_providers(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)").run(providerId, input.name, input.kind, JSON.stringify(input.config || {}), now()); audit(admin.id, "provider.create", "provider", providerId); return json(res, 201, safeProvider(db.prepare("SELECT * FROM model_providers WHERE id=?").get(providerId))); }
       if (method === "GET" && path === "/admin/api/runs") return json(res, 200, pageFrom(req, listRows("SELECT r.*,c.name AS channelName FROM runs r JOIN channels c ON c.id=r.channel_id ORDER BY r.created_at DESC").map(row => ({ ...runDto(row), channelName: row.channelName }))));
       // 管理员 API 同样保留已删频道的日报，并带上删除标记，便于核对历史。
-      if (method === "GET" && path === "/admin/api/briefs") return json(res, 200, pageFrom(req, listRows("SELECT b.*,c.name AS channelName,c.deleted_at AS channelDeletedAt FROM briefs b JOIN channels c ON c.id=b.channel_id ORDER BY b.created_at DESC").map(row => ({ ...brief(row), channelName: row.channelName, channelDeleted: Boolean(row.channelDeletedAt) }))));
+      if (method === "GET" && path === "/admin/api/briefs") return json(res, 200, pageFrom(req, listRows("SELECT b.*,c.name AS channelName,c.deleted_at AS channelDeletedAt FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.deleted_at IS NULL ORDER BY b.created_at DESC").map(row => ({ ...brief(row), channelName: row.channelName, channelDeleted: Boolean(row.channelDeletedAt) }))));
       if (method === "GET" && path === "/admin/api/settings") return json(res, 200, { maxTotal: setting("maxTotal", 8), maxCollectors: setting("maxCollectors", 4) });
       if (method === "GET" && path === "/admin/api/audit") return json(res, 200, pageFrom(req, listRows("SELECT id,action,entity_type AS entityType,entity_id AS entityId,payload_json AS payload,created_at AS createdAt FROM audit_log ORDER BY id DESC")));
       if (method === "GET" && path === "/admin/api/pending-changes") return json(res, 200, pageFrom(req, listRows("SELECT * FROM pending_changes ORDER BY created_at DESC")));
@@ -877,11 +1022,9 @@ async function route(req, res) {
         const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
         if (!name || !prompt) return error(res, 400, "invalid_input", "name and prompt are required");
 
-        if (input.connectorIds !== undefined) {
-          if (!Array.isArray(input.connectorIds)) return error(res, 400, "invalid_input", "connectorIds must be an array");
-          const unknown = validateConnectorIds(input.connectorIds);
-          if (unknown.length) return error(res, 400, "invalid_connector", `Unknown or disabled connector: ${unknown.join(", ")}`);
-        }
+        // 频道必须至少挂一个可用连接器（ADR 0018）；先判 id 合法性再判数量。
+        const connectorProblem = requireUsableConnectors(input.connectorIds ?? []);
+        if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
         const schedule = validateSchedule(input.schedule);
         if (schedule === null) return error(res, 400, "invalid_input", "schedule must be { day: [\"HH:MM\", ...] } with day in mon..sun");
 
@@ -890,7 +1033,7 @@ async function route(req, res) {
           prompt,
           tone: typeof input.tone === "string" ? input.tone : "",
           schedule,
-          connectorIds: input.connectorIds || [],
+          connectorIds: input.connectorIds,
           enabled: input.enabled !== false,
           kind: "channel",
         });
@@ -910,7 +1053,7 @@ async function route(req, res) {
         const rows = listRows(
           `SELECT b.*, c.name AS channel_name, c.kind AS channel_kind
              FROM briefs b JOIN channels c ON c.id = b.channel_id
-            WHERE ${VISIBLE_CHANNELS_SQL}
+            WHERE ${VISIBLE_CHANNELS_SQL} AND ${VISIBLE_BRIEFS_SQL}
             ORDER BY b.created_at DESC, b.id DESC`,
           [user.id, user.id]
         );
@@ -1003,16 +1146,16 @@ async function route(req, res) {
     if (schedule === null) return error(res, 400, "invalid_input", "schedule must be { day: [\"HH:MM\", ...] } with day in mon..sun and time in 00:00-23:59");
     sets.push("schedule_json=?"); args.push(JSON.stringify(schedule));
   } if (input.connectorIds !== undefined) {
-    if (!Array.isArray(input.connectorIds)) return error(res, 400, "invalid_input", "connectorIds must be an array");
-    const unknown = validateConnectorIds(input.connectorIds);
-    if (unknown.length) return error(res, 400, "invalid_connector", `Unknown or disabled connector: ${unknown.join(", ")}`);
+    // 整体替换语义：更新后仍必须至少有一个可用连接器（ADR 0018）。
+    const connectorProblem = requireUsableConnectors(input.connectorIds);
+    if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
     sets.push("connector_ids_json=?"); args.push(JSON.stringify(input.connectorIds));
   } if (sets.length) { sets.push("updated_at=?"); args.push(now(), cm[1]); db.prepare(`UPDATE channels SET ${sets.join(",")} WHERE id=?`).run(...args); audit(user.id, "channel.update", "channel", cm[1], input); } return json(res, 200, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(cm[1]), user.id)); }
       // 订阅者与创建者读同一份日报：可见性按频道关系判断，不按 user_id。
       const briefs = path.match(/^\/api\/v1\/channels\/([^/]+)\/briefs$/);
       if (method === "GET" && briefs) {
         if (!liveChannel(db, briefs[1], user.id)) return error(res, 404, "not_found", "Channel not found");
-        return json(res, 200, pageFrom(req, listRows("SELECT * FROM briefs WHERE channel_id=? ORDER BY created_at DESC", [briefs[1]]).map(brief)));
+        return json(res, 200, pageFrom(req, listRows("SELECT * FROM briefs WHERE channel_id=? AND deleted_at IS NULL ORDER BY created_at DESC", [briefs[1]]).map(brief)));
       }
       const run = path.match(/^\/api\/v1\/channels\/([^/]+)\/run$/);
       if (method === "POST" && run) {
@@ -1051,21 +1194,31 @@ async function route(req, res) {
       if (method === "POST" && path === "/api/v1/follows") {
         const input = await body(req);
 
-        // 连接器必须是真实可用集合里的：否则建出来的频道每次运行都会 missed。
+        // 显式传了 connectorIds 就先校验：既是「可用」也是「至少一个」（ADR 0018）。
         if (input.connectorIds !== undefined) {
-          if (!Array.isArray(input.connectorIds)) return error(res, 400, "invalid_input", "connectorIds must be an array");
-          const unknown = validateConnectorIds(input.connectorIds);
-          if (unknown.length) return error(res, 400, "invalid_connector", `Unknown or disabled connector: ${unknown.join(", ")}`);
+          const connectorProblem = requireUsableConnectors(input.connectorIds);
+          if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
         }
 
         if (input.sourceBriefId) {
           const source = liveBrief(db, input.sourceBriefId, user.id);
           if (!source) return error(res, 404, "not_found", "Source brief not found");
+          // 从日报派生会继承父频道的连接器；父频道若没有可用来源（历史遗留），派生同样不成立。
+          const inherited = db.prepare("SELECT connector_ids_json FROM channels WHERE id=?").get(source.channel_id);
+          if (input.connectorIds === undefined) {
+            let inheritedIds = [];
+            try { inheritedIds = JSON.parse(inherited?.connector_ids_json || "[]"); } catch { inheritedIds = []; }
+            const connectorProblem = requireUsableConnectors(inheritedIds);
+            if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
+          }
           const id = createFollowFromBrief(db, user.id, input.sourceBriefId, input);
           audit(user.id, "follow.create", "channel", id, { sourceBriefId: input.sourceBriefId });
           return json(res, 201, { id, kind: "follow" });
         }
         if (!input.prompt) return error(res, 400, "invalid_input", "prompt is required");
+        // 手动新建的跟踪同样要选来源，否则它永远产不出东西。
+        const connectorProblem = requireUsableConnectors(input.connectorIds ?? []);
+        if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
         const id = createChannel(db, user.id, { ...input, name: input.name || "Follow", kind: "follow" });
         audit(user.id, "follow.create", "channel", id);
         return json(res, 201, { id, kind: "follow" });
@@ -1097,7 +1250,7 @@ async function route(req, res) {
         const since = u.searchParams.get("since") || "1970-01-01T00:00:00.000Z";
         // 两个子查询都必须排除已删除频道，否则客户端会拿到找不到频道的孤儿数据。
         const briefs = listRows(
-          `SELECT b.id,b.channel_id,b.title,b.created_at FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE ${VISIBLE_CHANNELS_SQL} AND b.created_at>? ORDER BY b.created_at, b.id`,
+          `SELECT b.id,b.channel_id,b.title,b.created_at FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE ${VISIBLE_CHANNELS_SQL} AND ${VISIBLE_BRIEFS_SQL} AND b.created_at>? ORDER BY b.created_at, b.id`,
           [user.id, user.id, since]
         ).map(row => ({ id: row.id, channelId: row.channel_id, title: row.title, createdAt: row.created_at }));
         const channels = listRows(

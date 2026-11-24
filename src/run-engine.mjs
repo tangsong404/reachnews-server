@@ -3,7 +3,7 @@ import { createRun, publishBrief, transitionRun, event } from "./domain.mjs";
 import { normalizeBody } from "./brief-body.mjs";
 import { isGenericTitle } from "./agent.mjs";
 import { parseJson } from "./db.mjs";
-import { collect } from "./connectors.mjs";
+import { collectDetailed } from "./connectors.mjs";
 import { agentRuntimeAvailable, runChannelAgent, runWriterFallback } from "./agent.mjs";
 import { createRecorder } from "./trace.mjs";
 
@@ -63,6 +63,13 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
       const briefId = publishBrief(db, { runId, channelId, ...result });
       return { runId, state: "published", briefId };
     } catch (e) {
+      // 整轮被取消（超时或用户取消）时，收尾只做内存里的事：
+      // 运行状态已由计时器写成 failed，此刻调用方可能已经关库，
+      // 再碰数据库只会产生「database is not open」的悬空异常。
+      if (signal?.aborted || e.name === "AbortError") {
+        try { recorder.settleOpenEntries(); } catch { /* 库可能已关闭，忽略 */ }
+        return { runId, state: "failed", error: e.message };
+      }
       recorder.settleOpenEntries();
       const current = db.prepare("SELECT state,resume_count FROM runs WHERE id=?").get(runId);
       if (current && !["failed", "missed", "cancelled", "published"].includes(current.state)) transitionRun(db, runId, "failed", e.message);
@@ -71,12 +78,36 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
     }
   }
 
-  /** 运行时不可用时的采集兜底：仍然真实调用连接器，只是不经过 agent 循环。 */
+  /**
+   * 运行时不可用时的采集兜底：仍然真实调用连接器，只是不经过 agent 循环。
+   *
+   * 按来源隔离：一个来源失败只记进轨迹，不打断其余来源，也不丢掉已采到的素材。
+   */
   async function collectAndWriteFallback({ runId, c, connectors, signal }) {
     for (const source of connectors) {
+      // 整轮已被取消（超时或用户取消）：立即停手，不再写库或记事件。
+      // 之前这里继续跑完剩余来源，会在调用方关库后写 event，产生悬空的异步活动。
+      if (signal?.aborted) return;
       if (db.prepare("SELECT state FROM runs WHERE id=?").get(runId)?.state === "failed") return;
       await waitCollector();
-      try { await collect(db, runId, source, { signal }); } finally { releaseCollector(); }
+      try {
+        const outcome = await collectDetailed(db, runId, source, { signal });
+        if (signal?.aborted) return;
+        if (Object.keys(outcome.failures || {}).length) {
+          event(db, runId, "collector.failure", {
+            connectorId: source.id,
+            connectorName: source.name,
+            status: outcome.status,
+            itemCount: outcome.ids?.length || 0,
+            failures: outcome.failures,
+          });
+        }
+      } catch (error) {
+        // 取消不是来源失败：原样抛出，由上层按超时/取消收尾。
+        if (signal?.aborted || error?.name === "AbortError") throw error;
+        // 其余异常（落库等）只记录，不中断整轮。
+        event(db, runId, "collector.failure", { connectorId: source.id, connectorName: source.name, error: error.message });
+      } finally { releaseCollector(); }
     }
   }
 

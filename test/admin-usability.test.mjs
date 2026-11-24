@@ -208,3 +208,106 @@ test("settlement tolerates a run already finished elsewhere", () => {
   assert.equal(db.prepare("SELECT state FROM runs WHERE id=?").get(run).state, "published");
   db.close();
 });
+
+/* ---------------------------------------- 失效连接器引用不能挡住保存 */
+
+test("编辑器不提交界面上看不见的连接器（旧实例残留）", () => {
+  const { db, user } = fixture();
+  // 模拟升级前的老频道：还挂着已被标记为 removed 的旧连接器。
+  db.prepare("INSERT INTO connectors(id,name,kind,config_json,enabled,removed,source,created_at) VALUES(?,?,?,?,1,1,'unknown',?)")
+    .run("legacy-connector", "旧实例", "hn", "{}", new Date().toISOString());
+  const channelId = createChannel(db, user.id, {
+    name: "老频道",
+    prompt: "p",
+    schedule: { mon: ["08:00"] },
+    connectorIds: ["legacy-connector", CONNECTOR_INSTANCES[0].id],
+  });
+  const channel = db.prepare("SELECT * FROM channels WHERE id=?").get(channelId);
+  const connectors = db.prepare("SELECT id,name,kind FROM connectors WHERE removed=0 ORDER BY name").all();
+
+  const html = channelEditorModal({ id: "m", users: [{ id: user.id, name: "admin" }], connectors, channel });
+
+  // 关键：失效引用既不能出现在隐藏字段里（会让保存被拒），也不能只出现在胶囊里（用户以为它还在）。
+  assert.doesNotMatch(html, /value="legacy-connector"/, "失效连接器不得出现在隐藏字段");
+  assert.doesNotMatch(html, /data-connector-chip="legacy-connector"/, "失效连接器不得渲染成胶囊");
+  assert.match(html, new RegExp(`value="${CONNECTOR_INSTANCES[0].id}"`), "可用连接器必须保留");
+  // 用户要被告知发生了什么，否则只会看到「未选择连接器」。
+  assert.match(html, /已停用或已移除的连接器/, "失效引用要被明确提示");
+});
+
+test("只有失效引用时编辑器显示未选择并有提示", () => {
+  const { db, user } = fixture();
+  db.prepare("INSERT INTO connectors(id,name,kind,config_json,enabled,removed,source,created_at) VALUES(?,?,?,?,0,0,'unknown',?)")
+    .run("disabled-connector", "已停用实例", "rss", "{}", new Date().toISOString());
+  const channelId = createChannel(db, user.id, { name: "停用频道", prompt: "p", connectorIds: ["disabled-connector"] });
+  const channel = db.prepare("SELECT * FROM channels WHERE id=?").get(channelId);
+  // 页面只把「可用」连接器交给编辑器，这里沿用同一口径。
+  const connectors = db.prepare("SELECT id,name,kind FROM connectors WHERE removed=0 AND enabled=1 ORDER BY name").all();
+
+  const html = channelEditorModal({ id: "m", users: [{ id: user.id, name: "admin" }], connectors, channel });
+  assert.doesNotMatch(html, /value="disabled-connector"/, "已停用连接器不得出现在隐藏字段");
+  assert.match(html, /data-empty/, "没有可用选择时显示空状态");
+  assert.match(html, /已停用或已移除的连接器/, "要告诉用户原因");
+});
+
+/* ------------------------------------------- 日报软删除 */
+
+test("删除日报是软删除：从列表消失但记录与素材保留", async () => {
+  const { root, db, user } = fixture();
+  const { addItem, publishBrief, softDeleteBrief, transitionRun, createRun } = await import("../src/domain.mjs");
+  const channelId = createChannel(db, user.id, { name: "频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const runId = createRun(db, channelId);
+  transitionRun(db, runId, "collecting");
+  const itemId = addItem(db, { runId, connectorId: CONNECTOR_INSTANCES[0].id, title: "素材", url: "https://e.test/x", content: "raw", root });
+  transitionRun(db, runId, "writing");
+  const briefId = publishBrief(db, {
+    runId, channelId, title: "要删的一期",
+    sections: [{ title: "组", connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "素材", summary: "s", itemIds: [itemId] }] }],
+    memorySummary: "m",
+  });
+
+  const first = softDeleteBrief(db, briefId);
+  assert.deepEqual(first, { found: true, changed: true });
+  // 幂等：再删一次不报错也不改时间戳
+  const stamp = db.prepare("SELECT deleted_at FROM briefs WHERE id=?").get(briefId).deleted_at;
+  assert.deepEqual(softDeleteBrief(db, briefId), { found: true, changed: false });
+  assert.equal(db.prepare("SELECT deleted_at FROM briefs WHERE id=?").get(briefId).deleted_at, stamp, "重复删除不应更新时间");
+
+  // 数据都还在：日报行、素材引用、素材原文
+  assert.ok(db.prepare("SELECT id FROM briefs WHERE id=?").get(briefId), "日报记录保留");
+  assert.ok(db.prepare("SELECT id FROM items WHERE id=?").get(itemId), "素材记录保留");
+  const path = db.prepare("SELECT content_path FROM items WHERE id=?").get(itemId).content_path;
+  const { readFileSync } = await import("node:fs");
+  assert.equal(readFileSync(path, "utf8"), "raw", "素材原文保留");
+
+  // 不存在的日报
+  assert.deepEqual(softDeleteBrief(db, "does-not-exist"), { found: false, changed: false });
+});
+
+test("删除的日报不再出现在后台列表与运行详情", async () => {
+  const { root, db, user } = fixture();
+  const { addItem, publishBrief, softDeleteBrief, transitionRun, createRun } = await import("../src/domain.mjs");
+  const { briefsPage, runDetailPage } = await import("../src/admin/pages.mjs");
+  const channelId = createChannel(db, user.id, { name: "频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const mk = title => {
+    const runId = createRun(db, channelId);
+    transitionRun(db, runId, "collecting");
+    const itemId = addItem(db, { runId, connectorId: CONNECTOR_INSTANCES[0].id, title: "i", url: "https://e.test/x", content: "r", root });
+    transitionRun(db, runId, "writing");
+    const id = publishBrief(db, { runId, channelId, title, sections: [{ title: "g", connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "i", summary: "s", itemIds: [itemId] }] }], memorySummary: "m" });
+    return { id, runId };
+  };
+  const kept = mk("保留期");
+  const doomed = mk("删除期");
+  softDeleteBrief(db, doomed.id);
+
+  const ctx = { db, all: (sql, ...a) => db.prepare(sql).all(...a), get: (sql, ...a) => db.prepare(sql).get(...a), user, counts: { channels: 1, briefs: 1, runs: 2, connectors: 1, providers: 0, users: 1, pending: 0, subscriptions: 0 } };
+  const html = briefsPage(ctx);
+  assert.ok(html.includes("保留期"), "未删除的仍在列表");
+  assert.ok(!html.includes("删除期"), "已删除的不在列表");
+
+  // 运行详情里也不再显示这一期
+  const runRow = db.prepare("SELECT * FROM runs WHERE id=?").get(doomed.runId);
+  const runHtml = runDetailPage(ctx, { run: runRow });
+  assert.ok(!runHtml.includes("删除期"), "运行详情不再展示已删除的日报");
+});

@@ -56,8 +56,10 @@ test("brief sections group by source connector and keep itemIds resolvable", asy
   const secondItem = addItem(db, { runId, connectorId: secondConnectorId, title: "另一条", url: "https://e.test/2", content: "raw-2", root });
   transitionRun(db, runId, "writing");
 
+  // 组标题按连接器当前名称渲染（清单会随代码更换，这里跟着常量走，不写死名字）。
+  const firstConnectorName = CONNECTOR_INSTANCES[0].name;
   const sections = [
-    { title: "HN 首页", connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "安全条目", summary: "s1", itemIds: [firstItem] }] },
+    { title: firstConnectorName, connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "安全条目", summary: "s1", itemIds: [firstItem] }] },
     { title: "第二个源", connectorId: secondConnectorId, items: [{ title: "另一条", summary: "s2", itemIds: [secondItem] }] },
   ];
   const briefId = publishBrief(db, { runId, channelId, title: "一期", sections, memorySummary: "m" });
@@ -248,7 +250,7 @@ test("admin pages render traces, sub-agent drill-down and read-only connectors",
   transitionRun(db, runId, "writing");
   const briefId = publishBrief(db, {
     runId, channelId, title: "安全一期",
-    sections: [{ title: "HN 首页", connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "OpenSSL 溢出入侵", summary: "高危", itemIds: [itemId] }] }],
+    sections: [{ title: CONNECTOR_INSTANCES[0].name, connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "OpenSSL 溢出入侵", summary: "高危", itemIds: [itemId] }] }],
   });
 
   const recorder = createRecorder(db, runId);
@@ -309,7 +311,7 @@ test("admin pages render traces, sub-agent drill-down and read-only connectors",
     const briefHtml = await (await get(`/admin/briefs/${briefId}`)).text();
     // 日报详情拆成两块：精写正文 + 本期全部素材（按来源连接器分组，供核对）。
     assert.match(briefHtml, /本期全部素材/, "管理员要能看到这一期采到的全部素材");
-    assert.match(briefHtml, /HN 首页/, "全部素材按来源连接器分组");
+    assert.ok(briefHtml.includes(CONNECTOR_INSTANCES[0].name), "全部素材按来源连接器分组");
   } finally {
     child.kill();
   }
