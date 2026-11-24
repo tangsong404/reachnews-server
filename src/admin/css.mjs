@@ -149,6 +149,31 @@ table.tbl{width:100%;border-collapse:collapse;table-layout:auto}
 .badge.live{background:var(--indigo-soft);color:var(--indigo)}
 .pill{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--mist);font-size:11px;color:var(--muted);font-family:var(--mono);border:1px solid var(--line-2)}
 
+/* ---------- 技能页：上传区与只读正文 ---------- */
+.dropzone{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+  padding:32px 20px;border:1.5px dashed var(--line-2);border-radius:var(--radius-card);
+  background:var(--mist);cursor:pointer;text-align:center;transition:border-color .12s,background .12s}
+.dropzone:hover{border-color:var(--indigo);background:var(--indigo-soft)}
+.dropzone.is-dragging{border-color:var(--indigo);background:var(--indigo-soft)}
+.dropzone.has-file{border-style:solid;border-color:var(--positive);background:var(--positive-soft)}
+.dropzone.is-invalid{border-color:var(--negative);background:var(--negative-soft)}
+.dropzone-input{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+  clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.dropzone-icon{font-size:20px;line-height:1;color:var(--indigo);font-family:var(--mono)}
+.dropzone-main{font-size:13px;font-weight:500;color:var(--ink);word-break:break-all;max-width:100%}
+.dropzone-sub{font-size:11.5px;color:var(--muted-2)}
+.upload-hint{margin-top:14px;font-size:12px}
+.upload-hint > summary{cursor:pointer;color:var(--muted);padding:4px 0}
+.upload-hint > summary:hover{color:var(--ink)}
+.upload-hint .note{margin-top:8px}
+.agents-form{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.skill-readonly{margin:0;padding:12px 14px;background:var(--mist);border:1px solid var(--line);
+  border-radius:var(--radius-control);font-family:var(--mono);font-size:11.5px;line-height:1.65;
+  white-space:pre-wrap;word-break:break-word;max-height:340px;overflow:auto;color:var(--ink-2)}
+.empty-inline{padding:28px 20px;text-align:center}
+.empty-inline .empty-title{font-size:13px;font-weight:500;color:var(--ink-2)}
+.empty-inline .empty-sub{margin-top:4px;font-size:12px;color:var(--muted-2)}
+
 /* ---------- 运行轨迹：Cursor 式折叠时间线 ---------- */
 .tl-agent,.tl-row{background:var(--card);border:1px solid var(--line);border-radius:var(--radius-control);margin-bottom:8px;overflow:hidden}
 .tl-agent>.tl-body{padding:8px 12px 12px}
@@ -171,7 +196,7 @@ table.tbl{width:100%;border-collapse:collapse;table-layout:auto}
 /* 长入参/长结果：展开后也不撑破页面 */
 .tc-full{white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto;background:var(--mist);border-radius:6px;padding:8px 10px;margin-top:6px;font-size:11.5px}
 .mono-prompt{font-family:var(--mono);font-size:12px;line-height:1.6;white-space:pre;overflow-x:auto}
-.week-pill.is-wide{width:auto;padding:0 14px;border-radius:999px}
+.week-pill.is-wide{width:auto;padding:0 14px;border-radius:999px;font-size:12px}
 
 /* ---------- 表单 ---------- */
 .form{display:grid;gap:16px}

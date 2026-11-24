@@ -359,6 +359,100 @@ const MODAL_SCRIPT = `<script>
       }
     }
   });
+
+  // 技能绑定到哪些 agent：点圆形按钮切换，并同步隐藏字段供表单提交。
+  document.querySelectorAll("[data-skill-agents]").forEach(function(form){
+    var hidden = form.querySelector("[data-skill-agents-hidden]");
+    if (!hidden) return;
+    form.querySelectorAll("[data-skill-agent]").forEach(function(btn){
+      btn.addEventListener("click", function(){
+        var role = btn.getAttribute("data-skill-agent");
+        var on = btn.getAttribute("aria-pressed") === "true";
+        var next = !on;
+        btn.setAttribute("aria-pressed", next ? "true" : "false");
+        btn.classList.toggle("is-on", next);
+        if (next) {
+          if (!hidden.querySelector('input[value="' + role + '"]')) {
+            var input = document.createElement("input");
+            input.type = "hidden";
+            input.name = "agents";
+            input.value = role;
+            hidden.appendChild(input);
+          }
+        } else {
+          hidden.querySelectorAll('input[name="agents"]').forEach(function(input){
+            if (input.value === role) input.remove();
+          });
+        }
+      });
+    });
+  });
+
+  // 技能上传：把原生 file input 藏在虚线区里，点击与拖拽都落在这块区域上。
+  document.querySelectorAll("[data-dropzone-input]").forEach(function(input){
+    var zone = input.closest("[data-dropzone]");
+    if (!zone) return;
+    var form = input.closest("[data-upload-form]");
+    var submit = form ? form.querySelector("[data-upload-submit]") : null;
+    var main = zone.querySelector("[data-dropzone-main]");
+    var sub = zone.querySelector("[data-dropzone-sub]");
+
+    function humanSize(bytes){
+      if (bytes < 1024) return bytes + " B";
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+      return (bytes / 1024 / 1024).toFixed(1) + " MB";
+    }
+
+    function reflect(){
+      var file = input.files && input.files[0];
+      if (file) {
+        // 选中后同一区域内显示文件名与大小，并允许重新选择
+        main.textContent = file.name;
+        sub.textContent = humanSize(file.size) + " · 点击可重新选择";
+        zone.classList.add("has-file");
+        if (submit) submit.disabled = false;
+        // 扩展名不合规时直接拦下，不必等提交后再报错
+        if (!/\.(zip|skill)$/i.test(file.name)) {
+          sub.textContent = "只接受 .zip 或 .skill 文件";
+          zone.classList.add("is-invalid");
+          if (submit) submit.disabled = true;
+        } else {
+          zone.classList.remove("is-invalid");
+        }
+      } else {
+        main.textContent = "点击选择或把 zip 拖到这里";
+        sub.textContent = "单个 zip，可包含多个技能目录";
+        zone.classList.remove("has-file", "is-invalid");
+        if (submit) submit.disabled = true;
+      }
+    }
+
+    input.addEventListener("change", reflect);
+
+    // 拖拽：dragover 必须 preventDefault 才能接收 drop。
+    ["dragenter", "dragover"].forEach(function(type){
+      zone.addEventListener(type, function(e){
+        e.preventDefault();
+        zone.classList.add("is-dragging");
+      });
+    });
+    ["dragleave", "dragend"].forEach(function(type){
+      zone.addEventListener(type, function(e){
+        e.preventDefault();
+        zone.classList.remove("is-dragging");
+      });
+    });
+    zone.addEventListener("drop", function(e){
+      e.preventDefault();
+      zone.classList.remove("is-dragging");
+      var files = e.dataTransfer && e.dataTransfer.files;
+      if (!files || !files.length) return;
+      // 拖入只是选中，不自动提交
+      input.files = files;
+      reflect();
+    });
+  });
+
 })();
 </script>`;
 
