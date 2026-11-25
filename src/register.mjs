@@ -9,13 +9,15 @@
  * - 邮箱暂不验证，但必须合法且唯一，可用于登录。
  * - 注册成功直接返回会话凭证，客户端不用再登录一次。
  */
-import { createUser, ownedChannelCount } from "./domain.mjs";
+import { createUser, ownedChannelCount, PASSWORD_MIN_LENGTH } from "./domain.mjs";
 import { checkInvite, consumeInvite } from "./invites.mjs";
 import { DEFAULT_TIER } from "./plans.mjs";
+import { verifyCode, consumeVerification } from "./verification.mjs";
 
 /** 只做形状校验，不追求 RFC 5322 完备——真正的有效性由「能否收到信」决定，而本版本不发信。 */
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-export const PASSWORD_MIN_LENGTH = 8;
+// 密码下限从 domain 引入，避免与 hashPassword 的校验各写一份。
+export { PASSWORD_MIN_LENGTH } from "./domain.mjs";
 export const NICKNAME_MAX_LENGTH = 40;
 
 export function normalizeEmail(value) {
@@ -69,10 +71,24 @@ export function validateRegistration(db, input = {}) {
  *
  * `createSession` 由调用方注入（它依赖 server 的会话实现），保持本模块可单测。
  */
-export function registerAccount(db, input = {}, { createSession } = {}) {
+export function registerAccount(db, input = {}, { createSession, mailConfigured = false } = {}) {
   const validation = validateRegistration(db, input);
   if (!validation.ok) return { ok: false, status: validation.status ?? 400, ...validation };
   const { nickname, email, password } = validation.value;
+
+  // 邮箱验证码：仅当 SMTP 已配置时才要求（未配置时降级，见 brief 的降级表）。
+  // 校验失败绝不能消耗邀请码——顺序上放在邀请码核销之前就保证了这点。
+  // 先校验、**不消费**：此时邀请码还没查过，若邀请码无效就把验证码烧掉，
+  // 用户得重新等 60 秒才能再试——白白浪费一次 SMTP 额度。
+  // 消费放到事务内、所有校验都通过之后。
+  let verificationRecordId = null;
+  if (mailConfigured) {
+    const code = String(input.emailCode ?? input.email_code ?? "").trim();
+    if (!code) return { ok: false, status: 400, code: "email_code_required", message: "请填写邮箱验证码" };
+    const checked = verifyCode(db, { email, purpose: "register", code });
+    if (!checked.ok) return { ok: false, status: 400, code: checked.code, message: checked.message };
+    verificationRecordId = checked.recordId;
+  }
 
   const inviteCheck = checkInvite(db, input.inviteCode);
   if (!inviteCheck.ok) {
@@ -90,6 +106,10 @@ export function registerAccount(db, input = {}, { createSession } = {}) {
       db.exec("ROLLBACK");
       return { ok: false, status: 400, code: "invite_used", message: "该邀请码已被使用" };
     }
+
+    // 走到这里说明字段、验证码、邀请码都过了；现在才把验证码标记为已用，
+    // 与建号在同一事务里，任一步失败都一起回滚。
+    if (verificationRecordId) consumeVerification(db, verificationRecordId);
 
     // createUser 内部完成 bcrypt；不要在这里再算一次，两次哈希只会拖慢注册。
     const created = createUser(db, { name: nickname, email, password, tier });

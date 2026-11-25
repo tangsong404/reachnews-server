@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS presets (id TEXT PRIMARY KEY, name TEXT NOT NULL, pro
 CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT, payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admin_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), token_hash TEXT UNIQUE NOT NULL, scope TEXT NOT NULL DEFAULT 'admin', expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admin_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+-- 邮箱验证码：只存哈希，不存明文。用途区分 register / reset-password。
+CREATE TABLE IF NOT EXISTS email_verifications (id TEXT PRIMARY KEY, email TEXT NOT NULL, purpose TEXT NOT NULL, code_hash TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, consumed_at TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, request_ip TEXT);
 
 -- 三个 agent 各自的提示词覆盖值。空表表示全部使用内置默认。
 -- role: channel（主 agent）/ collector（采集）/ writer（写作）
@@ -59,7 +61,8 @@ CREATE INDEX IF NOT EXISTS idx_briefs_channel_created ON briefs(channel_id, crea
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
 CREATE INDEX IF NOT EXISTS idx_agent_traces_run ON agent_traces(run_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_agent_steps_trace ON agent_steps(trace_id, seq);
-CREATE INDEX IF NOT EXISTS idx_agent_tool_calls_step ON agent_tool_calls(step_id, seq);`);
+CREATE INDEX IF NOT EXISTS idx_agent_tool_calls_step ON agent_tool_calls(step_id, seq);
+CREATE INDEX IF NOT EXISTS idx_email_verifications_lookup ON email_verifications(email, purpose, created_at DESC);`);
   migrate(db);
   db.prepare("INSERT OR REPLACE INTO schema_meta(key,value) VALUES ('version',?)").run(String(SCHEMA_VERSION));
   return db;

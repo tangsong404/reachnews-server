@@ -807,7 +807,7 @@ export function auditPage(ctx) {
 
 /* ----------------------------------------------------------------- settings */
 
-export function settingsPage(ctx, { ok = "", bad = "" } = {}) {
+export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = null } = {}) {
   const get = (key, fallback) => {
     const row = ctx.get("SELECT value FROM admin_settings WHERE key=?", key);
     return row ? Number(row.value) || fallback : fallback;
@@ -817,7 +817,7 @@ export function settingsPage(ctx, { ok = "", bad = "" } = {}) {
   const timeZone = ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai";
   const body = `
     ${flashes(ok, bad)}
-    <div class="cols-2">
+    <div class="cols-2 cols-top">
       <section class="card">
         <div class="card-head"><h2>并发与运行配置</h2></div>
         <div class="card-pad">
@@ -833,6 +833,71 @@ export function settingsPage(ctx, { ok = "", bad = "" } = {}) {
             </div>
             <div class="note">并发上限保存在数据库中，服务重启后生效；时区即时生效。都不会中断正在进行的运行。</div>
             <button class="btn primary">保存配置</button>
+          </form>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>邮件（SMTP）</h2>
+          <span class="meta">${mail?.configured ? "已配置" : "未配置"}</span>
+        </div>
+        <div class="card-body">
+          ${mail?.configured
+            ? `<div class="note">已配置。注册时会要求邮箱验证码。</div>`
+            : `<div class="note warn">未配置。此时注册不要求邮箱验证码——邮箱真实性暂无保障；找回密码也不可用。填好并测试通过后自动启用。</div>`}
+          <form method="post" action="/admin/mail" class="form" style="margin-top:14px">
+            <div class="field-row">
+              <div class="field"><label for="m-host">SMTP 主机</label><input class="inp mono" id="m-host" name="host" value="${esc(mail?.host || "")}" placeholder="smtp.example.com" required></div>
+              <div class="field"><label for="m-port">端口</label><input class="inp" id="m-port" name="port" type="number" min="1" max="65535" value="${esc(String(mail?.port || 587))}" required></div>
+            </div>
+            <div class="field-row">
+              <div class="field"><label for="m-secure">加密方式</label>
+                <select class="inp" id="m-secure" name="secure">
+                  ${[["starttls","STARTTLS（通常 587）"],["tls","TLS（通常 465）"],["none","不加密（仅内网）"]].map(([v,l]) => `<option value="${v}"${(mail?.secure || "starttls") === v ? " selected" : ""}>${l}</option>`).join("")}
+                </select>
+              </div>
+              <div class="field"><label for="m-user">用户名</label><input class="inp mono" id="m-user" name="user" value="${esc(mail?.user || "")}" placeholder="可选，通常是邮箱地址"></div>
+            </div>
+            <div class="field">
+              <label for="m-pass">密码</label>
+              <input class="inp mono" id="m-pass" name="password" type="password" autocomplete="off" value="" placeholder="${mail?.hasPassword ? "已配置，留空表示不修改" : "授权码或密码"}">
+              <span class="hint">${mail?.hasPassword ? `当前已配置（${esc(mail.passwordMask)}），留空即保持不变。` : "加密存储，保存后只显示掩码。"}</span>
+            </div>
+            <div class="field-row">
+              <div class="field"><label for="m-from">发件人地址</label><input class="inp mono" id="m-from" name="from" type="email" value="${esc(mail?.from || "")}" placeholder="noreply@example.com" required></div>
+              <div class="field"><label for="m-fromname">发件人显示名</label><input class="inp" id="m-fromname" name="fromName" value="${esc(mail?.fromName || "")}" placeholder="Reach News"></div>
+            </div>
+            <button class="btn primary">保存邮件配置</button>
+          </form>
+          <form method="post" action="/admin/mail/test" class="form" style="margin-top:12px">
+            <div class="field">
+              <label for="m-testto">测试收件人</label>
+              <input class="inp" id="m-testto" name="testTo" type="email" placeholder="you@example.com">
+              <span class="hint">会真实发一封信，用来确认主机、端口、加密方式与凭据是否可用。</span>
+            </div>
+            <button class="btn">发送测试邮件</button>
+          </form>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>人机验证（hCaptcha）</h2>
+          <span class="meta">${captcha?.configured ? "已配置" : "未配置"}</span>
+        </div>
+        <div class="card-body">
+          ${captcha?.configured
+            ? `<div class="note">已配置。注册与找回密码会要求通过图形验证。</div>`
+            : `<div class="note warn">未配置。此时不要求图形验证——注册接口没有防脚本能力。填好 site key 与 secret 后自动启用。</div>`}
+          <form method="post" action="/admin/captcha" class="form" style="margin-top:14px">
+            <div class="field"><label for="c-site">Site Key</label><input class="inp mono" id="c-site" name="siteKey" value="${esc(captcha?.siteKey || "")}" placeholder="10000000-ffff-ffff-ffff-000000000001"></div>
+            <div class="field">
+              <label for="c-secret">Secret</label>
+              <input class="inp mono" id="c-secret" name="secret" type="password" autocomplete="off" value="" placeholder="${captcha?.hasSecret ? "已配置，留空表示不修改" : "hCaptcha secret"}">
+              <span class="hint">${captcha?.hasSecret ? `当前已配置（${esc(captcha.secretMask)}），留空即保持不变。` : "加密存储，保存后只显示掩码。"}</span>
+            </div>
+            <button class="btn primary">保存人机验证配置</button>
           </form>
         </div>
       </section>

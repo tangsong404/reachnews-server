@@ -123,10 +123,18 @@ export function enabledOwnedChannelCount(db, userId) {
 /* ---------------------------------------------------------------- 后台登录 */
 
 export const BCRYPT_ROUNDS = 12;
+/**
+ * 密码长度下限。
+ *
+ * 只在这里定义一次：hashPassword、注册校验、改密码校验都引用它。
+ * 之前这个数字在 hashPassword 里硬编码、注册模块又写了一份，
+ * 改一处漏一处的风险是实打实的。
+ */
+export const PASSWORD_MIN_LENGTH = 8;
 
 /** 生成 bcrypt 哈希（$2a$ 标准格式），永不返回明文。 */
 export function hashPassword(password) {
-  if (typeof password !== "string" || password.length < 8) throw new Error("密码至少 8 位");
+  if (typeof password !== "string" || password.length < PASSWORD_MIN_LENGTH) throw new Error(`密码至少 ${PASSWORD_MIN_LENGTH} 位`);
   return bcrypt.hashSync(password, BCRYPT_ROUNDS);
 }
 
@@ -136,6 +144,94 @@ export function setPassword(db, userId, password) {
   const result = db.prepare("UPDATE users SET password_hash=? WHERE id=?").run(hash, userId);
   if (result.changes === 0) throw new Error("用户不存在");
   return true;
+}
+
+/** 昵称长度上限，与注册校验共用同一个数字。 */
+export const NICKNAME_MAX_LENGTH = 40;
+
+/**
+ * 改昵称。
+ *
+ * 昵称是登录标识之一，所以必须唯一且不能是空白。
+ * 校验顺序与注册一致（先判空、再判长度、最后判冲突），
+ * 让客户端对同一套错误码写一次文案就够。
+ */
+export function updateNickname(db, userId, rawName) {
+  const name = typeof rawName === "string" ? rawName.trim() : "";
+  if (!name) return { ok: false, status: 400, code: "nickname_required", message: "昵称不能为空" };
+  if (name.length > NICKNAME_MAX_LENGTH) {
+    return { ok: false, status: 400, code: "nickname_too_long", message: `昵称最多 ${NICKNAME_MAX_LENGTH} 个字符` };
+  }
+  const current = db.prepare("SELECT id, name FROM users WHERE id=?").get(userId);
+  if (!current) return { ok: false, status: 404, code: "not_found", message: "用户不存在" };
+  if (current.name === name) return { ok: true, name };  // 改成一样的值不算错误
+
+  const taken = db.prepare("SELECT id FROM users WHERE name=? AND id != ?").get(name, userId);
+  if (taken) return { ok: false, status: 409, code: "nickname_taken", message: "该昵称已被使用" };
+
+  db.prepare("UPDATE users SET name=? WHERE id=?").run(name, userId);
+  event(db, null, "user.nickname.update", { userId, from: current.name, to: name });
+  return { ok: true, name };
+}
+
+/**
+ * 改密码。
+ *
+ * 必须提供当前密码（防拿了手机的人直接改）。
+ * 成功后**只踢掉其他设备**的会话，保留当前这次请求所用的 token——
+ * 否则用户改完密码会被自己弹回登录页，观感很差。
+ */
+export function changePassword(db, userId, { currentPassword, newPassword, newPasswordConfirm } = {}, { keepTokenHash = null } = {}) {
+  const newValue = typeof newPassword === "string" ? newPassword : "";
+  const confirm = typeof newPasswordConfirm === "string" ? newPasswordConfirm : "";
+
+  if (!newValue) return { ok: false, status: 400, code: "password_required", message: "新密码不能为空" };
+  if (newValue.length < PASSWORD_MIN_LENGTH) {
+    return { ok: false, status: 400, code: "password_too_short", message: `密码至少 ${PASSWORD_MIN_LENGTH} 位` };
+  }
+  if (!confirm) return { ok: false, status: 400, code: "password_confirm_required", message: "请再次输入新密码" };
+  if (newValue !== confirm) return { ok: false, status: 400, code: "password_mismatch", message: "两次输入的密码不一致" };
+
+  const row = db.prepare("SELECT id, password_hash FROM users WHERE id=?").get(userId);
+  if (!row) return { ok: false, status: 404, code: "not_found", message: "用户不存在" };
+  if (!row.password_hash) return { ok: false, status: 400, code: "password_not_set", message: "该账号尚未设置密码" };
+
+  const currentValue = typeof currentPassword === "string" ? currentPassword : "";
+  if (!currentValue || !bcrypt.compareSync(currentValue, row.password_hash)) {
+    // 与 token 失效同为 401，不额外暴露"密码错"与"账号异常"的区别。
+    return { ok: false, status: 401, code: "unauthorized", message: "当前密码不正确" };
+  }
+  if (newValue === currentValue) {
+    return { ok: false, status: 400, code: "password_same_as_current", message: "新密码不能与当前密码相同" };
+  }
+
+  const hash = bcrypt.hashSync(newValue, BCRYPT_ROUNDS);
+  db.prepare("UPDATE users SET password_hash=? WHERE id=?").run(hash, userId);
+
+  // 只保留当前 token，其他会话一律清掉。
+  const removed = keepTokenHash
+    ? db.prepare("DELETE FROM admin_sessions WHERE user_id=? AND token_hash != ?").run(userId, keepTokenHash).changes
+    : db.prepare("DELETE FROM admin_sessions WHERE user_id=?").run(userId).changes;
+
+  event(db, null, "user.password.change", { userId, revokedSessions: removed });
+  return { ok: true, revokedOtherSessions: removed };
+}
+
+/**
+ * 删除头像。
+ *
+ * 幂等：本来就没有头像时也返回成功，客户端不必区分。
+ * 返回旧的磁盘路径，让调用方负责删文件（本层不碰文件系统）。
+ */
+export function clearAvatar(db, userId) {
+  const row = db.prepare("SELECT avatar_path FROM users WHERE id=?").get(userId);
+  if (!row) return { ok: false, status: 404, code: "not_found", message: "用户不存在" };
+  const previous = row.avatar_path || null;
+  if (previous) {
+    db.prepare("UPDATE users SET avatar_path=NULL WHERE id=?").run(userId);
+    event(db, null, "user.avatar.clear", { userId });
+  }
+  return { ok: true, previousPath: previous };
 }
 
 /** 按用户名 + 密码校验；未设置密码的账号一律拒绝。 */

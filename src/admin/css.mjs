@@ -111,6 +111,9 @@ input,select,textarea{font:inherit;color:inherit}
 .cols-2 > .card{display:flex;flex-direction:column}
 .cols-2 > .card > .card-body,.cols-2 > .card > .rows{flex:1}
 .cols-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+/* 顶部对齐的双列：卡片高度差异大时（如设置页），不强行拉平，避免短卡留下大片空白 */
+.cols-2.cols-top{align-items:start}
+.cols-2.cols-top > .card > .card-body{flex:none}
 .cols-main{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:16px;align-items:start}
 
 /* ---------- KPI 卡：指标名、数字、变化率 ---------- */

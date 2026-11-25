@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser } from "./domain.mjs";
+import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser, updateNickname, changePassword, clearAvatar, findAccountByIdentifier, hashPassword, PASSWORD_MIN_LENGTH } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { syncConnectors, connectorCredentials } from "./connector-catalog.mjs";
@@ -10,6 +10,9 @@ import { capabilities, canUseAsk, channelLimit, quotaError, tierOptions, isTier,
 import { createInvite, checkInvite, revokeInvite, listInvites, inviteStats, ensureInviteTable } from "./invites.mjs";
 import { registerAccount } from "./register.mjs";
 import { saveAvatar, readAvatar, removeAvatar, contentTypeFor, avatarRoot, MAX_AVATAR_BYTES } from "./avatars.mjs";
+import { saveMailConfig, readMailConfig, mailConfigured, mailConfigForDisplay, sendMail, sendTestMail, sendVerificationMail } from "./mail.mjs";
+import { saveCaptchaConfig, captchaConfigured, captchaConfigForDisplay, verifyCaptcha } from "./captcha.mjs";
+import { checkSendRate, issueCode, discardCode, verifyCode, consumeVerification, ensureVerificationTable, clearCodes, normalizeEmail } from "./verification.mjs";
 import { saveCredential, clearCredential, configuredKeys, saveProxySetting, readProxySettings, proxyConfigured, applyProxySettings, maskValue, PROXY_KEYS } from "./connector-credentials.mjs";
 import { AGENT_ROLES, setAgentPrompt } from "./agent-config.mjs";
 import { parseAndValidateSkill, saveSkill, getSkill, setSkillEnabled, setSkillAgents, deleteSkill } from "./skills.mjs";
@@ -306,6 +309,16 @@ function tokenFromCookie(req) {
 const SESSION_TTL_MS = 7 * 86400000;
 const LOGIN_WINDOW_MS = 5 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 5;
+
+/**
+ * 凭据加密密钥。
+ *
+ * 连接器凭据、出口代理、SMTP 密码、hCaptcha secret 共用同一个密钥；
+ * 集中在一个函数里读取，避免各处分别去读环境变量而漏掉某一处。
+ */
+function credentialSecret() {
+  return process.env.REACH_CREDENTIAL_KEY || "";
+}
 
 /** 头像的对外 URL；客户端可以直接把它当 <img src>。 */
 function avatarUrlFor(userId) {
@@ -706,7 +719,7 @@ async function adminPost(req, res, path, query) {
     const password = input.password || "";
     const draftValues = { name, modalId: "modal-user" };
     if (!name) return backWithDraft(res, "/admin/users", "error", "用户名必填", user.id, "modal-user", draftValues);
-    if (password.length < 8) return backWithDraft(res, "/admin/users", "error", "密码至少 8 位", user.id, "modal-user", draftValues);
+    if (password.length < PASSWORD_MIN_LENGTH) return backWithDraft(res, "/admin/users", "error", `密码至少 ${PASSWORD_MIN_LENGTH} 位`, user.id, "modal-user", draftValues);
     if (db.prepare("SELECT 1 FROM users WHERE name=?").get(name)) return backWithDraft(res, "/admin/users", "error", "用户名已存在", user.id, "modal-user", draftValues);
     // 后台代建的账号默认 free：admin 不该靠「点一下创建」就发出去。
     const createdTier = isTier(input.tier) ? input.tier : DEFAULT_TIER;
@@ -723,7 +736,7 @@ async function adminPost(req, res, path, query) {
   if (path === "/admin/users/password") {
     const name = (input.name || "").trim();
     const password = input.password || "";
-    if (password.length < 8) return backWithDraft(res, "/admin/users", "error", "密码至少 8 位", user.id, "modal-reset-password", { name });
+    if (password.length < PASSWORD_MIN_LENGTH) return backWithDraft(res, "/admin/users", "error", `密码至少 ${PASSWORD_MIN_LENGTH} 位`, user.id, "modal-reset-password", { name });
     const target = db.prepare("SELECT id FROM users WHERE name=? ORDER BY created_at LIMIT 1").get(name);
     if (!target) return backWithDraft(res, "/admin/users", "error", "用户不存在", user.id, "modal-reset-password", { name });
     setPassword(db, target.id, password);
@@ -875,6 +888,41 @@ async function adminPost(req, res, path, query) {
     return backWith(res, "/admin/users", "ok", note);
   }
 
+  // 保存 SMTP 配置。密码走加密存储，留空表示不修改。
+  if (path === "/admin/mail") {
+    try {
+      saveMailConfig(db, input, { userId: user.id, secret: credentialSecret() });
+      audit(user.id, "mail.config.save", "setting", "smtp", { host: String(input.host || "").trim() });
+      return backWith(res, "/admin/settings", "ok", "SMTP 配置已保存");
+    } catch (configError) {
+      return backWith(res, "/admin/settings", "error", `保存失败：${configError.message}`);
+    }
+  }
+
+  // 发送测试邮件：真实建连发信，结果如实反馈。
+  if (path === "/admin/mail/test") {
+    const to = String(input.testTo || "").trim();
+    if (!to) return backWith(res, "/admin/settings", "error", "请填写测试收件人");
+    try {
+      const result = await sendTestMail(db, { to }, { secret: credentialSecret() });
+      audit(user.id, "mail.test.send", "setting", "smtp", { to });
+      return backWith(res, "/admin/settings", "ok", `测试邮件已发出（${result.elapsedMs}ms 内完成），请查收 ${to}`);
+    } catch (sendError) {
+      return backWith(res, "/admin/settings", "error", `发送失败：${sendError.message}`);
+    }
+  }
+
+  // 保存 hCaptcha 配置。secret 加密存储，留空表示不修改。
+  if (path === "/admin/captcha") {
+    try {
+      saveCaptchaConfig(db, input, { userId: user.id, secret: credentialSecret() });
+      audit(user.id, "captcha.config.save", "setting", "hcaptcha");
+      return backWith(res, "/admin/settings", "ok", "人机验证配置已保存");
+    } catch (configError) {
+      return backWith(res, "/admin/settings", "error", `保存失败：${configError.message}`);
+    }
+  }
+
   if (path === "/admin/settings") {
     for (const [key, max] of [["maxTotal", 64], ["maxCollectors", 32]]) {
       const value = Math.max(1, Math.min(max, Number(input[key]) || 1));
@@ -934,7 +982,11 @@ async function adminGet(req, res, path, query) {
   if (path === "/admin/invites") {
     return wrap(invitesPage(ctx, { ok, bad, tiers: tierOptions({ includeAdmin: false }) }));
   }
-  if (path === "/admin/settings") return wrap(settingsPage(ctx, { ok, bad }));
+  if (path === "/admin/settings") return wrap(settingsPage(ctx, {
+    ok, bad,
+    mail: mailConfigForDisplay(db, { secret: credentialSecret() }),
+    captcha: captchaConfigForDisplay(db, { secret: credentialSecret() }),
+  }));
   if (path === "/admin/agents") return wrap(agentsPage(ctx, { ok, bad }));
   if (path === "/admin/skills") {
     const viewId = query.searchParams.get("view");
@@ -1032,7 +1084,7 @@ async function route(req, res) {
         const input = await body(req);
         const name = (input.name || "").trim();
         const password = input.password || "";
-        if (!name || password.length < 8) return error(res, 400, "invalid_input", "name and an 8+ character password are required");
+        if (!name || password.length < PASSWORD_MIN_LENGTH) return error(res, 400, "invalid_input", `name and a ${PASSWORD_MIN_LENGTH}+ character password are required`);
         if (db.prepare("SELECT 1 FROM users WHERE name=?").get(name)) return error(res, 409, "conflict", "username already exists");
         const created = createUser(db, { name, password });
         audit(admin.id, "user.create", "user", created.id);
@@ -1091,11 +1143,100 @@ async function route(req, res) {
 
   if (path.startsWith("/api/v1/")) {
     // 登录接口本身不需要凭证。
+    // 请求邮箱验证码：注册与找回密码共用。公开端点。
+    // 无论邮箱是否已注册，响应保持一致，避免被用来探测账号存在性。
+    if (method === "POST" && path === "/api/v1/auth/email-code") {
+      const input = await body(req);
+      const purpose = String(input.purpose || "register");
+      const email = normalizeEmail(input.email);
+      if (purpose !== "register" && purpose !== "reset-password") {
+        return error(res, 400, "invalid_purpose", "purpose 只能是 register 或 reset-password");
+      }
+      if (!email) return error(res, 400, "email_required", "邮箱不能为空");
+
+      // 图形验证码先行：它是防刷的第一道闸，比邮箱限频更靠前。
+      const captcha = await verifyCaptcha(db, input.captchaToken, { secret: credentialSecret(), remoteIp: req.socket?.remoteAddress ?? null });
+      if (!captcha.ok) return error(res, 400, captcha.code, captcha.message);
+
+      const generic = { message: "如果该邮箱可以接收验证码，我们已经发送" };
+
+      // 找回密码只对已存在的账号发信；但对外措辞与成功一致，不泄露注册状态。
+      // 变量提到外层：审计要用它，而注册用途下它本就不该有值（账号还不存在）。
+      let account = null;
+      if (purpose === "reset-password") {
+        account = findAccountByIdentifier(db, email);
+        if (!account || account.deleted_at) return json(res, 200, generic);
+      }
+
+      if (!mailConfigured(db)) {
+        return error(res, 503, "mail_not_configured", "邮件服务尚未配置，暂时无法发送验证码；请联系管理员");
+      }
+
+      const rate = checkSendRate(db, email);
+      if (!rate.ok) {
+        return json(res, 429, { error: { code: rate.code, message: rate.message }, retryAfterSeconds: rate.retryAfterSeconds }, { "retry-after": String(rate.retryAfterSeconds) });
+      }
+
+      const issued = issueCode(db, { email, purpose, requestIp: req.socket?.remoteAddress ?? null });
+      try {
+        await sendVerificationMail(db, { to: email, code: issued.code, purpose }, { secret: credentialSecret() });
+      } catch (sendError) {
+        // 发信失败要把刚占用的这条记录撤掉，否则用户白等 60 秒。
+        discardCode(db, issued.id);
+        return error(res, 502, "mail_send_failed", `验证码发送失败：${sendError.message}`);
+      }
+      audit(account?.id ?? null, "auth.email_code", "email", email, { purpose });
+      return json(res, 200, generic);
+    }
+
+    // 找回密码：验证码校验通过后直接设新密码。公开端点。
+    if (method === "POST" && path === "/api/v1/auth/reset-password") {
+      const input = await body(req);
+      const email = normalizeEmail(input.email);
+      const code = String(input.code || "").trim();
+      const newPassword = typeof input.newPassword === "string" ? input.newPassword : "";
+      const confirm = typeof input.newPasswordConfirm === "string" ? input.newPasswordConfirm : "";
+
+      if (!mailConfigured(db)) {
+        return error(res, 503, "mail_not_configured", "邮件服务尚未配置，暂时无法通过邮箱重置密码");
+      }
+      if (!email) return error(res, 400, "email_required", "邮箱不能为空");
+      if (!newPassword) return error(res, 400, "password_required", "新密码不能为空");
+      if (newPassword.length < PASSWORD_MIN_LENGTH) return error(res, 400, "password_too_short", `密码至少 ${PASSWORD_MIN_LENGTH} 位`);
+      if (!confirm) return error(res, 400, "password_confirm_required", "请再次输入新密码");
+      if (newPassword !== confirm) return error(res, 400, "password_mismatch", "两次输入的密码不一致");
+
+      const account = findAccountByIdentifier(db, email);
+      // 邮箱不存在时也走验证码校验，用统一错误码，避免区分"账号不存在"。
+      if (!account || account.deleted_at) return error(res, 400, "code_mismatch", "验证码不正确，请重新获取");
+
+      const checked = verifyCode(db, { email, purpose: "reset-password", code });
+      if (!checked.ok) return error(res, 400, checked.code, checked.message);
+
+      consumeVerification(db, checked.recordId);
+      const hash = hashPassword(newPassword);
+      db.prepare("UPDATE users SET password_hash=? WHERE id=?").run(hash, account.id);
+      // 旧密码已作废，所有会话必须失效。
+      const revoked = db.prepare("DELETE FROM admin_sessions WHERE user_id=?").run(account.id).changes;
+      audit(account.id, "user.password.reset", "user", account.id, { revokedSessions: revoked });
+      return json(res, 200, { ok: true });
+    }
+
     // 注册：公开端点，不需要 Bearer。成功直接返回会话凭证，客户端无需再登录一次。
     if (method === "POST" && path === "/api/v1/register") {
       const input = await body(req);
+
+      // 图形验证码：配了就必须过，没配则降级跳过（用户确认 Q7）。
+      const captcha = await verifyCaptcha(db, input.captchaToken, {
+        secret: credentialSecret(),
+        remoteIp: req.socket?.remoteAddress ?? null,
+      });
+      if (!captcha.ok) return error(res, 400, captcha.code, captcha.message);
+
       const outcome = registerAccount(db, input, {
         createSession: userId => createSession(userId, "mobile"),
+        // SMTP 配好之后注册就要求邮箱验证码；没配则保持原来的行为。
+        mailConfigured: mailConfigured(db),
       });
       if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
       const { account, session } = outcome;
@@ -1224,6 +1365,36 @@ async function route(req, res) {
       // 本人信息：含 tier、邮箱、头像 URL 与能力位；绝不含任何哈希。
       if (method === "GET" && path === "/api/v1/me") {
         return json(res, 200, publicProfile(db, user));
+      }
+
+      // 改昵称：只处理 name。成功返回与 GET /me 完全一致的对象。
+      if (method === "PATCH" && path === "/api/v1/me") {
+        const input = await body(req);
+        const outcome = updateNickname(db, user.id, input.name);
+        if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
+        audit(user.id, "user.nickname.update", "user", user.id, { name: outcome.name });
+        return json(res, 200, publicProfile(db, { id: user.id }));
+      }
+
+      // 改密码：需要当前密码；成功后只踢其他设备，保留本次 token。
+      if (method === "POST" && path === "/api/v1/me/password") {
+        const input = await body(req);
+        const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
+        const outcome = changePassword(db, user.id, input, {
+          keepTokenHash: bearer ? hashToken(bearer[1]) : null,
+        });
+        if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
+        audit(user.id, "user.password.change", "user", user.id, { revokedOtherSessions: outcome.revokedOtherSessions });
+        return json(res, 200, { ok: true });
+      }
+
+      // 删头像：幂等，本来没有也算成功。
+      if (method === "DELETE" && path === "/api/v1/me/avatar") {
+        const outcome = clearAvatar(db, user.id);
+        if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
+        if (outcome.previousPath) removeAvatar(outcome.previousPath);
+        audit(user.id, "user.avatar.clear", "user", user.id);
+        return json(res, 200, { avatarUrl: null });
       }
 
       // 头像上传：仅本人，multipart，限类型与大小。
