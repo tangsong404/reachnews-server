@@ -635,10 +635,10 @@ export function invitesPage(ctx, { ok = "", bad = "", freshCode = null, tiers = 
 
 export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null, tiers = [] } = {}) {
   // 频道数按配额口径统计：只算未删除的自有频道，与 plans.mjs 的判定保持一致。
-  const rows = ctx.all(`SELECT u.id, u.name, u.email, u.tier, u.created_at, u.last_login_at,
+  const rows = ctx.all(`SELECT u.id, u.name, u.email, u.tier, u.created_at, u.last_login_at, u.deleted_at,
       (u.password_hash IS NOT NULL) AS has_password,
       (SELECT count(*) FROM channels c WHERE c.user_id=u.id AND c.deleted_at IS NULL) AS channel_count
-    FROM users u ORDER BY u.created_at DESC`);
+    FROM users u ORDER BY (u.deleted_at IS NOT NULL), u.created_at DESC`);
   const body = `
     ${flashes(ok, bad)}
     ${
@@ -657,7 +657,7 @@ export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null
         <div class="card-head"><h2>用户</h2><span class="meta">${rows.length} 个</span></div>
         ${dataTable({
           columns: [
-            { label: "用户", cell: u => `<span class="cell-id"><span class="avatar">${initials(u.name)}</span><b title="${esc(u.name)}">${esc(u.name)}</b></span>` },
+            { label: "用户", cell: u => `<span class="cell-id"><span class="avatar">${initials(u.name)}</span><b title="${esc(u.name)}">${esc(u.name)}</b></span>${u.deleted_at ? ` <span class="badge bad">已删除</span>` : ""}` },
             { label: "邮箱", cls: "mono", optional: true, cell: u => (u.email ? esc(u.email) : `<span class="meta">—</span>`) },
             { label: "档位", cell: u => {
                 const tier = u.tier || "free";
@@ -674,6 +674,11 @@ export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null
             { label: "最近登录", cls: "nowrap", optional: true, cell: u => (u.last_login_at ? fmtTime(u.last_login_at) : "—") },
             { label: "频道", cls: "num", cell: u => String(u.channel_count) },
             { label: "注册", cls: "nowrap", cell: u => fmtTime(u.created_at, { short: true }) },
+            { label: "操作", cls: "nowrap", cell: u => (u.deleted_at
+                ? `<form method="post" action="/admin/users/${esc(u.id)}/restore" style="display:inline">
+                     <button class="btn sm">恢复</button>
+                   </form>`
+                : `<button type="button" class="btn sm danger" data-modal-open="modal-user-del-${esc(u.id)}">删除</button>`) },
           ],
           rows,
           empty: emptyBlock("还没有用户"),
@@ -689,6 +694,23 @@ export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null
           <div class="field"><label for="u-pass">初始密码</label><input class="inp" id="u-pass" name="password" type="password" minlength="8" required autocomplete="new-password" placeholder="至少 8 位"><span class="hint">密码以 bcrypt 哈希保存，创建后无法查看。</span></div>
           <div class="note">只有设置了密码的用户才能登录管理后台。</div>`,
       })}
+
+      ${rows.filter(u => !u.deleted_at).map(u => `<dialog class="modal" id="modal-user-del-${esc(u.id)}" aria-labelledby="modal-user-del-${esc(u.id)}-title">
+        <form method="post" action="/admin/users/${esc(u.id)}/delete" class="modal-form">
+          <div class="modal-head">
+            <h2 id="modal-user-del-${esc(u.id)}-title">删除用户</h2>
+            <button type="button" class="modal-close" data-modal-close aria-label="关闭">×</button>
+          </div>
+          <div class="modal-body">
+            <p style="margin:0">确定要删除用户 <b>${esc(u.name)}</b> 吗？</p>
+            <div class="note">该用户名下有 <b>${u.channel_count}</b> 个频道。删除后它将无法登录，会话立即失效，并从用户列表中移出；<b>但频道、日报、素材与运行记录全部保留</b>，随时可以恢复。</div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn" data-modal-close>取消</button>
+            <button class="btn danger">确认删除</button>
+          </div>
+        </form>
+      </dialog>`).join("")}
 
       ${modal({
         id: "modal-reset-password",

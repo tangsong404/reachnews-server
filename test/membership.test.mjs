@@ -9,6 +9,7 @@ import {
   createUser, createChannel, createRun, transitionRun, addItem, publishBrief,
   verifyCredentials, userTier, setUserTier, reconcileChannelQuota,
   ownedChannelCount, enabledOwnedChannelCount, findAccountByIdentifier,
+  softDeleteUser, restoreUser,
 } from "../src/domain.mjs";
 import { syncConnectors, CONNECTOR_INSTANCES } from "../src/connector-catalog.mjs";
 import {
@@ -433,4 +434,81 @@ test("邮箱规范化：去空白、转小写", () => {
   assert.equal(normalizeEmail("  Foo@Bar.COM "), "foo@bar.com");
   assert.equal(normalizeEmail(""), "");
   assert.equal(normalizeEmail(undefined), "");
+});
+
+/* ============================================================ 删除用户 */
+
+test("软删除用户：不能登录、会话失效、数据全留", () => {
+  const { root, db } = fixture();
+  // 非管理员：否则会撞上「不能删最后一个管理员」的保护，测不到删除本身。
+  const user = createUser(db, { name: "被删用户", password: "password-123", email: "del@example.com", tier: "free" });
+  const channelId = createChannel(db, user.id, { name: "他的频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const runId = createRun(db, channelId);
+  transitionRun(db, runId, "collecting");
+  const itemId = addItem(db, { runId, connectorId: CONNECTOR_INSTANCES[0].id, title: "素材", url: "https://e.test/x", content: "raw", root: join(root, "items") });
+  transitionRun(db, runId, "writing");
+  const briefId = publishBrief(db, { runId, channelId, title: "他的日报", sections: [{ title: "组", connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "素材", summary: "s", itemIds: [itemId] }] }], memorySummary: "m" });
+
+  // 造一个会话，删号后必须失效
+  db.prepare("INSERT INTO admin_sessions(id,user_id,token_hash,scope,expires_at,created_at) VALUES(?,?,?,?,?,?)")
+    .run("sess-1", user.id, "hash-1", "mobile", new Date(Date.now() + 86_400_000).toISOString(), new Date().toISOString());
+
+  assert.ok(verifyCredentials(db, "被删用户", "password-123"), "删除前能登录");
+
+  const outcome = softDeleteUser(db, user.id);
+  assert.equal(outcome.changed, true);
+  assert.equal(outcome.revokedSessions, 1, "会话应被清掉");
+
+  assert.equal(verifyCredentials(db, "被删用户", "password-123"), null, "删除后不能登录（昵称）");
+  assert.equal(verifyCredentials(db, "del@example.com", "password-123"), null, "删除后不能登录（邮箱）");
+  assert.equal(db.prepare("SELECT count(*) c FROM admin_sessions WHERE user_id=?").get(user.id).c, 0);
+
+  // 数据全留
+  assert.ok(db.prepare("SELECT id FROM users WHERE id=?").get(user.id), "用户行保留");
+  assert.ok(db.prepare("SELECT id FROM channels WHERE id=?").get(channelId), "频道保留");
+  assert.ok(db.prepare("SELECT id FROM briefs WHERE id=?").get(briefId), "日报保留");
+  assert.ok(db.prepare("SELECT id FROM items WHERE id=?").get(itemId), "素材保留");
+});
+
+test("不能删自己，不能删最后一个管理员", () => {
+  const { db } = fixture();
+  const boss = createUser(db, { name: "boss" }); // 默认 admin
+  const other = createUser(db, { name: "other" }); // 也是 admin
+
+  // 删自己
+  const self = softDeleteUser(db, boss.id, { actorId: boss.id });
+  assert.equal(self.changed, false);
+  assert.equal(self.reason, "cannot_delete_self");
+  assert.equal(db.prepare("SELECT deleted_at FROM users WHERE id=?").get(boss.id).deleted_at, null);
+
+  // 删掉 other 后，boss 成为最后一个管理员；再用别人的身份删 boss 应被拦
+  assert.equal(softDeleteUser(db, other.id).changed, true);
+  const lastOne = softDeleteUser(db, boss.id, { actorId: "someone-else" });
+  assert.equal(lastOne.changed, false);
+  assert.equal(lastOne.reason, "last_admin");
+  assert.equal(db.prepare("SELECT deleted_at FROM users WHERE id=?").get(boss.id).deleted_at, null);
+});
+
+test("非管理员不受最后一人限制；恢复后能重新登录", () => {
+  const { db } = fixture();
+  const boss = createUser(db, { name: "boss" }); // admin
+  const member = createUser(db, { name: "member", password: "password-123", tier: "free" });
+
+  assert.equal(softDeleteUser(db, member.id, { actorId: boss.id }).changed, true);
+  assert.equal(verifyCredentials(db, "member", "password-123"), null);
+
+  const restored = restoreUser(db, member.id);
+  assert.equal(restored.changed, true);
+  assert.ok(verifyCredentials(db, "member", "password-123"), "恢复后能登录");
+});
+
+test("重复删除幂等，不存在的用户有明确原因", () => {
+  const { db } = fixture();
+  const user = createUser(db, { name: "twice", tier: "free" });
+  assert.equal(softDeleteUser(db, user.id).changed, true);
+  const again = softDeleteUser(db, user.id);
+  assert.equal(again.changed, false);
+  assert.equal(again.reason, "already_deleted");
+  const ghost = softDeleteUser(db, "no-such-user");
+  assert.equal(ghost.found, false);
 });

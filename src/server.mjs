@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount } from "./domain.mjs";
+import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { syncConnectors, connectorCredentials } from "./connector-catalog.mjs";
@@ -342,7 +342,7 @@ function bearerUser(req) {
   const match = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
   if (!match) return null;
   const row = db.prepare(
-    "SELECT u.id,u.name,u.email,u.tier,u.avatar_path FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.scope='mobile' AND s.expires_at>?"
+    "SELECT u.id,u.name,u.email,u.tier,u.avatar_path FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.scope='mobile' AND s.expires_at>? AND u.deleted_at IS NULL"
   ).get(hashToken(match[1]), now());
   if (!row) return null;
   // 档位跟随账号实时值：管理员改档后无需用户重新登录。
@@ -353,7 +353,7 @@ function bearerUser(req) {
 function sessionUser(req) {
   const token = tokenFromCookie(req); if (!token) return null;
   const row = db.prepare(
-    "SELECT u.id,u.name,u.email,u.tier FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.scope='admin' AND s.expires_at>?"
+    "SELECT u.id,u.name,u.email,u.tier FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.scope='admin' AND s.expires_at>? AND u.deleted_at IS NULL"
   ).get(hashToken(token), now());
   if (!row) return null;
   return { id: row.id, name: row.name, email: row.email || null, tier: isTier(row.tier) ? row.tier : DEFAULT_TIER, session: true };
@@ -821,6 +821,33 @@ async function adminPost(req, res, path, query) {
     }
     audit(user.id, "invite.revoke", "invite", inviteRevoke[1]);
     return backWith(res, "/admin/invites", "ok", "邀请码已作废");
+  }
+
+  // 删除用户：软删除。数据一概不动，只让它消失且无法登录。
+  const userDelete = path.match(/^\/admin\/users\/([^/]+)\/delete$/);
+  if (userDelete) {
+    const outcome = softDeleteUser(db, userDelete[1], { actorId: user.id });
+    if (!outcome.found) return backWith(res, "/admin/users", "error", "用户不存在");
+    if (!outcome.changed) {
+      const reasons = {
+        already_deleted: "该用户已被删除",
+        cannot_delete_self: "不能删除当前登录的账号",
+        last_admin: "不能删除最后一个管理员，否则将无人能管理系统",
+      };
+      return backWith(res, "/admin/users", "error", reasons[outcome.reason] || "无法删除该用户");
+    }
+    audit(user.id, "user.delete", "user", userDelete[1], { revokedSessions: outcome.revokedSessions });
+    return backWith(res, "/admin/users", "ok", `用户已删除；其频道、日报与素材全部保留，可随时恢复`);
+  }
+
+  // 恢复被删除的用户。
+  const userRestore = path.match(/^\/admin\/users\/([^/]+)\/restore$/);
+  if (userRestore) {
+    const outcome = restoreUser(db, userRestore[1]);
+    if (!outcome.found) return backWith(res, "/admin/users", "error", "用户不存在");
+    if (!outcome.changed) return backWith(res, "/admin/users", "error", "该用户未被删除");
+    audit(user.id, "user.restore", "user", userRestore[1]);
+    return backWith(res, "/admin/users", "ok", "用户已恢复，可以重新登录");
   }
 
   // 修改用户档位：立即生效，并同步把启用中的频道数收敛到新上限。

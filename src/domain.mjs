@@ -150,6 +150,8 @@ export function verifyCredentials(db, identifier, password) {
   if (typeof password !== "string" || !password) return null;
   const row = findAccountByIdentifier(db, identifier);
   if (!row || !row.password_hash) return null;
+  // 已软删除的账号不能登录。返回 null 与「密码错误」同形，不泄露账号被删。
+  if (row.deleted_at) return null;
   if (!bcrypt.compareSync(password, row.password_hash)) return null;
   db.prepare("UPDATE users SET last_login_at=? WHERE id=?").run(now(), row.id);
   const tier = isTier(row.tier) ? row.tier : DEFAULT_TIER;
@@ -175,7 +177,51 @@ export function softDeleteChannel(db, channelId) {
 }
 
 /**
- * 频道类型：用户自建频道与从日报派生的跟踪。
+ * 软删除用户。
+ *
+ * 删的是「能不能登录 + 是否还在列表里」，数据一概不动：
+ * 名下的频道、日报、素材、运行记录、订阅关系全部保留，便于事后追溯。
+ * 这样即使误删，重新启用也只需把 deleted_at 置空。
+ *
+ * 两道保护（用户确认）：
+ * - 不能删自己，避免把当前操作者锁在门外；
+ * - 不能删掉最后一个未删除的管理员，避免系统再没有管理员。
+ */
+export function softDeleteUser(db, userId, { actorId = null } = {}) {
+  const row = db.prepare("SELECT id, name, tier, deleted_at FROM users WHERE id=?").get(userId);
+  if (!row) return { found: false, changed: false, reason: "not_found" };
+  if (row.deleted_at) return { found: true, changed: false, reason: "already_deleted" };
+
+  if (actorId && actorId === userId) {
+    return { found: true, changed: false, reason: "cannot_delete_self" };
+  }
+
+  // 只有当目标是管理员、且删除后一个不剩时才拦。
+  if (row.tier === "admin") {
+    const remaining = db.prepare("SELECT count(*) AS c FROM users WHERE tier='admin' AND deleted_at IS NULL AND id != ?").get(userId).c;
+    if (remaining === 0) return { found: true, changed: false, reason: "last_admin" };
+  }
+
+  const stamp = now();
+  db.prepare("UPDATE users SET deleted_at=? WHERE id=?").run(stamp, userId);
+  // 删号后立刻踢掉所有会话，避免已登录的客户端继续用旧凭证。
+  const revoked = db.prepare("DELETE FROM admin_sessions WHERE user_id=?").run(userId).changes;
+  event(db, null, "user.deleted", { userId, name: row.name, revokedSessions: revoked });
+  return { found: true, changed: true, revokedSessions: revoked };
+}
+
+/** 恢复被软删除的用户。数据一直都在，只需把 deleted_at 置空。 */
+export function restoreUser(db, userId) {
+  const row = db.prepare("SELECT id, deleted_at FROM users WHERE id=?").get(userId);
+  if (!row) return { found: false, changed: false };
+  if (!row.deleted_at) return { found: true, changed: false };
+  db.prepare("UPDATE users SET deleted_at=NULL WHERE id=?").run(userId);
+  event(db, null, "user.restored", { userId });
+  return { found: true, changed: true };
+}
+
+/**
+ * 频道类型：用户自建频道与从文档派生的跟踪。
  *
  * 「预设」不再是类型：订阅是「用户 × 频道」上的关系，公开由 `published` 表达。
  */

@@ -113,6 +113,10 @@ function migrate(db) {
     db.exec("ALTER TABLE users ADD COLUMN tier TEXT NOT NULL DEFAULT 'admin'");
     // 新列默认 admin 只对本迁移成立；之后新建的用户由 createUser 显式指定 free。
   }
+  // 用户软删除：deleted_at 非空表示管理员已删除该账号。
+  // 与频道/日报同一思路——删的是可见性与登录能力，不是数据：
+  // 他名下的频道、日报、素材、运行记录全部保留，便于追溯。
+  if (!columns.has("deleted_at")) db.exec("ALTER TABLE users ADD COLUMN deleted_at TEXT");
   // 邮箱唯一（允许 NULL：后台创建的老账号没有邮箱）。
   try {
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL");
