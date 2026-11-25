@@ -106,7 +106,7 @@ export function quotaError(tier, ownedChannelCount) {
   if (ownedChannelCount < current.channelLimit) return null;
   return {
     code: "channel_quota_exceeded",
-    message: `${current.label} 档位最多拥有 ${current.channelLimit} 个频道，当前已有 ${ownedChannelCount} 个；升级档位或删除不再使用的频道后可继续创建`,
+    message: `${current.label}档位最多拥有 ${current.channelLimit} 个频道，当前已有 ${ownedChannelCount} 个；升级档位或删除不再使用的频道后可继续创建`,
     tier: current.id,
     limit: current.channelLimit,
     current: ownedChannelCount,
