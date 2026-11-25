@@ -1,0 +1,113 @@
+/**
+ * 注册流程。
+ *
+ * 放在独立模块而不是塞进 server.mjs：注册是「校验 + 事务 + 发放凭证」的组合，
+ * 每一步都有明确的失败语义，单独成文件才测得动。
+ *
+ * 关键约束（用户确认）：
+ * - 邀请码严格一次性；任何校验失败都**不消耗**邀请码。
+ * - 邮箱暂不验证，但必须合法且唯一，可用于登录。
+ * - 注册成功直接返回会话凭证，客户端不用再登录一次。
+ */
+import { createUser, ownedChannelCount } from "./domain.mjs";
+import { checkInvite, consumeInvite } from "./invites.mjs";
+import { DEFAULT_TIER } from "./plans.mjs";
+
+/** 只做形状校验，不追求 RFC 5322 完备——真正的有效性由「能否收到信」决定，而本版本不发信。 */
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export const PASSWORD_MIN_LENGTH = 8;
+export const NICKNAME_MAX_LENGTH = 40;
+
+export function normalizeEmail(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+/**
+ * 逐项校验注册输入。
+ *
+ * 返回 `{ ok: true, value }` 或 `{ ok: false, code, message }`。
+ * 错误码要能被客户端区分（密码不一致 vs 邮箱非法 vs 昵称冲突），
+ * 否则用户不知道要改哪里。
+ */
+export function validateRegistration(db, input = {}) {
+  const nickname = String(input.nickname ?? input.name ?? "").trim();
+  const email = normalizeEmail(input.email);
+  const password = typeof input.password === "string" ? input.password : "";
+  const passwordConfirm = typeof input.passwordConfirm === "string"
+    ? input.passwordConfirm
+    : (typeof input.password_confirm === "string" ? input.password_confirm : "");
+
+  if (!nickname) return { ok: false, code: "nickname_required", message: "昵称不能为空" };
+  if (nickname.length > NICKNAME_MAX_LENGTH) {
+    return { ok: false, code: "nickname_too_long", message: `昵称最多 ${NICKNAME_MAX_LENGTH} 个字符` };
+  }
+  if (!email) return { ok: false, code: "email_required", message: "邮箱不能为空" };
+  if (!EMAIL_PATTERN.test(email)) return { ok: false, code: "email_invalid", message: "邮箱格式不正确" };
+  if (!password) return { ok: false, code: "password_required", message: "密码不能为空" };
+  if (password.length < PASSWORD_MIN_LENGTH) {
+    return { ok: false, code: "password_too_short", message: `密码至少 ${PASSWORD_MIN_LENGTH} 位` };
+  }
+  if (!passwordConfirm) return { ok: false, code: "password_confirm_required", message: "请再次输入密码" };
+  if (password !== passwordConfirm) return { ok: false, code: "password_mismatch", message: "两次输入的密码不一致" };
+
+  // 唯一性：先查再插，并且最终由唯一索引兜底（并发下先查后插仍可能都通过）。
+  // 占用冲突用 409，格式问题用 400：客户端据此决定是「换个名字」还是「改格式」。
+  const nameTaken = db.prepare("SELECT id FROM users WHERE name=?").get(nickname);
+  if (nameTaken) return { ok: false, status: 409, code: "nickname_taken", message: "该昵称已被使用" };
+  const emailTaken = db.prepare("SELECT id FROM users WHERE email=?").get(email);
+  if (emailTaken) return { ok: false, status: 409, code: "email_taken", message: "该邮箱已被使用" };
+
+  return { ok: true, value: { nickname, email, password } };
+}
+
+/**
+ * 执行注册。
+ *
+ * 顺序刻意设计为「先把所有能失败的事做完，再动数据库」：
+ * 校验 → 查邀请码 → 开事务 → 建号 + 核销 → 提交。
+ * 任何一步失败都回滚，邀请码回到未使用。
+ *
+ * `createSession` 由调用方注入（它依赖 server 的会话实现），保持本模块可单测。
+ */
+export function registerAccount(db, input = {}, { createSession } = {}) {
+  const validation = validateRegistration(db, input);
+  if (!validation.ok) return { ok: false, status: validation.status ?? 400, ...validation };
+  const { nickname, email, password } = validation.value;
+
+  const inviteCheck = checkInvite(db, input.inviteCode);
+  if (!inviteCheck.ok) {
+    // 邀请码问题用 400；它与字段校验的 code 可区分，客户端能分别提示。
+    return { ok: false, status: 400, code: inviteCheck.code, message: inviteCheck.message };
+  }
+  const invite = inviteCheck.invite;
+  const tier = invite.tier || DEFAULT_TIER;
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    // 事务内再核销一次：并发注册同一个码时，这里只有一个能拿到 changes=1。
+    const consumed = consumeInvite(db, invite.code, null);
+    if (!consumed) {
+      db.exec("ROLLBACK");
+      return { ok: false, status: 400, code: "invite_used", message: "该邀请码已被使用" };
+    }
+
+    // createUser 内部完成 bcrypt；不要在这里再算一次，两次哈希只会拖慢注册。
+    const created = createUser(db, { name: nickname, email, password, tier });
+
+    // 把核销记录补上真实使用者（consumeInvite 先占位，避免并发窗口）。
+    db.prepare("UPDATE invites SET used_by=? WHERE code=?").run(created.id, invite.code);
+
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* 事务可能已结束 */ }
+    // 唯一索引兜底：并发注册撞上同名/同邮箱时，如实报冲突而不是 500。
+    const message = String(error?.message || "");
+    if (/UNIQUE.*users\.name/i.test(message)) return { ok: false, status: 409, code: "nickname_taken", message: "该昵称已被使用" };
+    if (/UNIQUE.*users\.email/i.test(message)) return { ok: false, status: 409, code: "email_taken", message: "该邮箱已被使用" };
+    return { ok: false, status: 400, code: "registration_failed", message: `注册失败：${message || "未知错误"}` };
+  }
+
+  const account = db.prepare("SELECT id,name,email,tier FROM users WHERE email=?").get(email);
+  const session = createSession ? createSession(account.id) : null;
+  return { ok: true, account, session, channelCount: ownedChannelCount(db, account.id) };
+}

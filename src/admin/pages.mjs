@@ -1,6 +1,7 @@
 import MarkdownIt from "markdown-it";
 import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtTime, shortId, initials, dataTable, modal, modalButton } from "./layout.mjs";
 import { CONNECTOR_KINDS, connectorChannels, connectorCredentials } from "../connector-catalog.mjs";
+import { listInvites, inviteStats } from "../invites.mjs";
 import { CHANNEL_KINDS, CHANNEL_KIND_LABEL } from "../domain.mjs";
 import { loadTraces, traceById } from "../trace.mjs";
 import { getAllAgentPrompts, AGENT_ROLES } from "../agent-config.mjs";
@@ -559,8 +560,85 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
 
 /* ------------------------------------------------------------------ users */
 
-export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null } = {}) {
-  const rows = ctx.all(`SELECT u.id, u.name, u.created_at, u.last_login_at, (u.password_hash IS NOT NULL) AS has_password, (SELECT count(*) FROM channels c WHERE c.user_id=u.id) AS channel_count FROM users u ORDER BY u.created_at DESC`);
+/**
+ * 邀请码页。
+ *
+ * 新生成的码只在本次响应里完整显示一次（`freshCode`），
+ * 列表永远只有前缀——截图、录屏、日志聚合都不会带出可用的码。
+ */
+export function invitesPage(ctx, { ok = "", bad = "", freshCode = null, tiers = [] } = {}) {
+  const rows = listInvites(ctx.db);
+  const stats = inviteStats(ctx.db);
+
+  const statusBadge = status => {
+    if (status === "used") return `<span class="badge ok">已使用</span>`;
+    if (status === "revoked") return `<span class="badge bad">已作废</span>`;
+    return `<span class="badge live">未使用</span>`;
+  };
+
+  const body = `
+    ${flashes(ok, bad)}
+    ${freshCode
+      ? `<section class="card" style="margin-bottom:16px;border-color:#cfe6da">
+          <div class="card-head" style="background:var(--ok-soft);border-color:#cfe6da"><h2>新邀请码 · 只显示这一次</h2></div>
+          <div class="card-pad">
+            <div class="invite-code mono" data-fresh-code>${esc(freshCode)}</div>
+            <div class="note" style="margin-top:12px">把它发给要注册的人。严格一次性、永久有效；使用后立即失效。离开本页后将无法再看到完整码值。</div>
+          </div>
+        </section>`
+      : ""}
+
+    <div class="stack">
+      <section class="card">
+        <div class="card-head"><h2>邀请码</h2><span class="meta">${stats.total} 个 · 未使用 ${stats.unused}</span></div>
+        ${dataTable({
+          columns: [
+            { label: "前缀", cls: "mono", cell: i => `<span title="只显示前缀">${esc(i.prefix)}…</span>` },
+            { label: "档位", cell: i => `<span class="pill">${esc(i.tierLabel || i.tier)}</span>` },
+            { label: "状态", cell: i => statusBadge(i.status) },
+            { label: "使用者", optional: true, cell: i => (i.usedBy ? esc(i.usedBy) : `<span class="meta">—</span>`) },
+            { label: "使用时间", cls: "nowrap", optional: true, cell: i => (i.usedAt ? fmtTime(i.usedAt) : `<span class="meta">—</span>`) },
+            { label: "创建", cls: "nowrap", optional: true, cell: i => fmtTime(i.createdAt, { short: true }) },
+            { label: "操作", cls: "nowrap", cell: i => (i.status === "unused"
+                ? `<form method="post" action="/admin/invites/${esc(i.id)}/revoke"><button class="btn sm danger">作废</button></form>`
+                : `<span class="meta">—</span>`) },
+          ],
+          rows,
+          empty: emptyBlock("还没有邀请码", "点右上角「生成邀请码」，选一个档位。"),
+        })}
+      </section>
+
+      ${modal({
+        id: "modal-invite",
+        title: "生成邀请码",
+        submitLabel: "生成",
+        formAction: "/admin/invites",
+        body: `<div class="field"><label for="inv-tier">绑定档位</label>
+            <select class="inp" id="inv-tier" name="tier">
+              ${tiers.map(t => `<option value="${esc(t.id)}">${esc(t.label)}（${t.channelLimit === null ? "不限" : t.channelLimit + " 条"}）</option>`).join("")}
+            </select>
+            <span class="hint">用这个码注册的账号会得到所选档位。不能生成管理员码。</span>
+          </div>
+          <div class="field"><label for="inv-note">备注（可选）</label><input class="inp" id="inv-note" name="note" placeholder="例如：给老王"></div>
+          <div class="note">邀请码严格一次性、永久有效；码值只在生成后显示一次。</div>`,
+      })}
+    </div>`;
+  return pageShell(ctx, {
+    active: "invites",
+    title: "邀请码",
+    eyebrow: "Access",
+    description: "邀请码用于客户端自助注册。每个码严格一次性、永久有效，并绑定一个档位。",
+    actions: tiers.length ? modalButton({ id: "modal-invite", label: "生成邀请码" }) : "",
+    body,
+  });
+}
+
+export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null, tiers = [] } = {}) {
+  // 频道数按配额口径统计：只算未删除的自有频道，与 plans.mjs 的判定保持一致。
+  const rows = ctx.all(`SELECT u.id, u.name, u.email, u.tier, u.created_at, u.last_login_at,
+      (u.password_hash IS NOT NULL) AS has_password,
+      (SELECT count(*) FROM channels c WHERE c.user_id=u.id AND c.deleted_at IS NULL) AS channel_count
+    FROM users u ORDER BY u.created_at DESC`);
   const body = `
     ${flashes(ok, bad)}
     ${
@@ -580,6 +658,18 @@ export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null
         ${dataTable({
           columns: [
             { label: "用户", cell: u => `<span class="cell-id"><span class="avatar">${initials(u.name)}</span><b title="${esc(u.name)}">${esc(u.name)}</b></span>` },
+            { label: "邮箱", cls: "mono", optional: true, cell: u => (u.email ? esc(u.email) : `<span class="meta">—</span>`) },
+            { label: "档位", cell: u => {
+                const tier = u.tier || "free";
+                const cls = tier === "admin" ? "live" : (tier === "ultra" ? "ok" : "neutral");
+                return `<span class="badge ${cls}">${esc(tier)}</span>`;
+              } },
+            { label: "改档位", cls: "nowrap", cell: u => `<form method="post" action="/admin/users/${esc(u.id)}/tier" class="tier-form">
+                <select class="inp sm" name="tier" aria-label="修改 ${esc(u.name)} 的档位">
+                  ${tiers.map(t => `<option value="${esc(t.id)}"${(u.tier || "free") === t.id ? " selected" : ""}>${esc(t.label)}（${t.channelLimit === null ? "不限" : t.channelLimit + " 条"}）</option>`).join("")}
+                </select>
+                <button class="btn sm">保存</button>
+              </form>` },
             { label: "后台登录", cell: u => (u.has_password ? `<span class="badge ok">已设置密码</span>` : `<span class="badge neutral">未设密码</span>`) },
             { label: "最近登录", cls: "nowrap", optional: true, cell: u => (u.last_login_at ? fmtTime(u.last_login_at) : "—") },
             { label: "频道", cls: "num", cell: u => String(u.channel_count) },
@@ -613,7 +703,7 @@ export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null
     active: "users",
     title: "用户",
     eyebrow: "Governance",
-    description: "每个用户拥有独立的频道与 Bearer Token。",
+    description: "每个用户拥有独立的频道与档位。档位决定自建频道上限、Ask 与日报配图；admin 不受限制。",
     body,
     actions: `${modalButton({ id: "modal-user", label: "创建用户" })}${modalButton({ id: "modal-reset-password", label: "重置密码", variant: "btn" })}`,
     reopen: ctx.reopen || null,

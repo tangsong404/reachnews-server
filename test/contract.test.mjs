@@ -48,6 +48,160 @@ async function loginAs(username, password) {
 test.after(() => child?.kill());
 
 const auth = () => ({ authorization: `Bearer ${token}` });
+
+/* ====================================================== 邀请码注册 */
+
+/** 在服务进程已打开的同库上直接造一个邀请码（等价于管理员在后台点生成）。 */
+async function makeInvite(tier) {
+  const { openDatabase: open } = await import("../src/db.mjs");
+  const { createInvite, ensureInviteTable } = await import("../src/invites.mjs");
+  const db = open(process.env.DB_PATH || dbPath);
+  ensureInviteTable(db);
+  const invite = createInvite(db, { tier });
+  db.close();
+  return invite.code;
+}
+
+const registerBody = (overrides = {}) => ({
+  nickname: "新人",
+  email: "newbie@example.com",
+  password: "password-123",
+  passwordConfirm: "password-123",
+  ...overrides,
+});
+
+test("A2 注册成功直接返回会话凭证，邀请码立即失效", async () => {
+  const code = await makeInvite("free");
+  const res = await fetch(`${base}/api/v1/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(registerBody({ inviteCode: code })),
+  });
+  assert.equal(res.status, 201);
+  const body = await res.json();
+  assert.ok(body.token, "注册必须直接给会话凭证");
+  assert.ok(body.expiresAt);
+  assert.equal(body.user.tier, "free", "档位来自邀请码");
+  assert.equal(body.user.email, "newbie@example.com");
+  assert.equal(body.capabilities.channelLimit, 1);
+  assert.equal(body.capabilities.briefImages, false, "free 没有日报配图");
+
+  // 同一码再用必须失败
+  const again = await fetch(`${base}/api/v1/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(registerBody({ nickname: "新人2", email: "newbie2@example.com", inviteCode: code })),
+  });
+  assert.equal(again.status, 400);
+  assert.equal((await again.json()).error.code, "invite_used");
+});
+
+test("A3 校验失败不消耗邀请码", async () => {
+  const code = await makeInvite("free");
+  const bad = await fetch(`${base}/api/v1/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(registerBody({ passwordConfirm: "different-123", inviteCode: code })),
+  });
+  assert.equal(bad.status, 400);
+  assert.equal((await bad.json()).error.code, "password_mismatch");
+
+  // 同一个码换个正常请求仍可用
+  const good = await fetch(`${base}/api/v1/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(registerBody({ nickname: "校验后", email: "after@example.com", inviteCode: code })),
+  });
+  assert.equal(good.status, 201, "失败的注册不能把码烧掉");
+});
+
+test("A4 注册后可用邮箱或昵称登录", async () => {
+  const code = await makeInvite("ultra");
+  await fetch(`${base}/api/v1/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(registerBody({ nickname: "邮箱用户", email: "mail@example.com", inviteCode: code })),
+  });
+
+  for (const identifier of ["mail@example.com", "邮箱用户"]) {
+    const res = await fetch(`${base}/api/v1/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: identifier, password: "password-123" }),
+    });
+    assert.equal(res.status, 200, `用 ${identifier} 应当能登录`);
+    assert.equal((await res.json()).user.tier, "ultra");
+  }
+});
+
+test("A9 /me 含档位与能力位且不含哈希", async () => {
+  const code = await makeInvite("free");
+  const reg = await (await fetch(`${base}/api/v1/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(registerBody({ nickname: "信息用户", email: "profile@example.com", inviteCode: code })),
+  })).json();
+
+  const me = await fetch(`${base}/api/v1/me`, { headers: { authorization: `Bearer ${reg.token}` } });
+  assert.equal(me.status, 200);
+  const profile = await me.json();
+  assert.equal(profile.tier, "free");
+  assert.equal(profile.email, "profile@example.com");
+  assert.equal(profile.capabilities.ask, true, "free 也有 Ask");
+  assert.equal(profile.capabilities.briefImages, false);
+  const raw = JSON.stringify(profile);
+  assert.doesNotMatch(raw, /password_hash|token_hash/i, "不得泄露任何哈希");
+});
+
+test("A6 free 用户建第 2 个频道被配额拒绝", async () => {
+  const code = await makeInvite("free");
+  const reg = await (await fetch(`${base}/api/v1/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(registerBody({ nickname: "配额用户", email: "quota@example.com", inviteCode: code })),
+  })).json();
+  const headers = { authorization: `Bearer ${reg.token}`, "content-type": "application/json" };
+  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
+  const connectorIds = [CONNECTOR_INSTANCES[0].id];
+
+  const first = await fetch(`${base}/api/v1/channels`, { method: "POST", headers, body: JSON.stringify({ name: "第一", prompt: "p", connectorIds }) });
+  assert.equal(first.status, 201);
+
+  const second = await fetch(`${base}/api/v1/channels`, { method: "POST", headers, body: JSON.stringify({ name: "第二", prompt: "p", connectorIds }) });
+  assert.equal(second.status, 403);
+  const err = await second.json();
+  assert.equal(err.error.code, "channel_quota_exceeded");
+  assert.match(err.error.message, /最多拥有 1 个频道/);
+});
+
+test("A8 头像：未设置 404，上传后可读取，非图片被拒", async () => {
+  const code = await makeInvite("free");
+  const reg = await (await fetch(`${base}/api/v1/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(registerBody({ nickname: "头像用户", email: "avatar@example.com", inviteCode: code })),
+  })).json();
+  const authHeader = { authorization: `Bearer ${reg.token}` };
+
+  const missing = await fetch(`${base}/api/v1/users/${reg.user.id}/avatar`);
+  assert.equal(missing.status, 404, "没头像要 404，不是 500");
+
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(56, 0)]);
+  const form = new FormData();
+  form.append("avatar", new Blob([png], { type: "image/png" }), "me.png");
+  const uploaded = await fetch(`${base}/api/v1/me/avatar`, { method: "POST", headers: authHeader, body: form });
+  assert.equal(uploaded.status, 200);
+
+  const read = await fetch(`${base}/api/v1/users/${reg.user.id}/avatar`);
+  assert.equal(read.status, 200);
+  assert.equal(read.headers.get("content-type"), "image/png");
+
+  const notImage = new FormData();
+  notImage.append("avatar", new Blob([Buffer.from("plain text")], { type: "image/png" }), "fake.png");
+  const rejected = await fetch(`${base}/api/v1/me/avatar`, { method: "POST", headers: authHeader, body: notImage });
+  assert.equal(rejected.status, 400);
+  assert.equal((await rejected.json()).error.code, "avatar_unsupported_type");
+});
 const otherAuthHeader = () => ({ authorization: `Bearer ${otherToken}` });
 const get = async (path, headers = auth()) => { const r = await fetch(base + path, { headers }); return { status: r.status, body: await r.json() }; };
 

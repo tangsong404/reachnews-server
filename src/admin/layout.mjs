@@ -49,6 +49,8 @@ const NAV = [
       { href: "/admin/briefs", key: "briefs", label: "日报", count: "briefs" },
       { href: "/admin/runs", key: "runs", label: "运行记录", count: "runs" },
       { href: "/admin/users", key: "users", label: "用户", count: "users" },
+      // 邀请码放在「数据」组：它管的是谁能进来，和用户是同一件事的两个面。
+      { href: "/admin/invites", key: "invites", label: "邀请码" },
     ],
   },
   {

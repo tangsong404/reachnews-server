@@ -104,6 +104,21 @@ function migrate(db) {
   const columns = new Set(db.prepare("PRAGMA table_info(users)").all().map(c => c.name));
   if (!columns.has("password_hash")) db.exec("ALTER TABLE users ADD COLUMN password_hash TEXT");
   if (!columns.has("last_login_at")) db.exec("ALTER TABLE users ADD COLUMN last_login_at TEXT");
+  // 注册信息：邮箱（暂不验证，但用于登录与唯一性）与头像路径。
+  if (!columns.has("email")) db.exec("ALTER TABLE users ADD COLUMN email TEXT");
+  if (!columns.has("avatar_path")) db.exec("ALTER TABLE users ADD COLUMN avatar_path TEXT");
+  // 档位：admin / free / ultra。存量账号一律视为 admin——
+  // 它们都是在本需求之前由管理员创建的，降级会让现有后台用户突然失去权限。
+  if (!columns.has("tier")) {
+    db.exec("ALTER TABLE users ADD COLUMN tier TEXT NOT NULL DEFAULT 'admin'");
+    // 新列默认 admin 只对本迁移成立；之后新建的用户由 createUser 显式指定 free。
+  }
+  // 邮箱唯一（允许 NULL：后台创建的老账号没有邮箱）。
+  try {
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL");
+  } catch {
+    // 历史数据有重复邮箱时跳过，由注册流程保证唯一。
+  }
   // 登录以用户名定位账号，必须唯一；历史数据若有重名则跳过建索引，由创建流程保证唯一。
   try {
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_name ON users(name)");

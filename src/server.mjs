@@ -2,10 +2,14 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX } from "./domain.mjs";
+import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { syncConnectors, connectorCredentials } from "./connector-catalog.mjs";
+import { capabilities, canUseAsk, channelLimit, quotaError, tierOptions, isTier, plan, DEFAULT_TIER } from "./plans.mjs";
+import { createInvite, checkInvite, revokeInvite, listInvites, inviteStats, ensureInviteTable } from "./invites.mjs";
+import { registerAccount } from "./register.mjs";
+import { saveAvatar, readAvatar, removeAvatar, contentTypeFor, avatarRoot, MAX_AVATAR_BYTES } from "./avatars.mjs";
 import { saveCredential, clearCredential, configuredKeys, saveProxySetting, readProxySettings, proxyConfigured, applyProxySettings, maskValue, PROXY_KEYS } from "./connector-credentials.mjs";
 import { AGENT_ROLES, setAgentPrompt } from "./agent-config.mjs";
 import { parseAndValidateSkill, saveSkill, getSkill, setSkillEnabled, setSkillAgents, deleteSkill } from "./skills.mjs";
@@ -17,7 +21,7 @@ import {
   overviewPage, channelsPage, channelDetailPage,
   briefsPage, briefDetailPage,
   runsPage, runDetailPage,
-  connectorsPage, providersPage, usersPage,
+  connectorsPage, providersPage, usersPage, invitesPage,
   pendingPage, auditPage, settingsPage, agentTracePage,
   agentsPage, skillsPage,
 } from "./admin/pages.mjs";
@@ -25,6 +29,8 @@ import {
 const db = openDatabase();
 // 连接器由代码声明；每次启动都按代码清单与数据库对齐。
 syncConnectors(db);
+// 邀请码表：启动时建好，避免首次访问邀请码页时才发现缺表。
+ensureInviteTable(db);
 // 库里保存的出口代理在启动时应用一次，供采集层的 proxyConfig() 读取。
 // 密钥缺失时静默跳过：没有 REACH_CREDENTIAL_KEY 就说明这个部署不用后台凭据。
 try { applyProxySettings(db); } catch (error) { console.log(JSON.stringify({ service: "reach-news", proxySettings: "skipped", reason: error.message })); }
@@ -301,6 +307,33 @@ const SESSION_TTL_MS = 7 * 86400000;
 const LOGIN_WINDOW_MS = 5 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 5;
 
+/** 头像的对外 URL；客户端可以直接把它当 <img src>。 */
+function avatarUrlFor(userId) {
+  return `/api/v1/users/${encodeURIComponent(userId)}/avatar`;
+}
+
+/**
+ * 对外可见的用户信息。
+ *
+ * 只输出展示与本机能力判断需要的字段：绝不包含 password_hash / token_hash。
+ * 邮箱只给本人看——管理员看他人时走后台用户页，那是另一条已鉴权的路径。
+ */
+function publicProfile(db, user) {
+  const row = db.prepare("SELECT id,name,email,tier,avatar_path,created_at FROM users WHERE id=?").get(user.id);
+  if (!row) return null;
+  const tier = isTier(row.tier) ? row.tier : DEFAULT_TIER;
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email || null,
+    tier,
+    avatarUrl: row.avatar_path ? avatarUrlFor(row.id) : null,
+    createdAt: row.created_at,
+    channelCount: ownedChannelCount(db, row.id),
+    capabilities: capabilities(tier),
+  };
+}
+
 /**
  * 校验 Bearer 会话凭证。
  * 只接受 scope=mobile 的会话——后台 Cookie 会话不能用来调手机端 API。
@@ -309,18 +342,21 @@ function bearerUser(req) {
   const match = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
   if (!match) return null;
   const row = db.prepare(
-    "SELECT u.id,u.name FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.scope='mobile' AND s.expires_at>?"
+    "SELECT u.id,u.name,u.email,u.tier,u.avatar_path FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.scope='mobile' AND s.expires_at>?"
   ).get(hashToken(match[1]), now());
-  return row ? { id: row.id, name: row.name, scope: "mobile" } : null;
+  if (!row) return null;
+  // 档位跟随账号实时值：管理员改档后无需用户重新登录。
+  return { id: row.id, name: row.name, email: row.email || null, tier: isTier(row.tier) ? row.tier : DEFAULT_TIER, avatarPath: row.avatar_path || null, scope: "mobile" };
 }
 
 /** 后台会话：只认 scope=admin 的 Cookie。 */
 function sessionUser(req) {
   const token = tokenFromCookie(req); if (!token) return null;
   const row = db.prepare(
-    "SELECT u.id,u.name FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.scope='admin' AND s.expires_at>?"
+    "SELECT u.id,u.name,u.email,u.tier FROM admin_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.scope='admin' AND s.expires_at>?"
   ).get(hashToken(token), now());
-  return row ? { id: row.id, name: row.name, session: true } : null;
+  if (!row) return null;
+  return { id: row.id, name: row.name, email: row.email || null, tier: isTier(row.tier) ? row.tier : DEFAULT_TIER, session: true };
 }
 
 // 后台只认会话 Cookie；Bearer 会话凭证只用于手机端 API。
@@ -672,7 +708,9 @@ async function adminPost(req, res, path, query) {
     if (!name) return backWithDraft(res, "/admin/users", "error", "用户名必填", user.id, "modal-user", draftValues);
     if (password.length < 8) return backWithDraft(res, "/admin/users", "error", "密码至少 8 位", user.id, "modal-user", draftValues);
     if (db.prepare("SELECT 1 FROM users WHERE name=?").get(name)) return backWithDraft(res, "/admin/users", "error", "用户名已存在", user.id, "modal-user", draftValues);
-    const created = createUser(db, { name, password });
+    // 后台代建的账号默认 free：admin 不该靠「点一下创建」就发出去。
+    const createdTier = isTier(input.tier) ? input.tier : DEFAULT_TIER;
+    const created = createUser(db, { name, password, email: input.email || null, tier: createdTier });
     // 手机端 Token 只在这里显示一次；后台登录用密码，不依赖该 Token。
     audit(user.id, "user.create", "user", created.id);
     const page = usersPage(buildContext(db, { user }), {
@@ -755,6 +793,61 @@ async function adminPost(req, res, path, query) {
     return backWith(res, "/admin/skills", "ok", `已删除技能「${skill.name}」及其附属文件`);
   }
 
+  // 生成邀请码：码值只在这次响应里出现，列表随后只有前缀。
+  if (path === "/admin/invites") {
+    const tier = String(input.tier || "").trim();
+    try {
+      const invite = createInvite(db, { tier, note: input.note || "", createdBy: user.id });
+      // 审计只记前缀与档位，不记完整码值——审计日志会被聚合、备份、导出。
+      audit(user.id, "invite.create", "invite", invite.id, { tier: invite.tier, prefix: invite.code.slice(0, 6) });
+      const page = invitesPage(buildContext(db, { user }), {
+        ok: `已生成 ${plan(tier).label} 邀请码`,
+        freshCode: invite.code,
+        tiers: tierOptions({ includeAdmin: false }),
+      });
+      return html(res, 200, page);
+    } catch (createError) {
+      return backWith(res, "/admin/invites", "error", `生成失败：${createError.message}`);
+    }
+  }
+
+  const inviteRevoke = path.match(/^\/admin\/invites\/([^/]+)\/revoke$/);
+  if (inviteRevoke) {
+    const outcome = revokeInvite(db, inviteRevoke[1]);
+    if (!outcome.found) return backWith(res, "/admin/invites", "error", "邀请码不存在");
+    if (!outcome.changed) {
+      const reason = outcome.reason === "already_used" ? "已使用的邀请码不能作废" : "该邀请码已经作废";
+      return backWith(res, "/admin/invites", "error", reason);
+    }
+    audit(user.id, "invite.revoke", "invite", inviteRevoke[1]);
+    return backWith(res, "/admin/invites", "ok", "邀请码已作废");
+  }
+
+  // 修改用户档位：立即生效，并同步把启用中的频道数收敛到新上限。
+  const userTierRoute = path.match(/^\/admin\/users\/([^/]+)\/tier$/);
+  if (userTierRoute) {
+    const target = db.prepare("SELECT id,name FROM users WHERE id=?").get(userTierRoute[1]);
+    if (!target) return backWith(res, "/admin/users", "error", "用户不存在");
+    const tier = String(input.tier || "").trim();
+    if (!isTier(tier)) return backWith(res, "/admin/users", "error", `未知档位：${tier || "（空）"}`);
+    db.exec("BEGIN IMMEDIATE");
+    let disabled = [];
+    try {
+      setUserTier(db, target.id, tier);
+      // 降档后若启用中的频道超额，停用最久未产出的那几个（不删除）。
+      disabled = reconcileChannelQuota(db, target.id, { triggeredBy: "tier-change" });
+      db.exec("COMMIT");
+    } catch (tierError) {
+      try { db.exec("ROLLBACK"); } catch { /* 事务可能已结束 */ }
+      return backWith(res, "/admin/users", "error", `修改失败：${tierError.message}`);
+    }
+    audit(user.id, "user.tier.update", "user", target.id, { tier, autoDisabledChannels: disabled.length });
+    const note = disabled.length
+      ? `已把 ${target.name} 改为 ${plan(tier).label}；超出配额的 ${disabled.length} 个频道已自动停用（保留数据，可手动重新启用）`
+      : `已把 ${target.name} 改为 ${plan(tier).label}`;
+    return backWith(res, "/admin/users", "ok", note);
+  }
+
   if (path === "/admin/settings") {
     for (const [key, max] of [["maxTotal", 64], ["maxCollectors", 32]]) {
       const value = Math.max(1, Math.min(max, Number(input[key]) || 1));
@@ -805,12 +898,15 @@ async function adminGet(req, res, path, query) {
   if (path === "/admin/users") {
     const draft = takeFormDraft(query.searchParams.get("draft"));
     ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
-    return wrap(usersPage(ctx, { ok, bad, draft }));
+    return wrap(usersPage(ctx, { ok, bad, draft, tiers: tierOptions() }));
   }
   // 预设已并入频道（kind=preset），旧入口重定向到频道页。
   if (path === "/admin/presets") return redirect(res, "/admin/channels", {}, 302);
   if (path === "/admin/pending") return wrap(pendingPage(ctx, { ok, bad }));
   if (path === "/admin/audit") return wrap(auditPage(ctx));
+  if (path === "/admin/invites") {
+    return wrap(invitesPage(ctx, { ok, bad, tiers: tierOptions({ includeAdmin: false }) }));
+  }
   if (path === "/admin/settings") return wrap(settingsPage(ctx, { ok, bad }));
   if (path === "/admin/agents") return wrap(agentsPage(ctx, { ok, bad }));
   if (path === "/admin/skills") {
@@ -968,6 +1064,29 @@ async function route(req, res) {
 
   if (path.startsWith("/api/v1/")) {
     // 登录接口本身不需要凭证。
+    // 注册：公开端点，不需要 Bearer。成功直接返回会话凭证，客户端无需再登录一次。
+    if (method === "POST" && path === "/api/v1/register") {
+      const input = await body(req);
+      const outcome = registerAccount(db, input, {
+        createSession: userId => createSession(userId, "mobile"),
+      });
+      if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
+      const { account, session } = outcome;
+      audit(account.id, "user.register", "user", account.id, { tier: account.tier });
+      return json(res, 201, {
+        token: session.token,
+        expiresAt: session.expiresAt,
+        user: {
+          id: account.id,
+          name: account.name,
+          email: account.email,
+          tier: account.tier,
+          avatarUrl: null,
+        },
+        capabilities: capabilities(account.tier),
+      });
+    }
+
     if (method === "POST" && path === "/api/v1/login") {
       const input = await body(req);
       const username = typeof input.username === "string" ? input.username.trim() : "";
@@ -992,12 +1111,41 @@ async function route(req, res) {
       recordLoginAttempt(username, ip, true);
       const session = createSession(account.id, "mobile");
       audit(account.id, "mobile.login", "user", account.id);
-      return json(res, 200, { token: session.token, expiresAt: session.expiresAt, user: { id: account.id, name: account.name } });
+      return json(res, 200, {
+        token: session.token,
+        expiresAt: session.expiresAt,
+        user: {
+          id: account.id,
+          name: account.name,
+          email: account.email || null,
+          tier: account.tier,
+          avatarUrl: (() => {
+            const path = db.prepare("SELECT avatar_path FROM users WHERE id=?").get(account.id)?.avatar_path;
+            return path ? avatarUrlFor(account.id) : null;
+          })(),
+        },
+        capabilities: capabilities(account.tier),
+      });
     }
 
     if (method === "POST" && path === "/api/v1/logout") {
       const removed = clearMobileSession(req);
       return removed ? json(res, 200, { ok: true }) : error(res, 401, "unauthorized", "Bearer session required");
+    }
+
+    // 头像读取：公开可访问，客户端可直接把它当 <img src> 用。
+    // 未设置时返回 404——缺头像是正常状态，不是错误页。
+    const avatarRead = path.match(/^\/api\/v1\/users\/([^/]+)\/avatar$/);
+    if (method === "GET" && avatarRead) {
+      const target = db.prepare("SELECT avatar_path FROM users WHERE id=?").get(avatarRead[1]);
+      const bytes = target ? readAvatar(target.avatar_path) : null;
+      if (!bytes) return error(res, 404, "avatar_not_found", "该用户没有头像");
+      res.writeHead(200, {
+        "content-type": contentTypeFor(target.avatar_path),
+        "content-length": String(bytes.length),
+        "cache-control": "public, max-age=300",
+      });
+      return res.end(bytes);
     }
 
     const user = bearerUser(req);
@@ -1022,6 +1170,11 @@ async function route(req, res) {
         const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
         if (!name || !prompt) return error(res, 400, "invalid_input", "name and prompt are required");
 
+        // 档位配额：只算自己拥有的频道，订阅别人的不计入。
+        const owned = ownedChannelCount(db, user.id);
+        const quota = quotaError(user.tier, owned);
+        if (quota) return error(res, 403, quota.code, quota.message);
+
         // 频道必须至少挂一个可用连接器（ADR 0018）；先判 id 合法性再判数量。
         const connectorProblem = requireUsableConnectors(input.connectorIds ?? []);
         if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
@@ -1039,6 +1192,33 @@ async function route(req, res) {
         });
         audit(user.id, "channel.create", "channel", channelId);
         return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(channelId), user.id));
+      }
+
+      // 本人信息：含 tier、邮箱、头像 URL 与能力位；绝不含任何哈希。
+      if (method === "GET" && path === "/api/v1/me") {
+        return json(res, 200, publicProfile(db, user));
+      }
+
+      // 头像上传：仅本人，multipart，限类型与大小。
+      if (method === "POST" && path === "/api/v1/me/avatar") {
+        let file;
+        try {
+          file = await multipartFile(req, "avatar");
+        } catch (parseError) {
+          return error(res, 400, "invalid_input", `无法解析上传内容：${parseError.message}`);
+        }
+        if (!file) return error(res, 400, "invalid_input", "avatar 字段缺失或有误");
+        const saved = saveAvatar(user.id, file.buffer, {
+          root: avatarRoot(),
+          randomToken: crypto.randomUUID().slice(0, 8),
+        });
+        if (!saved.ok) return error(res, 400, saved.code, saved.message);
+        // 换头像时清掉旧文件，避免磁盘越积越多。
+        const previous = db.prepare("SELECT avatar_path FROM users WHERE id=?").get(user.id)?.avatar_path;
+        if (previous && previous !== saved.path) removeAvatar(previous);
+        db.prepare("UPDATE users SET avatar_path=? WHERE id=?").run(saved.path, user.id);
+        audit(user.id, "user.avatar.update", "user", user.id);
+        return json(res, 200, { avatarUrl: avatarUrlFor(user.id) });
       }
 
       // 只读配置：客户端要显示「时间按哪个时区解释」。
@@ -1175,6 +1355,10 @@ async function route(req, res) {
       const briefMatch = path.match(/^\/api\/v1\/briefs\/([^/]+)$/); if (method === "GET" && briefMatch) { const row = liveBrief(db, briefMatch[1], user.id); return row ? json(res, 200, brief(row)) : error(res, 404, "not_found", "Brief not found"); }
       const asks = path.match(/^\/api\/v1\/briefs\/([^/]+)\/ask$/);
       if (asks && (method === "GET" || method === "POST")) {
+        // Ask 权限由档位决定（当前三档都允许；判定仍走单一事实来源，便于将来收紧）。
+        if (method === "POST" && !canUseAsk(user.tier)) {
+          return error(res, 403, "tier_required", `${plan(user.tier).label} 档位不能使用 Ask，请升级后再试`);
+        }
         const owner = db.prepare(`SELECT s.id, b.sections_json FROM sessions s JOIN briefs b ON b.id=s.brief_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND ${VISIBLE_CHANNELS_SQL}`).get(asks[1], user.id, user.id);
         if (!owner) return error(res, 404, "not_found", "Brief not found");
         if (method === "POST") {

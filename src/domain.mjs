@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { id, now } from "./db.mjs";
+import { isTier, DEFAULT_TIER, channelLimit } from "./plans.mjs";
 
 export const RUN_STATES = Object.freeze(["queued", "collecting", "writing", "published", "failed", "missed", "cancelled"]);
 export function hashToken(token) { return createHash("sha256").update(token).digest("hex"); }
@@ -14,12 +15,109 @@ export function createToken() { return `${crypto.randomUUID()}${crypto.randomUUI
  * token_hash 是遗留列且有 UNIQUE NOT NULL 约束，这里写入一个不可用的占位哈希，
  * 不签发任何可用于鉴权的凭证。
  */
-export function createUser(db, { name, password } = {}) {
+/**
+ * 建号。
+ *
+ * `tier` 默认 `admin`，这不是笔误：本函数是底层原语，被 bootstrap、后台代建、
+ * 以及既有测试用来准备账号。用户的明确要求是「admin 保持不变」——
+ * 让这些既有入口继续拿到不受限的账号才是保持不变。注册路径会显式传入
+ * 邀请码绑定的档位（free / ultra），绝不会落到这个默认值上。
+ */
+export function createUser(db, { name, password, email = null, tier = "admin", avatarPath = null } = {}) {
   const token = createToken();
   const userId = id("usr"), t = now();
   const passwordHash = password ? hashPassword(password) : null;
-  db.prepare("INSERT INTO users(id,name,token_hash,password_hash,created_at) VALUES(?,?,?,?,?)").run(userId, name, hashToken(token), passwordHash, t);
-  return { id: userId, name };
+  const normalizedTier = isTier(tier) ? tier : "admin";
+  db.prepare("INSERT INTO users(id,name,token_hash,password_hash,email,tier,avatar_path,created_at) VALUES(?,?,?,?,?,?,?,?)")
+    .run(userId, name, hashToken(token), passwordHash, email ? String(email).trim().toLowerCase() : null, normalizedTier, avatarPath, t);
+  return { id: userId, name, email: email || null, tier: normalizedTier };
+}
+
+/**
+ * 按邮箱或昵称找账号。
+ *
+ * 两者都唯一；邮箱比较用小写，避免 Foo@x 与 foo@x 被当成两个账号。
+ * 找到的账号可能没有密码（历史数据），由调用方判断。
+ */
+export function findAccountByIdentifier(db, identifier) {
+  const value = String(identifier || "").trim();
+  if (!value) return null;
+  const byEmail = db.prepare("SELECT * FROM users WHERE email=? LIMIT 1").get(value.toLowerCase());
+  if (byEmail) return byEmail;
+  return db.prepare("SELECT * FROM users WHERE name=? ORDER BY created_at LIMIT 1").get(value) || null;
+}
+
+/** 读取用户的档位；缺失或非法时按 free 处理，不放大权限。 */
+export function userTier(db, userId) {
+  const row = db.prepare("SELECT tier FROM users WHERE id=?").get(userId);
+  return row && isTier(row.tier) ? row.tier : DEFAULT_TIER;
+}
+
+/**
+ * 修改档位。
+ *
+ * 只改 users.tier；配额收敛由调用方在同一事务里跟进（见 reconcileChannelQuota），
+ * 这样「改档位」与「停用超额频道」要么一起成功，要么都不发生。
+ */
+export function setUserTier(db, userId, tier) {
+  if (!isTier(tier)) throw new Error(`未知档位：${tier}`);
+  const result = db.prepare("UPDATE users SET tier=? WHERE id=?").run(tier, userId);
+  if (result.changes === 0) throw new Error("用户不存在");
+  return true;
+}
+
+/**
+ * 把启用中的自有频道数收敛到当前档位允许的上限。
+ *
+ * 排序依据是「最近一次产出日报的时间」升序，从未产出过的视为最旧——
+ * 用户最能接受的是停掉那些从来没跑出东西、或很久没动静的频道。
+ * 只停用不删除：数据全部保留，随时可以手动重新启用。
+ *
+ * 返回被停用的频道 `[{ id, name, lastBriefAt }]`。
+ */
+export function reconcileChannelQuota(db, userId, { triggeredBy = "quota" } = {}) {
+  const tier = userTier(db, userId);
+  const limit = channelLimit(tier);
+  if (limit === null) return [];
+
+  // 只统计「自己拥有、未删除、启用中」的频道——配额管的就是这些。
+  const rows = db.prepare(`
+    SELECT c.id, c.name,
+      (SELECT max(b.created_at) FROM briefs b WHERE b.channel_id = c.id) AS last_brief_at
+    FROM channels c
+    WHERE c.user_id = ? AND c.deleted_at IS NULL AND c.enabled = 1
+    ORDER BY c.created_at
+  `).all(userId);
+
+  if (rows.length <= limit) return [];
+
+  // 从未产出过的排最前（null 视为最旧），同档位再按创建时间。
+  const ordered = [...rows].sort((a, b) => {
+    if (!a.last_brief_at && !b.last_brief_at) return 0;
+    if (!a.last_brief_at) return -1;
+    if (!b.last_brief_at) return 1;
+    return String(a.last_brief_at).localeCompare(String(b.last_brief_at));
+  });
+
+  const toDisable = ordered.slice(0, ordered.length - limit);
+  const stamp = now();
+  const disabled = [];
+  for (const row of toDisable) {
+    db.prepare("UPDATE channels SET enabled=0, updated_at=? WHERE id=?").run(stamp, row.id);
+    disabled.push({ id: row.id, name: row.name, lastBriefAt: row.last_brief_at || null });
+    event(db, null, "channel.quota_disabled", { channelId: row.id, channelName: row.name, tier, limit, triggeredBy });
+  }
+  return disabled;
+}
+
+/** 用户自己拥有、未删除的频道数——配额计算口径的唯一实现。 */
+export function ownedChannelCount(db, userId) {
+  return db.prepare("SELECT count(*) AS c FROM channels WHERE user_id=? AND deleted_at IS NULL").get(userId).c;
+}
+
+/** 启用中的自有频道数（收敛的目标口径）。 */
+export function enabledOwnedChannelCount(db, userId) {
+  return db.prepare("SELECT count(*) AS c FROM channels WHERE user_id=? AND deleted_at IS NULL AND enabled=1").get(userId).c;
 }
 
 /* ---------------------------------------------------------------- 后台登录 */
@@ -41,14 +139,21 @@ export function setPassword(db, userId, password) {
 }
 
 /** 按用户名 + 密码校验；未设置密码的账号一律拒绝。 */
-export function verifyCredentials(db, name, password) {
-  if (typeof name !== "string" || !name.trim()) return null;
+/**
+ * 校验账号密码。
+ *
+ * 标识既可以是邮箱也可以是昵称（用户确认 Q9）：注册时两者都唯一，
+ * 所以不存在「一个标识匹配到两个账号」的歧义。
+ */
+export function verifyCredentials(db, identifier, password) {
+  if (typeof identifier !== "string" || !identifier.trim()) return null;
   if (typeof password !== "string" || !password) return null;
-  const row = db.prepare("SELECT id,name,password_hash FROM users WHERE name=? ORDER BY created_at LIMIT 1").get(name.trim());
+  const row = findAccountByIdentifier(db, identifier);
   if (!row || !row.password_hash) return null;
   if (!bcrypt.compareSync(password, row.password_hash)) return null;
   db.prepare("UPDATE users SET last_login_at=? WHERE id=?").run(now(), row.id);
-  return { id: row.id, name: row.name };
+  const tier = isTier(row.tier) ? row.tier : DEFAULT_TIER;
+  return { id: row.id, name: row.name, email: row.email || null, tier };
 }
 
 /** 是否有任何可登录后台的账号，用于首次部署引导。 */

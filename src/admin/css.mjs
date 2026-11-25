@@ -407,6 +407,11 @@ textarea.inp{min-height:80px;resize:vertical}
 
 /* 表格行内操作 */
 .row-actions{display:inline-flex;gap:6px;align-items:center}
+/* 邀请码页：新码要一眼能抄走，用等宽大字 + 可换行 */
+.invite-code{margin-top:4px;font-size:18px;font-weight:600;letter-spacing:.08em;color:var(--ink);word-break:break-all;background:var(--mist);border:1px solid var(--line-2);border-radius:var(--radius-control);padding:12px}
+/* 用户页档位下拉：行内小控件，不撑高表格 */
+.tier-form{display:inline-flex;gap:6px;align-items:center}
+.inp.sm{padding:3px 6px;font-size:12px;height:28px}
 
 
 /* ---------- 频道编辑器：时间选择器与多选下拉 ---------- */
