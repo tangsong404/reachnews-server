@@ -37,6 +37,16 @@ ensureInviteTable(db);
 // 库里保存的出口代理在启动时应用一次，供采集层的 proxyConfig() 读取。
 // 密钥缺失时静默跳过：没有 REACH_CREDENTIAL_KEY 就说明这个部署不用后台凭据。
 try { applyProxySettings(db); } catch (error) { console.log(JSON.stringify({ service: "reach-news", proxySettings: "skipped", reason: error.message })); }
+// 启动时就把「加密密钥缺失」喊出来。
+// 之前这个检查只在管理员点保存时才触发，表现为一句「保存失败：未配置 REACH_CREDENTIAL_KEY」——
+// 用户得先填完一整张表单才发现整个功能没配好。启动日志里明说，部署时就能发现。
+if (!process.env.REACH_CREDENTIAL_KEY) {
+  console.warn(JSON.stringify({
+    service: "reach-news",
+    warning: "REACH_CREDENTIAL_KEY 未配置：连接器凭据、SMTP 密码、hCaptcha secret 都无法加密保存（相关表单元论填什么都会失败）",
+    hint: "在 /etc/reach-news/env 里加一行 REACH_CREDENTIAL_KEY=<64 位 hex>，然后重启服务",
+  }));
+}
 // 启动时收尾上次进程遗留的超时运行：它们会永久占用频道，让后续触发一直 busy。
 const staleSettled = settleStaleRuns(db);
 if (staleSettled.length) console.log(JSON.stringify({ service: "reach-news", settledStaleRuns: staleSettled.length }));

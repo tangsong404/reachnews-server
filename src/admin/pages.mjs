@@ -808,6 +808,8 @@ export function auditPage(ctx) {
 /* ----------------------------------------------------------------- settings */
 
 export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = null } = {}) {
+  // 密钥缺失时两个表单都存不了：与其让用户填完一整张表才失败，不如一进页面就说清楚。
+  const secretMissing = !process.env.REACH_CREDENTIAL_KEY;
   const get = (key, fallback) => {
     const row = ctx.get("SELECT value FROM admin_settings WHERE key=?", key);
     return row ? Number(row.value) || fallback : fallback;
@@ -817,6 +819,13 @@ export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = nu
   const timeZone = ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai";
   const body = `
     ${flashes(ok, bad)}
+    ${secretMissing ? `<section class="card" style="margin-bottom:16px;border-color:#fecaca">
+      <div class="card-head" style="background:var(--negative-soft);border-color:#fecaca"><h2>加密密钥未配置</h2></div>
+      <div class="card-pad">
+        <div class="note">服务没有 <code>REACH_CREDENTIAL_KEY</code>，因此下面两张卡片的密码与 secret <b>无论填什么都会保存失败</b>；连接器凭据同理。</div>
+        <div class="note" style="margin-top:10px">在 <code>/etc/reach-news/env</code> 里加一行，然后重启服务：<br><code class="mono">REACH_CREDENTIAL_KEY=$(openssl rand -hex 32)</code></div>
+      </div>
+    </section>` : ""}
     <div class="cols-2 cols-top">
       <section class="card">
         <div class="card-head"><h2>并发与运行配置</h2></div>
