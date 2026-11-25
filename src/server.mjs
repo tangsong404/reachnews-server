@@ -1153,6 +1153,22 @@ async function route(req, res) {
 
   if (path.startsWith("/api/v1/")) {
     // 登录接口本身不需要凭证。
+    // 人机验证配置：公开端点，告诉客户端「要不要渲染 hCaptcha、用哪个 site key」。
+    //
+    // site key 本来就是公开信息（它会出现在每个网页的 HTML 里），
+    // 真正需要保密的是 secret——那个只留在服务端做 siteverify，永不下发。
+    // enabled 由服务端判定（site key 与 secret 都齐才算配置好），
+    // 这样客户端不必自己猜「填了 key 但没填 secret」这种半配置状态。
+    if (method === "GET" && path === "/api/v1/auth/captcha") {
+      const secret = credentialSecret();
+      const configured = captchaConfigured(db, { secret });
+      const config = captchaConfigForDisplay(db, { secret });
+      return json(res, 200, {
+        enabled: configured,
+        siteKey: configured ? config.siteKey : null,
+      });
+    }
+
     // 请求邮箱验证码：注册与找回密码共用。公开端点。
     // 无论邮箱是否已注册，响应保持一致，避免被用来探测账号存在性。
     if (method === "POST" && path === "/api/v1/auth/email-code") {

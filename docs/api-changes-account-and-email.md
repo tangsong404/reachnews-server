@@ -25,6 +25,7 @@
 |---|---|
 | `POST /api/v1/auth/email-code` | 发送邮箱验证码（新） |
 | `POST /api/v1/auth/reset-password` | 用验证码重置密码（新） |
+| `GET /api/v1/auth/captcha` | 读取 hCaptcha 的 site key 与开关状态（新） |
 
 > ⚠️ **重要前提**：邮箱验证与 hCaptcha 是否**强制**取决于管理端是否配好了 SMTP 与 hCaptcha 密钥。当前生产**尚未配置**，所以注册行为与之前一致。一旦管理员配好，注册就必须带 `emailCode` 与 `captchaToken`。**请按"可能要求"来实现**：先请求验证码，再带上注册。
 
@@ -134,7 +135,56 @@ Authorization: Bearer <token>
 
 ---
 
-## 五、发送邮箱验证码（新增）
+## 五、读取人机验证配置（新增）
+
+客户端**必须先调这个**再渲染 hCaptcha 组件——否则不知道该用哪个 site key。
+
+```
+GET /api/v1/auth/captcha
+（不需要 Bearer）
+```
+
+**响应 `200`**：
+
+```json
+{ "enabled": true, "siteKey": "10000000-ffff-ffff-ffff-000000000001" }
+```
+
+| 字段 | 说明 |
+|---|---|
+| `enabled` | 服务端是否已开启人机验证（site key 与 secret **都**配好才算） |
+| `siteKey` | 用哪个 site key 渲染组件；`enabled: false` 时为 `null` |
+
+**三种实际状态（已实测）**：
+
+```json
+{ "enabled": false, "siteKey": null }
+// 管理员未配置
+
+{ "enabled": false, "siteKey": null }
+// 只填了 site key、没填 secret（半配置，仍不启用）
+
+{ "enabled": true,  "siteKey": "10000000-ffff-ffff-ffff-000000000001" }
+```
+
+> `siteKey` 是公开信息（网页里本来就是明文），可以放心下发。
+> **secret 永远不会出现在任何响应里**——它只在服务端调用 siteverify 时使用。
+
+**客户端实现建议**：
+
+```swift
+// 进入注册/找回密码页时取一次
+let config = try await api.get("/api/v1/auth/captcha")
+if config.enabled {
+    renderHCaptcha(siteKey: config.siteKey)   // 用户完成后拿到 token
+} else {
+    hideCaptcha()                              // 不渲染，也不需要 captchaToken
+}
+```
+
+---
+
+## 六、发送邮箱验证码（新增）
 
 ```
 POST /api/v1/auth/email-code
@@ -186,7 +236,7 @@ Content-Type: application/json
 
 ---
 
-## 六、用验证码重置密码（新增）
+## 七、用验证码重置密码（新增）
 
 ```
 POST /api/v1/auth/reset-password
@@ -235,7 +285,7 @@ Content-Type: application/json
 
 ---
 
-## 七、注册请求体的变化
+## 八、注册请求体的变化
 
 **这一点最重要**：SMTP 配好后，`POST /api/v1/register` 的请求体会多两个字段。
 
@@ -269,7 +319,7 @@ Content-Type: application/json
 | 状态 | code | message |
 |---|---|---|
 | 400 | `email_code_required` | 请填写邮箱验证码 |
-| 400 | `captcha_required` / `captcha_failed` | 同第五节 |
+| 400 | `captcha_required` / `captcha_failed` | 同第六节 |
 
 > ✅ **好消息**：验证码错误**不会消耗邀请码**，也不会浪费验证码本身——用户填错验证码或邀请码无效后，可以用同一个验证码重试，不需要重新等 60 秒。这条是专门修过的。
 
@@ -280,7 +330,7 @@ Content-Type: application/json
 
 ---
 
-## 八、用户信息的新增能力位
+## 九、用户信息的新增能力位
 
 `GET /api/v1/me`、`PATCH /api/v1/me`、登录与注册的响应里都含 `capabilities`：
 
@@ -297,7 +347,7 @@ Content-Type: application/json
 
 ---
 
-## 九、兼容性
+## 十、兼容性
 
 | 项 | 变化 | 前端是否需要改 |
 |---|---|---|
@@ -306,13 +356,14 @@ Content-Type: application/json
 | `DELETE /api/v1/me/avatar` | **新增** | 是 |
 | `POST /api/v1/auth/email-code` | **新增** | 是（注册流程要用） |
 | `POST /api/v1/auth/reset-password` | **新增** | 是（若做找回密码页） |
+| `GET /api/v1/auth/captcha` | **新增** | 是（渲染 hCaptcha 前必调） |
 | `POST /api/v1/register` | 请求体**可能多两个字段** | 是（见第七节的判定表） |
 | 其他既有端点 | **无变化** | 否 |
 | 错误响应形状 | 无变化，仍是 `{ error: { code, message } }` | 否 |
 
 ---
 
-## 十、已知限制（如实列出）
+## 十一、已知限制（如实列出）
 
 - **当前生产未配置 SMTP 与 hCaptcha**：所以邮箱验证码与图形验证**暂时不生效**，`/auth/email-code` 会返回 503。管理员配好后自动生效，客户端无需改代码。
 - **邮箱验证码只做格式校验**，不验证邮箱归属之外的东西；邮箱本身在注册时**不验证真实性**（现在通过验证码才验证）。

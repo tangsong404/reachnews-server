@@ -502,3 +502,32 @@ test("注册成功后验证码不能重复使用", () => {
   assert.equal(replay.ok, false, "已消费的码不能再用");
   assert.equal(replay.code, "code_not_found");
 });
+
+/* ============================================ 人机验证配置的公开端点 */
+
+test("captcha 只在 site key 与 secret 齐备时才启用", async () => {
+  const { db } = fixture();
+  const { saveCaptchaConfig, captchaConfigured, captchaConfigForDisplay } = await import("../src/captcha.mjs");
+
+  // 复刻端点里的判断，验证三种状态
+  const state = () => {
+    const configured = captchaConfigured(db, { secret: SECRET });
+    const display = captchaConfigForDisplay(db, { secret: SECRET });
+    return { enabled: configured, siteKey: configured ? display.siteKey : null };
+  };
+
+  assert.deepEqual(state(), { enabled: false, siteKey: null }, "未配置时不启用");
+
+  // 只填 site key（半配置）——不应启用，否则客户端会渲染一个永远过不了的验证
+  db.prepare("INSERT INTO admin_settings(key,value,updated_at) VALUES('captchaSiteKey','only-key',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    .run(new Date().toISOString());
+  assert.deepEqual(state(), { enabled: false, siteKey: null }, "只有 site key 不算配置好");
+
+  // 两者齐备
+  saveCaptchaConfig(db, { siteKey: "full-key", secret: "full-secret" }, { secret: SECRET });
+  assert.deepEqual(state(), { enabled: true, siteKey: "full-key" }, "两者齐备才启用");
+
+  // secret 绝不出现在对外视图里
+  assert.equal(captchaConfigForDisplay(db, { secret: SECRET }).secret, undefined);
+  assert.doesNotMatch(JSON.stringify(captchaConfigForDisplay(db, { secret: SECRET })), /full-secret/);
+});
