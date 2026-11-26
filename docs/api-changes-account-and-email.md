@@ -81,8 +81,22 @@ POST /api/v1/me/password
 Authorization: Bearer <token>
 Content-Type: application/json
 
-{ "currentPassword": "旧密码", "newPassword": "新密码", "newPasswordConfirm": "新密码" }
+{
+  "currentPassword": "旧密码",
+  "newPassword": "新密码",
+  "newPasswordConfirm": "新密码",
+  "emailCode": "123456"        // 必填，先调 /auth/email-code 获取（purpose=change-password）
+}
 ```
+
+> ⚠️ **该接口现在必须带邮箱验证码**（2026-11-26 起）。
+> 只有当前密码已经不够——否则任何拿到已登录设备的人都能改掉密码，把机主锁在外面。
+>
+> 流程：
+> 1. `POST /api/v1/auth/email-code`，`purpose: "change-password"`（**不需要** `captchaToken`），发到当前账号绑定的邮箱
+> 2. 用户填验证码 → `POST /api/v1/me/password` 带上 `emailCode`
+>
+> **当前密码错时验证码不会被消耗**：改对后可以用同一个码继续，不必重发、不必等 60 秒。
 
 **成功 `200`**：
 
@@ -99,6 +113,9 @@ Content-Type: application/json
 | 400 | `password_confirm_required` | 请再次输入新密码 | 没填确认 |
 | 400 | `password_mismatch` | 两次输入的密码不一致 | 两次不一致 |
 | 400 | `password_same_as_current` | 新密码不能与当前密码相同 | 新密码与旧密码一样 |
+| 400 | `email_code_required` | 请先获取邮箱验证码 | 没带 `emailCode` |
+| 400 | `code_mismatch` / `code_expired` / `code_not_found` | — | 邮箱验证码有问题 |
+| 400 | `email_required` | 该账号没有绑定邮箱，无法通过邮箱验证修改密码 | 账号无邮箱（历史后台账号） |
 | 401 | `unauthorized` | 当前密码不正确 | **当前密码错**，或 token 无效 |
 
 **你们问的关键行为 —— 答案是 A**：
@@ -193,10 +210,14 @@ Content-Type: application/json
 
 {
   "email": "fe@example.com",
-  "purpose": "register",          // 或 "reset-password"
-  "captchaToken": "<hCaptcha token>"   // hCaptcha 已配置时必填
+  "purpose": "register",          // register / reset-password / change-password
+  // 不再需要 captchaToken
 }
 ```
+
+> ✅ **2026-11-26 起该接口不再要求图形验证码**（用户明确要求）。
+> 防刷改由「同邮箱 60 秒间隔 + 每小时 5 次」承担。
+> 注册流程本身仍要求 `captchaToken`，所以注册并没有变松。
 
 **成功 `200`**：
 
@@ -210,11 +231,8 @@ Content-Type: application/json
 
 | 状态 | code | message | 触发条件 |
 |---|---|---|---|
-| 400 | `invalid_purpose` | purpose 只能是 register 或 reset-password | purpose 不是那两个值 |
+| 400 | `invalid_purpose` | purpose 只能是 register、reset-password 或 change-password | purpose 取值不对 |
 | 400 | `email_required` | 邮箱不能为空 | 没填邮箱 |
-| 400 | `captcha_required` | 请先完成人机验证 | hCaptcha 已配置但没带 token |
-| 400 | `captcha_failed` | 人机验证未通过，请重试 | token 无效 |
-| 400 | `captcha_unavailable` | 人机验证服务暂时不可用：… | 上游连不上 |
 | 429 | `code_too_frequent` | 请等待 N 秒后再获取验证码 | 同邮箱 60 秒内重发 |
 | 429 | `code_hourly_limit` | 同一邮箱每小时最多获取 5 次验证码，请稍后再试 | 每小时第 6 次 |
 | 502 | `mail_send_failed` | 验证码发送失败：… | SMTP 连不上 |

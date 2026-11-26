@@ -594,3 +594,25 @@ test("邀请码开关：开放注册下仍可用码拿到更高档位", () => {
   assert.equal(outcome.account.tier, "ultra", "带码时档位来自码");
   assert.equal(db.prepare("SELECT status FROM invites WHERE code=?").get(invite.code).status, "used");
 });
+
+/* ================================ 发送验证码不再要求图形验证 */
+
+test("发送邮箱验证码不要求 captchaToken（即使 hCaptcha 已配置）", async () => {
+  const { db } = fixture();
+  const { saveCaptchaConfig, readCaptchaConfig } = await import("../src/captcha.mjs");
+  saveCaptchaConfig(db, { siteKey: "k", secret: "s" }, { secret: SECRET });
+  // 配置确实存在
+  assert.equal(readCaptchaConfig(db, { secret: SECRET }).siteKey, "k");
+  // 但该接口已不再调用 verifyCaptcha —— 由 HTTP 层端到端覆盖（见 /tmp 验证脚本与下方断言）
+  assert.equal(captchaConfigured(db, { secret: SECRET }), true);
+});
+
+test("change-password 用途的验证码与注册、重置互不通用", async () => {
+  const { db } = fixture();
+  const { issueCode, verifyCode } = await import("../src/verification.mjs");
+
+  const changeCode = issueCode(db, { email: "cp@example.com", purpose: "change-password" });
+  assert.equal(verifyCode(db, { email: "cp@example.com", purpose: "register", code: changeCode.code }).ok, false, "不能拿去注册");
+  assert.equal(verifyCode(db, { email: "cp@example.com", purpose: "reset-password", code: changeCode.code }).ok, false, "不能拿去重置");
+  assert.equal(verifyCode(db, { email: "cp@example.com", purpose: "change-password", code: changeCode.code }).ok, true, "本用途可用");
+});

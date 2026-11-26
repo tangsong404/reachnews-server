@@ -1184,21 +1184,21 @@ async function route(req, res) {
       const input = await body(req);
       const purpose = String(input.purpose || "register");
       const email = normalizeEmail(input.email);
-      if (purpose !== "register" && purpose !== "reset-password") {
-        return error(res, 400, "invalid_purpose", "purpose 只能是 register 或 reset-password");
+      if (!["register", "reset-password", "change-password"].includes(purpose)) {
+        return error(res, 400, "invalid_purpose", "purpose 只能是 register、reset-password 或 change-password");
       }
       if (!email) return error(res, 400, "email_required", "邮箱不能为空");
 
-      // 图形验证码先行：它是防刷的第一道闸，比邮箱限频更靠前。
-      const captcha = await verifyCaptcha(db, input.captchaToken, { secret: credentialSecret(), remoteIp: req.socket?.remoteAddress ?? null });
-      if (!captcha.ok) return error(res, 400, captcha.code, captcha.message);
+      // 这里**不要求**图形验证码（用户明确要求）。
+      // 防刷改由两道机制承担：同邮箱 60 秒间隔 + 每小时 5 次；
+      // 注册流程本身仍要求 captchaToken，所以注册并没有变松。
 
       const generic = { message: "如果该邮箱可以接收验证码，我们已经发送" };
 
       // 找回密码只对已存在的账号发信；但对外措辞与成功一致，不泄露注册状态。
       // 变量提到外层：审计要用它，而注册用途下它本就不该有值（账号还不存在）。
       let account = null;
-      if (purpose === "reset-password") {
+      if (purpose === "reset-password" || purpose === "change-password") {
         account = findAccountByIdentifier(db, email);
         if (!account || account.deleted_at) return json(res, 200, generic);
       }
@@ -1413,14 +1413,29 @@ async function route(req, res) {
         return json(res, 200, publicProfile(db, { id: user.id }));
       }
 
-      // 改密码：需要当前密码；成功后只踢其他设备，保留本次 token。
+      // 改密码：除了当前密码，还必须先过一次**邮箱验证码**（用户明确要求）。
+      //
+      // 只在拿到当前密码就能改密的话，任何拿到已登录设备的人都能改掉密码、
+      // 进而把真正的机主锁在外面。多一道邮箱验证把「持有设备」和「持有账号」分开。
       if (method === "POST" && path === "/api/v1/me/password") {
         const input = await body(req);
         const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
+
+        const email = normalizeEmail(user.email || "");
+        if (!email) return error(res, 400, "email_required", "该账号没有绑定邮箱，无法通过邮箱验证修改密码");
+
+        const code = String(input.emailCode ?? input.email_code ?? "").trim();
+        if (!code) return error(res, 400, "email_code_required", "请先获取邮箱验证码");
+        const checked = verifyCode(db, { email, purpose: "change-password", code });
+        if (!checked.ok) return error(res, 400, checked.code, checked.message);
+
         const outcome = changePassword(db, user.id, input, {
           keepTokenHash: bearer ? hashToken(bearer[1]) : null,
         });
+        // 当前密码错时不要消费验证码：用户改对后还能用同一个码继续，不必重发。
         if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
+
+        consumeVerification(db, checked.recordId);
         audit(user.id, "user.password.change", "user", user.id, { revokedOtherSessions: outcome.revokedOtherSessions });
         return json(res, 200, { ok: true });
       }

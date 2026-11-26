@@ -18,7 +18,8 @@ export const CODE_TTL_MS = 10 * 60 * 1000;          // 10 分钟
 export const RESEND_INTERVAL_MS = 60 * 1000;         // 60 秒
 export const HOURLY_LIMIT = 5;                       // 每邮箱每小时 5 次
 export const MAX_ATTEMPTS = 5;                       // 最多错 5 次
-export const PURPOSES = Object.freeze(["register", "reset-password"]);
+// 三种用途各自独立：注册码不能改密码，改密码码不能注册。
+export const PURPOSES = Object.freeze(["register", "reset-password", "change-password"]);
 
 /** 验证码只存哈希；邮箱也归一化后再哈希，避免大小写造成两条记录。 */
 function hashCode(email, purpose, code) {
