@@ -166,7 +166,8 @@ export function updateNickname(db, userId, rawName) {
   if (!current) return { ok: false, status: 404, code: "not_found", message: "用户不存在" };
   if (current.name === name) return { ok: true, name };  // 改成一样的值不算错误
 
-  const taken = db.prepare("SELECT id FROM users WHERE name=? AND id != ?").get(name, userId);
+  // 只和未删除的账号比：已删号的名字是自由的，与注册时的口径保持一致。
+  const taken = db.prepare("SELECT id FROM users WHERE name=? AND id != ? AND deleted_at IS NULL").get(name, userId);
   if (taken) return { ok: false, status: 409, code: "nickname_taken", message: "该昵称已被使用" };
 
   db.prepare("UPDATE users SET name=? WHERE id=?").run(name, userId);

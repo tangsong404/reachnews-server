@@ -807,7 +807,7 @@ export function auditPage(ctx) {
 
 /* ----------------------------------------------------------------- settings */
 
-export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = null } = {}) {
+export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = null, requireInvite = true } = {}) {
   // 密钥缺失时两个表单都存不了：与其让用户填完一整张表才失败，不如一进页面就说清楚。
   const secretMissing = !process.env.REACH_CREDENTIAL_KEY;
   const get = (key, fallback) => {
@@ -841,6 +841,16 @@ export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = nu
               <span class="hint">IANA 时区名；决定采集时间表里的 HH:MM 按哪个时区解释。保存后调度下一轮即生效，无需重启。</span>
             </div>
             <div class="note">并发上限保存在数据库中，服务重启后生效；时区即时生效。都不会中断正在进行的运行。</div>
+            <div class="field" style="margin-top:16px">
+              <label for="st-invite">注册方式</label>
+              <select class="inp" id="st-invite" name="requireInvite">
+                <option value="1"${requireInvite ? " selected" : ""}>需要邀请码（仅持码者能注册）</option>
+                <option value="0"${requireInvite ? "" : " selected"}>开放注册（通过人机验证与邮箱验证即可）</option>
+              </select>
+              <span class="hint">${requireInvite
+                ? "当前需要邀请码。开放注册后，任何人通过人机验证与邮箱验证即可创建账号，新账号为 free 档。"
+                : "当前开放注册。持有邀请码的渠道仍然可用，用码注册会得到该码绑定的档位。"}</span>
+            </div>
             <button class="btn primary">保存配置</button>
           </form>
         </div>

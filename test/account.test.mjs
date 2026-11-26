@@ -21,7 +21,7 @@ import {
 import {
   saveCaptchaConfig, readCaptchaConfig, captchaConfigured, captchaConfigForDisplay, verifyCaptcha,
 } from "../src/captcha.mjs";
-import { registerAccount } from "../src/register.mjs";
+import { registerAccount, validateRegistration } from "../src/register.mjs";
 import { createInvite, ensureInviteTable } from "../src/invites.mjs";
 
 const SECRET = "unit-test-credential-key";
@@ -530,4 +530,67 @@ test("captcha 只在 site key 与 secret 齐备时才启用", async () => {
   // secret 绝不出现在对外视图里
   assert.equal(captchaConfigForDisplay(db, { secret: SECRET }).secret, undefined);
   assert.doesNotMatch(JSON.stringify(captchaConfigForDisplay(db, { secret: SECRET })), /full-secret/);
+});
+
+/* ======================================= 已删除账号释放名字 + 邀请码开关 */
+
+test("已删除账号的昵称与邮箱可被新人注册", () => {
+  const { db } = fixture();
+
+  const first = createUser(db, { name: "老王", email: "wang@example.com", password: "password-123", tier: "free" });
+
+  // 删号前，别人不能占用
+  const before = validateRegistration(db, { nickname: "老王", email: "new@example.com", password: "password-123", passwordConfirm: "password-123" });
+  assert.equal(before.ok, false);
+  assert.equal(before.code, "nickname_taken");
+
+  // 删号后应当释放
+  return import("../src/domain.mjs").then(({ softDeleteUser: del }) => {
+    del(db, first.id);
+    const afterName = validateRegistration(db, { nickname: "老王", email: "brand-new@example.com", password: "password-123", passwordConfirm: "password-123" });
+    assert.equal(afterName.ok, true, "已删除账号的昵称应可重用");
+
+    const afterEmail = validateRegistration(db, { nickname: "另一个名字", email: "wang@example.com", password: "password-123", passwordConfirm: "password-123" });
+    assert.equal(afterEmail.ok, true, "已删除账号的邮箱应可重用");
+  });
+});
+
+test("未删除账号仍然不能重名（部分索引不放松约束）", () => {
+  const { db } = fixture();
+  createUser(db, { name: "唯一", email: "only@example.com" });
+  const dup = validateRegistration(db, { nickname: "唯一", email: "other@example.com", password: "password-123", passwordConfirm: "password-123" });
+  assert.equal(dup.ok, false);
+  assert.equal(dup.code, "nickname_taken");
+});
+
+test("邀请码开关：关闭时无需邀请码即可注册，且默认 free", () => {
+  const { db } = fixture();
+  const outcome = registerAccount(db, {
+    nickname: "开放注册用户", email: "open@example.com",
+    password: "password-123", passwordConfirm: "password-123",
+  }, { createSession: fakeSession, requireInvite: false });
+  assert.equal(outcome.ok, true, "关闭邀请码后不带码也应成功");
+  assert.equal(outcome.account.tier, "free", "无邀请码时默认 free");
+});
+
+test("邀请码开关：开启时仍然必须持码", () => {
+  const { db } = fixture();
+  const outcome = registerAccount(db, {
+    nickname: "无码用户", email: "nocode@example.com",
+    password: "password-123", passwordConfirm: "password-123",
+  }, { createSession: fakeSession, requireInvite: true });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "invite_not_found");
+});
+
+test("邀请码开关：开放注册下仍可用码拿到更高档位", () => {
+  const { db } = fixture();
+  const invite = createInvite(db, { tier: "ultra" });
+  const outcome = registerAccount(db, {
+    nickname: "持码用户", email: "withcode@example.com",
+    password: "password-123", passwordConfirm: "password-123", inviteCode: invite.code,
+  }, { createSession: fakeSession, requireInvite: false });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.account.tier, "ultra", "带码时档位来自码");
+  assert.equal(db.prepare("SELECT status FROM invites WHERE code=?").get(invite.code).status, "used");
 });

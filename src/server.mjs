@@ -934,6 +934,14 @@ async function adminPost(req, res, path, query) {
   }
 
   if (path === "/admin/settings") {
+    // 邀请码开关：'0' 表示关闭（开放注册），其余一律视为开启。
+    // 用与 requireInvite 相同的 "1"/"0" 表示法，避免不同人各写一套布尔编码。
+    if (input.requireInvite !== undefined) {
+      const value = String(input.requireInvite) === "0" ? "0" : "1";
+      db.prepare("INSERT INTO admin_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at")
+        .run("requireInvite", value, now());
+      audit(user.id, "settings.requireInvite", "setting", "requireInvite", { value });
+    }
     for (const [key, max] of [["maxTotal", 64], ["maxCollectors", 32]]) {
       const value = Math.max(1, Math.min(max, Number(input[key]) || 1));
       db.prepare("INSERT INTO admin_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").run(key, String(value), now());
@@ -996,6 +1004,7 @@ async function adminGet(req, res, path, query) {
     ok, bad,
     mail: mailConfigForDisplay(db, { secret: credentialSecret() }),
     captcha: captchaConfigForDisplay(db, { secret: credentialSecret() }),
+    requireInvite: settingRaw("requireInvite", "1") !== "0",
   }));
   if (path === "/admin/agents") return wrap(agentsPage(ctx, { ok, bad }));
   if (path === "/admin/skills") {
@@ -1263,6 +1272,8 @@ async function route(req, res) {
         createSession: userId => createSession(userId, "mobile"),
         // SMTP 配好之后注册就要求邮箱验证码；没配则保持原来的行为。
         mailConfigured: mailConfigured(db),
+        // 邀请码是否必需由管理页开关决定，默认仍是必需（保持既有语义）。
+        requireInvite: settingRaw("requireInvite", "1") !== "0",
       });
       if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
       const { account, session } = outcome;

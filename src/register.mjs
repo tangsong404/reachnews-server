@@ -52,11 +52,15 @@ export function validateRegistration(db, input = {}) {
   if (!passwordConfirm) return { ok: false, code: "password_confirm_required", message: "请再次输入密码" };
   if (password !== passwordConfirm) return { ok: false, code: "password_mismatch", message: "两次输入的密码不一致" };
 
-  // 唯一性：先查再插，并且最终由唯一索引兜底（并发下先查后插仍可能都通过）。
+  // 唯一性：只和**未删除**的账号比。
+  //
+  // 已软删除的账号不该继续占着名字——否则用户删号后那个昵称/邮箱永远不能用，
+  // 「删除」就名不副实。数据库侧由部分唯一索引兜底（见 db.mjs），
+  // 这里的显式检查负责给出可读的错误码与更早的失败。
   // 占用冲突用 409，格式问题用 400：客户端据此决定是「换个名字」还是「改格式」。
-  const nameTaken = db.prepare("SELECT id FROM users WHERE name=?").get(nickname);
+  const nameTaken = db.prepare("SELECT id FROM users WHERE name=? AND deleted_at IS NULL").get(nickname);
   if (nameTaken) return { ok: false, status: 409, code: "nickname_taken", message: "该昵称已被使用" };
-  const emailTaken = db.prepare("SELECT id FROM users WHERE email=?").get(email);
+  const emailTaken = db.prepare("SELECT id FROM users WHERE email=? AND deleted_at IS NULL").get(email);
   if (emailTaken) return { ok: false, status: 409, code: "email_taken", message: "该邮箱已被使用" };
 
   return { ok: true, value: { nickname, email, password } };
@@ -71,7 +75,7 @@ export function validateRegistration(db, input = {}) {
  *
  * `createSession` 由调用方注入（它依赖 server 的会话实现），保持本模块可单测。
  */
-export function registerAccount(db, input = {}, { createSession, mailConfigured = false } = {}) {
+export function registerAccount(db, input = {}, { createSession, mailConfigured = false, requireInvite = true } = {}) {
   const validation = validateRegistration(db, input);
   if (!validation.ok) return { ok: false, status: validation.status ?? 400, ...validation };
   const { nickname, email, password } = validation.value;
@@ -90,21 +94,33 @@ export function registerAccount(db, input = {}, { createSession, mailConfigured 
     verificationRecordId = checked.recordId;
   }
 
-  const inviteCheck = checkInvite(db, input.inviteCode);
-  if (!inviteCheck.ok) {
-    // 邀请码问题用 400；它与字段校验的 code 可区分，客户端能分别提示。
-    return { ok: false, status: 400, code: inviteCheck.code, message: inviteCheck.message };
+  // 邀请码：由管理页开关决定**是否必需**，而不是是否生效。
+  //
+  // - 开关开启：必须持有效码，档位由码绑定。
+  // - 开关关闭：不要求码；但**仍然校验携带的码**——持码者照样拿到码绑定的档位。
+  //   只把「缺码」从错误降级为放行，不把「有码」也一并作废。
+  const providedCode = String(input.inviteCode ?? "").trim();
+  let invite = null;
+  if (requireInvite || providedCode) {
+    const inviteCheck = checkInvite(db, providedCode);
+    if (!inviteCheck.ok) {
+      // 开关关闭时，带了一个无效的码：如实报错，而不是静默按 free 处理——
+      // 用户以为自己在用某个码，静默忽略会让他拿到错误档位且毫无提示。
+      return { ok: false, status: 400, code: inviteCheck.code, message: inviteCheck.message };
+    }
+    invite = inviteCheck.invite;
   }
-  const invite = inviteCheck.invite;
-  const tier = invite.tier || DEFAULT_TIER;
+  const tier = invite?.tier || DEFAULT_TIER;
 
   db.exec("BEGIN IMMEDIATE");
   try {
     // 事务内再核销一次：并发注册同一个码时，这里只有一个能拿到 changes=1。
-    const consumed = consumeInvite(db, invite.code, null);
-    if (!consumed) {
-      db.exec("ROLLBACK");
-      return { ok: false, status: 400, code: "invite_used", message: "该邀请码已被使用" };
+    if (invite) {
+      const consumed = consumeInvite(db, invite.code, null);
+      if (!consumed) {
+        db.exec("ROLLBACK");
+        return { ok: false, status: 400, code: "invite_used", message: "该邀请码已被使用" };
+      }
     }
 
     // 走到这里说明字段、验证码、邀请码都过了；现在才把验证码标记为已用，
@@ -115,7 +131,7 @@ export function registerAccount(db, input = {}, { createSession, mailConfigured 
     const created = createUser(db, { name: nickname, email, password, tier });
 
     // 把核销记录补上真实使用者（consumeInvite 先占位，避免并发窗口）。
-    db.prepare("UPDATE invites SET used_by=? WHERE code=?").run(created.id, invite.code);
+    if (invite) db.prepare("UPDATE invites SET used_by=? WHERE code=?").run(created.id, invite.code);
 
     db.exec("COMMIT");
   } catch (error) {

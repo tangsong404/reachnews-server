@@ -120,17 +120,30 @@ function migrate(db) {
   // 与频道/日报同一思路——删的是可见性与登录能力，不是数据：
   // 他名下的频道、日报、素材、运行记录全部保留，便于追溯。
   if (!columns.has("deleted_at")) db.exec("ALTER TABLE users ADD COLUMN deleted_at TEXT");
-  // 邮箱唯一（允许 NULL：后台创建的老账号没有邮箱）。
-  try {
-    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL");
-  } catch {
-    // 历史数据有重复邮箱时跳过，由注册流程保证唯一。
+  // 昵称与邮箱的唯一性：**只约束未删除的账号**。
+  //
+  // 软删除的账号不应继续占着名字——用户删号后，那个昵称/邮箱应当能被新人注册，
+  // 否则「删除」就名不副实。这里用部分唯一索引（partial unique index）表达这个语义。
+  //
+  // 必须先 DROP 再 CREATE：`CREATE ... IF NOT EXISTS` 不会更新已存在索引的定义，
+  // 老库里那两条全表唯一索引不会被替换掉，问题会一直存在。
+  for (const [name, statement] of [
+    ["idx_users_email_live", "CREATE UNIQUE INDEX idx_users_email_live ON users(email) WHERE email IS NOT NULL AND deleted_at IS NULL"],
+    ["idx_users_name_live", "CREATE UNIQUE INDEX idx_users_name_live ON users(name) WHERE deleted_at IS NULL"],
+  ]) {
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name)) {
+        // 历史数据可能已有违背新约束的重复项（例如同一名字下有多个已删除账号），
+        // 建索引失败时保留数据、由注册流程的显式检查兜底，不让服务起不来。
+        db.exec(statement);
+      }
+    } catch {
+      // 建不起来就靠注册时的检查保证唯一，不阻断启动。
+    }
   }
-  // 登录以用户名定位账号，必须唯一；历史数据若有重名则跳过建索引，由创建流程保证唯一。
-  try {
-    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_name ON users(name)");
-  } catch {
-    // 已存在同名历史用户：保留数据，登录时按最早创建的一个处理。
+  // 旧的全表唯一索引必须移除：否则已删除账号仍然占着名字。
+  for (const legacy of ["idx_users_email", "idx_users_name"]) {
+    try { db.exec(`DROP INDEX IF EXISTS ${legacy}`); } catch { /* 不存在或已被移除 */ }
   }
 }
 
