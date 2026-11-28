@@ -42,9 +42,11 @@ export function createUser(db, { name, password, email = null, tier = "admin", a
 export function findAccountByIdentifier(db, identifier) {
   const value = String(identifier || "").trim();
   if (!value) return null;
-  const byEmail = db.prepare("SELECT * FROM users WHERE email=? LIMIT 1").get(value.toLowerCase());
+  // Deleted identities release their nickname/email. Filter BEFORE selecting a
+  // candidate so an older deleted row cannot mask the current live account.
+  const byEmail = db.prepare("SELECT * FROM users WHERE email=? AND deleted_at IS NULL LIMIT 1").get(value.toLowerCase());
   if (byEmail) return byEmail;
-  return db.prepare("SELECT * FROM users WHERE name=? ORDER BY created_at LIMIT 1").get(value) || null;
+  return db.prepare("SELECT * FROM users WHERE name=? AND deleted_at IS NULL ORDER BY created_at LIMIT 1").get(value) || null;
 }
 
 /** 读取用户的档位；缺失或非法时按 free 处理，不放大权限。 */
