@@ -59,7 +59,6 @@ const NAV = [
       { href: "/admin/agents", key: "agents", label: "Agent 配置" },
       { href: "/admin/skills", key: "skills", label: "技能" },
       { href: "/admin/providers", key: "providers", label: "模型", count: "providers" },
-      { href: "/admin/connectors", key: "connectors", label: "连接器", count: "connectors" },
       { href: "/admin/settings", key: "settings", label: "设置" },
       { href: "/admin/pending", key: "pending", label: "待确认", count: "pending" },
       { href: "/admin/audit", key: "audit", label: "审计" },
@@ -234,7 +233,7 @@ const MODAL_SCRIPT = `<script>
     });
   });
 
-  // 连接器：点胶囊上的 × 移除；点「添加连接器」展开未选列表；选中后变胶囊。
+  // 采集 Skill：点胶囊上的 × 移除；点「添加采集 Skill」展开未选列表；选中后变胶囊。
   function syncConnectorEmpty(picker){
     var chosen = picker.querySelector("[data-chosen]");
     if (!chosen) return;
@@ -244,7 +243,7 @@ const MODAL_SCRIPT = `<script>
       var span = document.createElement("span");
       span.className = "meta";
       span.setAttribute("data-empty", "");
-      span.textContent = "未选择连接器";
+      span.textContent = "未选择采集 Skill";
       chosen.appendChild(span);
     } else if (hasChip && empty) {
       empty.remove();
@@ -294,7 +293,7 @@ const MODAL_SCRIPT = `<script>
 
       var hidden = document.createElement("input");
       hidden.type = "hidden";
-      hidden.name = "connectorIds";
+      hidden.name = "collectorSkillIds";
       hidden.value = cid;
       picker.querySelector("[data-connector-hidden]").appendChild(hidden);
 
@@ -329,7 +328,7 @@ const MODAL_SCRIPT = `<script>
       if (chip) chip.remove();
       return;
     }
-    // 移除已选连接器：同时移除隐藏字段与胶囊，并让下拉项重新可选。
+    // 移除已选采集 Skill：同时移除隐藏字段与胶囊，并让下拉项重新可选。
     var rmConn = e.target.closest("[data-remove-connector]");
     if (rmConn) {
       var connectorId = rmConn.getAttribute("data-remove-connector");
@@ -339,7 +338,7 @@ const MODAL_SCRIPT = `<script>
       if (picker) {
         var hiddenWrap = picker.querySelector("[data-connector-hidden]");
         if (hiddenWrap) {
-          hiddenWrap.querySelectorAll('input[name="connectorIds"]').forEach(function(input){
+          hiddenWrap.querySelectorAll('input[name="collectorSkillIds"]').forEach(function(input){
             if (input.value === connectorId) input.remove();
           });
         }
@@ -349,14 +348,14 @@ const MODAL_SCRIPT = `<script>
       } else {
         // 兼容旧结构（原生 select）。
         var dialog = rmConn.closest("dialog");
-        var select = dialog ? dialog.querySelector('select[name="connectorIds"]') : null;
+        var select = dialog ? dialog.querySelector('select[name="collectorSkillIds"]') : null;
         if (select) {
           var opt = select.querySelector('option[value="' + connectorId + '"]');
           if (opt) opt.selected = false;
         }
         var wrapEl = dialog ? dialog.querySelector(".chosen-tags") : null;
         if (wrapEl && !wrapEl.querySelector(".connector-tag")) {
-          wrapEl.innerHTML = '<span class="meta">未选择连接器</span>';
+          wrapEl.innerHTML = '<span class="meta">未选择采集 Skill</span>';
         }
       }
     }
@@ -489,8 +488,9 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
     <div class="side-brand">
       <span class="mark">Reach News</span>
       <span class="tag">Admin</span>
+      <button type="button" class="nav-toggle" data-nav-toggle aria-controls="admin-navigation" aria-expanded="false">展开导航</button>
     </div>
-    <div class="nav-wrap">${nav}</div>
+    <div class="nav-wrap" id="admin-navigation">${nav}</div>
     <div class="side-foot">
       <div class="who"><span class="dot"></span>${esc(user.name)}</div>
       <form method="post" action="/admin/logout"><button class="btn quiet sm block">退出登录</button></form>
@@ -518,6 +518,19 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
   </main>
 </div>
 ${MODAL_SCRIPT}
+<script>
+(function(){
+  var button=document.querySelector('[data-nav-toggle]');
+  var sidebar=document.querySelector('.sidebar');
+  if(!button||!sidebar)return;
+  button.addEventListener('click',function(){
+    var expanded=button.getAttribute('aria-expanded')!=='true';
+    button.setAttribute('aria-expanded',String(expanded));
+    button.textContent=expanded?'收起导航':'展开导航';
+    sidebar.classList.toggle('nav-open',expanded);
+  });
+})();
+</script>
 ${reopen ? `<script>
 (function(){
   // 表单提交失败后带回 reopen 参数：重新打开对应弹窗并聚焦第一个输入框。

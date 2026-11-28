@@ -1,5 +1,7 @@
 # 连接器由代码声明，后台只能启停
 
+> 已被 [ADR 0019](./0019-collector-skills-and-isolated-shell.md) 取代：来源由用户采集 Skill 提供，旧连接器仅作历史记录。以下保留历史决定原文。
+
 连接器的种类（`CONNECTOR_KINDS`）与实例（`CONNECTOR_INSTANCES`）都写在 `src/connector-catalog.mjs` 里。
 每次启动时 `syncConnectors` 与数据库对齐：代码里有的实例会被创建或更新，代码里没有的记录被标记 `removed=1` 而不是删除。
 

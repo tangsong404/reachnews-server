@@ -1,6 +1,6 @@
 # 手机端契约
 
-依据 **2026-11-21 实测**：在工作区内以临时数据库启动 `src/server.mjs`，灌入 fixture 后逐端点发真实请求。
+账号与历史接口依据 **2026-11-21 实测**；采集 Skill 迁移依据 **2026-11-27 临时库测试（未部署）**：在工作区内以临时数据库启动 `src/server.mjs`，灌入 fixture 后逐端点发真实请求。
 状态码与字段形状来自实际响应。凡与设计不一致或未实现处，在「已知缺口」单列，不做美化。
 
 - 后端 `reachapi.niuma.art` → `127.0.0.1:5100`
@@ -14,8 +14,7 @@
   响应 `{ items: [...], nextCursor: string | null }`。`cursor` 是整数偏移，不是 opaque token。
 - 错误：非 2xx 一律 `{ "error": { "code": "...", "message": "..." } }`。
 - 请求体不是合法 JSON → `400 invalid_input`（不是 500）。
-- 与连接器相关的错误码（ADR 0018）：`400 connector_required`（频道没有可用连接器）、
-  `400 invalid_connector`（id 未知或已停用）、管理端 `409 connector_in_use`（停用会让频道失去最后来源）。
+- 采集配置错误：`400 collector_skill_required`（缺少可用 Skill）、`400 invalid_collector_skill`（未知/停用/未批准），旧 `connectorIds` 写入返回 `400 collector_migration_required`。
 
 ## 鉴权（与上一版完全不同）
 
@@ -64,9 +63,12 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
   "tone": "…",
   "schedule": { "mon": ["08:00"] },
   "enabled": true,
-  "connectorIds": ["b5abd909-…"],
+  "collectorSkillIds": ["skl_…"],
+  "collectorSkills": [{"id":"skl_…","name":"user-collector","description":"用户提供的采集能力","version":"内容哈希","available":true,"reason":null,"message":"可用"}],
+  "collectionStatus": {"available":true,"pausedReason":null},
+  "connectorIds": [],
   "connectors": [
-    { "id": "b5abd909-…", "name": "HN 首页", "kind": "hn", "removed": false }
+
   ],
   "lastBriefAt": "2026-11-21T01:35:34.264Z",
   "kind": "channel",
@@ -86,16 +88,16 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 - `subscribed` / `subscriptionColor` / `subscriptionId`：订阅关系的现状；未订阅时为 `false` / `null` / `null`。
   订阅时未给颜色则 `subscriptionColor` 为**空字符串**（不是 `null`），客户端需按「空 = 未设置」处理。
 - `schedule` 键 `mon`…`sun`，值 `"HH:MM"` 数组；未配置的星期不出现。
-- `connectors` 是 `connectorIds` 的**展开**（名字与类型），省掉客户端二次查询。
+- `collectorSkills` 是选定 Skill 的安全信息；`connectorIds` / `connectors` 仅保留旧频道的历史引用，不能写入。
   连接器已从代码移除时 `removed: true`、`name`/`kind` 为 `null`（或用原名），客户端应显示为「已失效」。
 - `GET /api/v1/channels` 默认返回**自己创建的 + 已订阅的**频道。
 - `GET /api/v1/channels?discover=1` 返回**全部已公开频道**（含自己创建的），供客户端展示「可订阅」列表；
   每条带 `subscribed` 与 `subscriptionColor`。未公开频道对非创建者完全不可见（详情也 404）。
 
-创建（`POST`）请求体：`{ name, prompt, tone?, schedule?, connectorIds?, enabled? }`。
-`schedule` 格式错误 → `400 invalid_input`；`connectorIds` 含未知或已停用 id → `400 invalid_connector`。
+创建（`POST`）请求体：`{ name, prompt, tone?, schedule?, collectorSkillIds, enabled? }`。
+启用时至少一个可用 Skill；`enabled:false` 可保存空绑定草稿。时间表格式错误仍为 `400 invalid_input`。
 
-修改（`PATCH`）可改 `name` / `prompt` / `tone` / `enabled` / `schedule` / `connectorIds`，只处理出现的字段。
+修改（`PATCH`）可改 `name` / `prompt` / `tone` / `enabled` / `schedule` / `collectorSkillIds`，只处理出现的字段。
 
 三个 `409` 必须分别处理：
 
@@ -135,23 +137,18 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 - 订阅者能读到该频道**全部**已发布日报（含订阅之前的历史）。
 - 取消订阅后，该频道立即从列表、详情、日报与 `/cursor` 消失；频道与已发布日报**不删除**。
 - 管理员取消公开时同样立即对订阅者隐藏，但订阅记录保留——重新公开即自动恢复。
-- **fork** 复制 `name`/`prompt`/`tone`/`schedule`/`connectorIds` 生成自己的私有频道，
+- **fork** 复制 `name`/`prompt`/`tone`/`schedule`/`collectorSkillIds` 生成自己的私有频道，
   原频道不变，同时**自动取消原订阅**。
 - `GET /api/v1/presets` 与 `POST /api/v1/presets/:id/instantiate` 已下线，返回
   `404 presets_removed`。
 
-### 连接器
+### 采集 Skill 目录
 
-| 方法 | 路径 | 实测 |
-|---|---|---|
-| GET | `/api/v1/connectors` | `200` |
+`GET /api/v1/collector-skills`（Bearer）返回 `{items:[{id,name,description,version,available,reason,message}],nextCursor}`，只列已启用、collector 角色且版本已批准的 Skill，支持普通游标分页。不会返回脚本、许可键、凭据或磁盘路径。
 
-```json
-{ "items": [ { "id": "b5abd909-…", "name": "HN 首页", "kind": "hn" } ], "nextCursor": null }
-```
+旧 `GET /api/v1/connectors` 保留响应形状但固定返回 `{items:[],nextCursor:null}`；内置采集器已退出执行。旧连接器页重定向到技能页；管理员旧 mutation API 返回 `410 collectors_removed`。
 
-只暴露 `id`/`name`/`kind`，**永不返回 config**（可能含 headers 等凭证）。
-已停用或已从代码移除的连接器不出现在此列表。不分页。
+旧频道无 Skill 时切换暂停，保留原时间表与历史。绑定后须显式启用，服务端不会猜测映射或自动恢复。`collectionStatus.pausedReason` 表示迁移/许可问题，不代表历史日报失效。
 
 ### 日报
 
@@ -299,24 +296,22 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 |---|---|---|
 | POST | `/api/v1/follows` | `201 { id, kind: "follow" }` / `400` / `404` |
 
-- `{ "sourceBriefId": "brf_…" }` — 从某期日报派生，继承父频道 `prompt`/`tone`/`schedule`/`connectorIds`，
+- `{ "sourceBriefId": "brf_…" }` — 从某期日报派生，继承父频道 `prompt`/`tone`/`schedule`/`collectorSkillIds`，
   名称默认 `Follow: <日报标题>`。父日报不存在 → `404`。
 - `{ "prompt": "跟踪这个项目" }` — 手动新建，`schedule` 为空 `{}`（**不会自动调度**）。
-- **必须带 `connectorIds`**（ADR 0018）：手动新建时缺省或为空 → `400 connector_required`；
-  从 `sourceBriefId` 派生时若父频道没有可用连接器，同样 `400 connector_required`。
-  未知或已停用的 id → `400 invalid_connector`。
+- 启用 Follow 必须配置 `collectorSkillIds`；缺少绑定返回 `400 collector_skill_required`。
+  从 `sourceBriefId` 派生继承父频道的 Skill 绑定；未知、停用或未批准的 Skill 返回 `400 invalid_collector_skill`。
+  显式提交旧 `connectorIds` 返回 `400 collector_migration_required`。
 
 ## 已知缺口（实测确认）
 
 1. **`Ask` 不接 LLM。** 返回固定拼接文本，响应里带 `deterministic: true` 自曝这一点。
    设计里「让 agent 通过连接器补充内容」「调整口吻需确认」都还没有落地链路。
-2. ~~「至少一个连接器」未被强制~~ — **已修复（ADR 0018）**。创建、修改、派生 follow 都要求至少一个
-   可用连接器，空数组或缺席返回 `400 connector_required`；停用连接器时若会让某个频道失去最后一个来源，
-   返回 `409 connector_in_use` 并列出受影响的频道。运行时不再依赖 `missed (no-material)` 兜底。
+2. 内置采集器已移除。启用频道要求批准的用户 Skill；没有真实 Skill 时只可保留暂停配置，不再直接抓取旧来源。
 3. **未实现的方法返回 `404` 而非 `405`**：实测 `PUT /api/v1/channels` → `404 not_found`。
-   客户端无法据此区分「路径写错」与「方法不对」。管理 API 的 connector 端点倒是正确返回 405。
+   客户端无法据此区分「路径写错」与「方法不对」。旧 connector 管理写端点现在返回 410。
 4. **`regenerate` 不保证复用素材。** 它创建 `trigger: "regenerate"` 的新运行并重新走整条流程；
-   若频道当时无可用连接器，实测直接产出 `missed`（`no-material`），而不是复用原日报的素材。
+   若频道当时无可用采集 Skill，返回明确的配置错误，而不是复用原日报的素材。
    这与「复用同一批素材重写」的设计（Q54=A）不符。
 5. **普通用户不能公开自己的频道。** 公开状态只有管理员能切换，本期不开放用户侧入口；
    订阅他人公开频道的能力已经可用。

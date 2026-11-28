@@ -1,4 +1,5 @@
 import { createRun, transitionRun } from "./domain.mjs";
+import { pauseUnavailableCollectorChannels } from "./collector-skills.mjs";
 
 export function scheduleKey(date = new Date(), timeZone = "Asia/Shanghai") {
   const parts = new Intl.DateTimeFormat("en-US", { timeZone, weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(date);
@@ -10,6 +11,7 @@ export function isDue(schedule, date = new Date(), timeZone = "Asia/Shanghai") {
   return Array.isArray(schedule?.[day]) && schedule[day].includes(time);
 }
 export function dueChannels(db, date = new Date(), timeZone = "Asia/Shanghai") {
+  pauseUnavailableCollectorChannels(db);
   const { day, time } = scheduleKey(date, timeZone);
   // 软删除的频道不再参与调度。
   // 公开频道由创建者这一份配置统一调度：订阅者数量不产生额外运行，服务端只产出一期日报。

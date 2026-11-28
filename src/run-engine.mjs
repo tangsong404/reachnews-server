@@ -3,48 +3,39 @@ import { createRun, publishBrief, transitionRun, event } from "./domain.mjs";
 import { normalizeBody } from "./brief-body.mjs";
 import { isGenericTitle } from "./agent.mjs";
 import { parseJson } from "./db.mjs";
-import { collectDetailed } from "./connectors.mjs";
+import { collectorCapability, validateCollectorSkillIds, sourceSnapshot } from "./collector-skills.mjs";
 import { agentRuntimeAvailable, runChannelAgent, runWriterFallback } from "./agent.mjs";
 import { createRecorder } from "./trace.mjs";
 
 export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, maxCollectors = 4 } = {}) {
-  let active = 0; let collectorsActive = 0;
-  const waitCollector = async () => { while (collectorsActive >= maxCollectors) await new Promise(resolve => setTimeout(resolve, 10)); collectorsActive += 1; };
+  let active = 0; let collectorsActive = 0; let modelActive=0;
+  // A parent waiting for tools must not occupy a model slot needed by its child.
+  const modelGate={async acquire(signal){while(modelActive>=Math.max(1,maxTotal)){if(signal?.aborted)throw signal.reason;await new Promise(r=>setTimeout(r,10));}if(signal?.aborted)throw signal.reason;modelActive++;},release(){modelActive=Math.max(0,modelActive-1);}};
+  const waitCollector = async (signal) => { while (collectorsActive >= maxCollectors) { if(signal?.aborted)throw signal.reason; await new Promise(resolve=>setTimeout(resolve,10)); } if(signal?.aborted)throw signal.reason; collectorsActive += 1; };
+  const withCollectorSlot = async(fn,signal)=>{ await waitCollector(signal);try{return await fn();}finally{releaseCollector();} };
   const releaseCollector = () => { collectorsActive = Math.max(0, collectorsActive - 1); };
-  const channel = row => ({ ...row, schedule: parseJson(row.schedule_json, {}), connectorIds: parseJson(row.connector_ids_json, []) });
+  const channel = row => ({ ...row, schedule: parseJson(row.schedule_json, {}), collectorSkillIds: parseJson(row.collector_skill_ids_json, []) });
   const connector = row => ({ ...row, config: parseJson(row.config_json, {}) });
 
   async function executeRun(runId, channelId, signal = undefined) {
     const recorder = createRecorder(db, runId);
     try {
+      if(db.prepare("SELECT state FROM runs WHERE id=?").get(runId)?.state==='queued')transitionRun(db,runId,'collecting');
       const cRow = db.prepare("SELECT * FROM channels WHERE id=?").get(channelId);
       if (!cRow) throw new Error("channel not found");
       const c = channel(cRow);
       const runRow = db.prepare("SELECT state,trigger FROM runs WHERE id=?").get(runId);
       const resumingWriting = runRow?.trigger === "resume";
-      // 只使用代码仍声明且已启用的连接器；removed=1 的不能作为采集来源。
-      const connectors = c.connectorIds.map(id => db.prepare("SELECT * FROM connectors WHERE id=? AND enabled=1 AND removed=0").get(id)).filter(Boolean).map(connector);
       if (resumingWriting) transitionRun(db, runId, "writing", "resume-writing");
-
       let agentBrief = null;
       if (resumingWriting) {
         event(db, runId, "trace.skipped", { reason: "resume-writing" });
-      } else if (!connectors.length) {
-        // 没有启用的连接器就没有素材来源，按既有语义直接记 Missed，不启动 agent。
-        event(db, runId, "trace.skipped", { reason: "no-connectors" });
-      } else if (agentRuntimeAvailable()) {
-        try {
-          const outcome = await runChannelAgent({ db, runId, channel: c, connectors, recorder, signal });
-          agentBrief = outcome?.brief || null;
-        } catch (error) {
-          // 运行时或模型不可用时回到既有采集路径，由后续写作阶段决定 published 还是 failed。
-          if (error.name === "AbortError" || String(error.message).includes("overall-timeout")) throw error;
-          event(db, runId, "agent.fallback", { reason: error.message });
-          await collectAndWriteFallback({ runId, c, connectors, signal });
-        }
       } else {
-        event(db, runId, "agent.fallback", { reason: "agent-runtime-unavailable" });
-        await collectAndWriteFallback({ runId, c, connectors, signal });
+        const ids=validateCollectorSkillIds(db,c.collectorSkillIds);
+        const skills=ids.map(id=>collectorCapability(db,id));
+        if(!agentRuntimeAvailable())throw new Error("采集 Agent runtime 不可用；不回退内置抓取");
+        const outcome=await runChannelAgent({db,runId,channel:c,connectors:skills,recorder,signal,withCollectorSlot,modelGate});
+        agentBrief=outcome?.brief||null;
       }
 
       const items = db.prepare("SELECT * FROM items WHERE run_id=?").all(runId);
@@ -60,6 +51,7 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
       const result = agentBrief && Array.isArray(agentBrief.sections) && agentBrief.sections.length
         ? agentBrief
         : await buildBriefFallback({ db, runId, channel: c, items, recorder, signal });
+      if(signal?.aborted)throw signal.reason||new Error('运行已取消');
       const briefId = publishBrief(db, { runId, channelId, ...result });
       return { runId, state: "published", briefId };
     } catch (e) {
@@ -67,47 +59,18 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
       // 运行状态已由计时器写成 failed，此刻调用方可能已经关库，
       // 再碰数据库只会产生「database is not open」的悬空异常。
       if (signal?.aborted || e.name === "AbortError") {
-        try { recorder.settleOpenEntries(); } catch { /* 库可能已关闭，忽略 */ }
+        try {
+          recorder.settleOpenEntries();
+          const state=db.prepare('SELECT state FROM runs WHERE id=?').get(runId)?.state;
+          if(['collecting','writing'].includes(state))transitionRun(db,runId,'failed',e.message||'cancelled');
+        } catch { /* 库可能已关闭，忽略 */ }
         return { runId, state: "failed", error: e.message };
       }
       recorder.settleOpenEntries();
       const current = db.prepare("SELECT state,resume_count FROM runs WHERE id=?").get(runId);
       if (current && !["failed", "missed", "cancelled", "published"].includes(current.state)) transitionRun(db, runId, "failed", e.message);
-      if (current?.resume_count < 3 && e.name !== "AbortError" && !String(e.message).includes("overall-timeout")) { db.prepare("UPDATE runs SET resume_count=resume_count+1 WHERE id=?").run(runId); setTimeout(() => { const retry = createRun(db, channelId, "failure-retry"); drain(); return retry; }, Math.min(1000 * 2 ** current.resume_count, 8000)).unref?.(); }
+      if (!e.code && current?.resume_count < 3 && e.name !== "AbortError" && !String(e.message).includes("overall-timeout")) { db.prepare("UPDATE runs SET resume_count=resume_count+1 WHERE id=?").run(runId); setTimeout(() => { const retry = createRun(db, channelId, "failure-retry"); drain(); return retry; }, Math.min(1000 * 2 ** current.resume_count, 8000)).unref?.(); }
       return { runId, state: "failed", error: e.message };
-    }
-  }
-
-  /**
-   * 运行时不可用时的采集兜底：仍然真实调用连接器，只是不经过 agent 循环。
-   *
-   * 按来源隔离：一个来源失败只记进轨迹，不打断其余来源，也不丢掉已采到的素材。
-   */
-  async function collectAndWriteFallback({ runId, c, connectors, signal }) {
-    for (const source of connectors) {
-      // 整轮已被取消（超时或用户取消）：立即停手，不再写库或记事件。
-      // 之前这里继续跑完剩余来源，会在调用方关库后写 event，产生悬空的异步活动。
-      if (signal?.aborted) return;
-      if (db.prepare("SELECT state FROM runs WHERE id=?").get(runId)?.state === "failed") return;
-      await waitCollector();
-      try {
-        const outcome = await collectDetailed(db, runId, source, { signal });
-        if (signal?.aborted) return;
-        if (Object.keys(outcome.failures || {}).length) {
-          event(db, runId, "collector.failure", {
-            connectorId: source.id,
-            connectorName: source.name,
-            status: outcome.status,
-            itemCount: outcome.ids?.length || 0,
-            failures: outcome.failures,
-          });
-        }
-      } catch (error) {
-        // 取消不是来源失败：原样抛出，由上层按超时/取消收尾。
-        if (signal?.aborted || error?.name === "AbortError") throw error;
-        // 其余异常（落库等）只记录，不中断整轮。
-        event(db, runId, "collector.failure", { connectorId: source.id, connectorName: source.name, error: error.message });
-      } finally { releaseCollector(); }
     }
   }
 
@@ -140,7 +103,7 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
     }
 
     const sections = [...grouped.entries()].map(([connectorId, groupItems]) => ({
-      title: nameOf(connectorId),
+      title: sourceSnapshot(groupItems[0],db).name,
       connectorId,
       items: groupItems.map(item => ({
         title: item.title,
@@ -181,11 +144,14 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
   function start(channelId, trigger = "manual") {
     db.exec("BEGIN IMMEDIATE");
     try {
+      const config=db.prepare("SELECT * FROM channels WHERE id=? AND deleted_at IS NULL").get(channelId);
+      if(!config)throw Object.assign(new Error("频道不存在"),{code:"not_found",status:404});
       const active = db.prepare("SELECT count(*) c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(channelId).c;
       if (active > 0) {
         db.exec("ROLLBACK");
         return { rejected: "busy", active };
       }
+      validateCollectorSkillIds(db,parseJson(config.collector_skill_ids_json,[]));
       const runId = createRun(db, channelId, trigger);
       db.exec("COMMIT");
       drain();

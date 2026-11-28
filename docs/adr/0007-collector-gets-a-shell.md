@@ -1,5 +1,7 @@
 # 采集子 agent 拥有 shell，权限约束推迟
 
+> 已被 [ADR 0019](./0019-collector-skills-and-isolated-shell.md) 取代：不再接受宿主密钥暴露，采集 Shell 必须隔离。以下保留历史决定原文。
+
 Collector 的工具面是：通用抓取工具（给 URL 取正文）、所属连接器的用法说明与凭证、文件写入、以及一个 shell。
 是否采到、采多久、要不要放弃，全部由 Collector 自己判断——这正是"连接器只是凭证与说明"的必然结果。
 

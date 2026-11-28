@@ -82,6 +82,7 @@ export function readZipEntries(buffer) {
       uncompressedSize,
       localOffset,
       isSymlink,
+      special: hostOs===3 && ![0,0o100000,0o040000,0o120000].includes(unixMode & 0o170000),
       isDirectory: name.endsWith("/"),
     });
     p += 46 + nameLen + extraLen + commentLen;
@@ -100,7 +101,7 @@ export function isSafeEntryName(name) {
   if (/^[A-Za-z]:/.test(name)) return false;
   if (/[\u0000-\u001f]/.test(name)) return false;
   const parts = name.split("/");
-  if (parts.some(part => part === "..")) return false;
+  if (parts.some((part,i) => part === ".." || part === "." || (!part && i!==parts.length-1))) return false;
   return true;
 }
 
@@ -112,11 +113,14 @@ function readEntryData(buf, entry) {
   const nameLen = buf.readUInt16LE(p + 26);
   const extraLen = buf.readUInt16LE(p + 28);
   const start = p + 30 + nameLen + extraLen;
+  if(start+entry.compressedSize>buf.length)throw new Error("zip 数据越界");
   const raw = buf.slice(start, start + entry.compressedSize);
-  if (entry.method === 0) return raw;
+  if (entry.method === 0) { if(raw.length!==entry.uncompressedSize)throw new Error("zip 实际大小与声明不符");return raw; }
   if (entry.method === 8) {
     try {
-      return inflateRawSync(raw, { maxOutputLength: Math.max(entry.uncompressedSize, MAX_FILE_BYTES) });
+      const decoded=inflateRawSync(raw,{maxOutputLength:MAX_FILE_BYTES});
+      if(decoded.length!==entry.uncompressedSize)throw new Error("zip 实际大小与声明不符");
+      return decoded;
     } catch (error) {
       throw new Error(`条目 ${entry.name} 解压失败：${error.message}`);
     }
@@ -154,11 +158,15 @@ export function extractSkillsFromZip(buffer, { parseAndValidate }) {
 
   // ---- 整体安全校验：任何一条不安全就整体拒绝，不落盘 ----
   let totalBytes = 0;
+  const uniquePaths=new Set();
   const fileEntries = [];
   for (const entry of entries) {
     if (!isSafeEntryName(entry.name)) {
       throw new Error(`zip 含不安全路径，整包拒绝：${JSON.stringify(entry.name)}`);
     }
+    if(uniquePaths.has(entry.name))throw new Error("zip 含重复路径");
+    uniquePaths.add(entry.name);
+    if(entry.special)throw new Error("zip 不接受特殊设备文件");
     if (entry.isSymlink) {
       throw new Error(`zip 含符号链接，整包拒绝：${JSON.stringify(entry.name)}`);
     }
@@ -170,6 +178,8 @@ export function extractSkillsFromZip(buffer, { parseAndValidate }) {
     if (totalBytes > MAX_TOTAL_BYTES) {
       throw new Error(`解压后总大小超过上限（${MAX_TOTAL_BYTES} 字节）`);
     }
+    // Decode and validate every file, including ignored attachments, before accepting any Skill.
+    readEntryData(buf,entry);
     fileEntries.push(entry);
   }
   if (fileEntries.length > MAX_FILES) {
@@ -240,6 +250,7 @@ export function extractSkillsFromZip(buffer, { parseAndValidate }) {
       }
     }
 
+    if(skills.some(s=>s.name===validated.skill.name))throw new Error("zip 含重复技能名称");
     skills.push({
       name: validated.skill.name,
       description: validated.skill.description,

@@ -10,7 +10,7 @@ test("domain persists users, channels, runs, items, and briefs", () => {
   const root = mkdtempSync(join(tmpdir(), "reach-news-"));
   const db = openDatabase(join(root, "test.sqlite"));
   const user = createUser(db, { name: "Admin", token: "secret" });
-  const channelId = createChannel(db, user.id, { name: "AI", prompt: "news", connectorIds: ["rss"] });
+  const channelId = createChannel(db, user.id, { name: "AI", prompt: "news", enabled:false });
   const runId = createRun(db, channelId);
   transitionRun(db, runId, "collecting");
   const itemId = addItem(db, { runId, connectorId: "rss", title: "Hello", url: "https://example.test", content: "Original evidence" , root });

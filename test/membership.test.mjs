@@ -11,7 +11,7 @@ import {
   ownedChannelCount, enabledOwnedChannelCount, findAccountByIdentifier,
   softDeleteUser, restoreUser,
 } from "../src/domain.mjs";
-import { syncConnectors, CONNECTOR_INSTANCES } from "../src/connector-catalog.mjs";
+import { seedCollectorSkills, TEST_COLLECTORS } from "./helpers/collector-fixture.mjs";
 import {
   TIERS, INVITE_TIERS, isTier, plan, channelLimit, canUseAsk, canUseBriefImages,
   capabilities, withinChannelQuota, quotaError, tierOptions,
@@ -26,7 +26,7 @@ import { detectImageType, saveAvatar, readAvatar, MAX_AVATAR_BYTES } from "../sr
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "reach-member-"));
   const db = openDatabase(join(root, "member.sqlite"));
-  syncConnectors(db);
+  seedCollectorSkills(db);
   ensureInviteTable(db);
   return { root, db };
 }
@@ -293,13 +293,13 @@ test("配额只算自己拥有的频道，订阅不计入", () => {
   setUserTier(db, viewer.id, "free");
 
   // owner 建一个公开频道，viewer 订阅它
-  const publicChannel = createChannel(db, owner.id, { name: "公开频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id], published: true });
+  const publicChannel = createChannel(db, owner.id, { name: "公开频道", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id], published: true });
   db.prepare("INSERT INTO channel_subscriptions(id,user_id,channel_id,color,created_at) VALUES(?,?,?,'',?)").run("sub1", viewer.id, publicChannel, new Date().toISOString());
 
   assert.equal(ownedChannelCount(db, viewer.id), 0, "订阅不算自有");
   assert.equal(quotaError("free", ownedChannelCount(db, viewer.id)), null, "free 仍可建自己的频道");
 
-  createChannel(db, viewer.id, { name: "我的", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  createChannel(db, viewer.id, { name: "我的", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
   assert.equal(ownedChannelCount(db, viewer.id), 1);
   assert.notEqual(quotaError("free", ownedChannelCount(db, viewer.id)), null, "第 2 个就不行了");
 });
@@ -308,7 +308,7 @@ test("软删除的频道不占配额", () => {
   const { db } = fixture();
   const user = createUser(db, { name: "del" });
   setUserTier(db, user.id, "free");
-  const channelId = createChannel(db, user.id, { name: "c", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const channelId = createChannel(db, user.id, { name: "c", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
   assert.equal(ownedChannelCount(db, user.id), 1);
   db.prepare("UPDATE channels SET deleted_at=? WHERE id=?").run(new Date().toISOString(), channelId);
   assert.equal(ownedChannelCount(db, user.id), 0, "删除后释放配额");
@@ -321,13 +321,13 @@ test("降级收敛：停用最久未产出的，只停用不删除", () => {
 
   // 造 4 个启用频道，产出时间各不相同；一个从未产出
   const make = (name, briefDaysAgo) => {
-    const channelId = createChannel(db, user.id, { name, prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+    const channelId = createChannel(db, user.id, { name, prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
     if (briefDaysAgo === null) return channelId;
     const runId = createRun(db, channelId);
     transitionRun(db, runId, "collecting");
-    const itemId = addItem(db, { runId, connectorId: CONNECTOR_INSTANCES[0].id, title: "i", url: "https://e.test/x", content: "r", root: join(root, "items") });
+    const itemId = addItem(db, { runId, connectorId: TEST_COLLECTORS[0].id, title: "i", url: "https://e.test/x", content: "r", root: join(root, "items") });
     transitionRun(db, runId, "writing");
-    const briefId = publishBrief(db, { runId, channelId, title: name, sections: [{ title: "g", connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "i", summary: "s", itemIds: [itemId] }] }], memorySummary: "m" });
+    const briefId = publishBrief(db, { runId, channelId, title: name, sections: [{ title: "g", connectorId: TEST_COLLECTORS[0].id, items: [{ title: "i", summary: "s", itemIds: [itemId] }] }], memorySummary: "m" });
     const stamp = new Date(Date.now() - briefDaysAgo * 86_400_000).toISOString();
     db.prepare("UPDATE briefs SET created_at=? WHERE id=?").run(stamp, briefId);
     return channelId;
@@ -358,7 +358,7 @@ test("升档不触发收敛", () => {
   const { db } = fixture();
   const user = createUser(db, { name: "up" });
   setUserTier(db, user.id, "free");
-  createChannel(db, user.id, { name: "c", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  createChannel(db, user.id, { name: "c", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
   setUserTier(db, user.id, "ultra");
   const disabled = reconcileChannelQuota(db, user.id);
   assert.deepEqual(disabled, []);
@@ -368,7 +368,7 @@ test("admin 不受配额约束，收敛也不动它", () => {
   const { db } = fixture();
   const user = createUser(db, { name: "boss" }); // 默认 admin
   for (let i = 0; i < 15; i += 1) {
-    createChannel(db, user.id, { name: `c${i}`, prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+    createChannel(db, user.id, { name: `c${i}`, prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
   }
   assert.equal(quotaError(userTier(db, user.id), ownedChannelCount(db, user.id)), null);
   assert.deepEqual(reconcileChannelQuota(db, user.id), []);
@@ -442,12 +442,12 @@ test("软删除用户：不能登录、会话失效、数据全留", () => {
   const { root, db } = fixture();
   // 非管理员：否则会撞上「不能删最后一个管理员」的保护，测不到删除本身。
   const user = createUser(db, { name: "被删用户", password: "password-123", email: "del@example.com", tier: "free" });
-  const channelId = createChannel(db, user.id, { name: "他的频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const channelId = createChannel(db, user.id, { name: "他的频道", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
   const runId = createRun(db, channelId);
   transitionRun(db, runId, "collecting");
-  const itemId = addItem(db, { runId, connectorId: CONNECTOR_INSTANCES[0].id, title: "素材", url: "https://e.test/x", content: "raw", root: join(root, "items") });
+  const itemId = addItem(db, { runId, connectorId: TEST_COLLECTORS[0].id, title: "素材", url: "https://e.test/x", content: "raw", root: join(root, "items") });
   transitionRun(db, runId, "writing");
-  const briefId = publishBrief(db, { runId, channelId, title: "他的日报", sections: [{ title: "组", connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "素材", summary: "s", itemIds: [itemId] }] }], memorySummary: "m" });
+  const briefId = publishBrief(db, { runId, channelId, title: "他的日报", sections: [{ title: "组", connectorId: TEST_COLLECTORS[0].id, items: [{ title: "素材", summary: "s", itemIds: [itemId] }] }], memorySummary: "m" });
 
   // 造一个会话，删号后必须失效
   db.prepare("INSERT INTO admin_sessions(id,user_id,token_hash,scope,expires_at,created_at) VALUES(?,?,?,?,?,?)")

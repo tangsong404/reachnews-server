@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQU
 -- 技能的附属文件（导入 zip 时保留；scripts/ 只存储不执行）。
 CREATE TABLE IF NOT EXISTS skill_files (id TEXT PRIMARY KEY, skill_id TEXT NOT NULL REFERENCES skills(id), path TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_skill_files_skill ON skill_files(skill_id, path);
+-- Host-owned collector approvals are separate from the user-supplied Skill manifest.
+CREATE TABLE IF NOT EXISTS collector_skill_approvals (skill_id TEXT PRIMARY KEY REFERENCES skills(id), package_hash TEXT NOT NULL, scripts_json TEXT NOT NULL DEFAULT '[]', keys_json TEXT NOT NULL DEFAULT '[]', approved_by TEXT, approved_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS collector_skill_credentials (skill_id TEXT NOT NULL REFERENCES skills(id), key TEXT NOT NULL, encrypted_value TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT, PRIMARY KEY(skill_id,key));
 -- Agent 运行轨迹：一次运行下的 agent（主 agent 与其派生的子 agent）。
 CREATE TABLE IF NOT EXISTS agent_traces (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), parent_trace_id TEXT, role TEXT NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running', started_at TEXT NOT NULL, finished_at TEXT, error TEXT);
 -- 轨迹内的步骤：agent 的一次推理轮次或一次工具调用批次。
@@ -81,6 +84,8 @@ function migrate(db) {
   // 频道软删除：deleted_at 非空表示已删除，记录保留以便追溯。
   const channelColumns = new Set(db.prepare("PRAGMA table_info(channels)").all().map(c => c.name));
   if (!channelColumns.has("deleted_at")) db.exec("ALTER TABLE channels ADD COLUMN deleted_at TEXT");
+  if (!channelColumns.has("collector_skill_ids_json")) db.exec("ALTER TABLE channels ADD COLUMN collector_skill_ids_json TEXT NOT NULL DEFAULT '[]'");
+  if (!channelColumns.has("collection_paused_reason")) db.exec("ALTER TABLE channels ADD COLUMN collection_paused_reason TEXT");
   // 公开频道：管理员可把频道公开给其他用户订阅；普通用户没有公开入口。
   if (!channelColumns.has("published")) db.exec("ALTER TABLE channels ADD COLUMN published INTEGER NOT NULL DEFAULT 0");
   // 频道不再承载标题与描述：它们属于每一期日报。旧库里若已有这两列，保留不动

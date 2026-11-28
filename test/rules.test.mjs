@@ -1,3 +1,4 @@
+import {seedCollectorSkills,TEST_COLLECTORS} from "./helpers/collector-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync } from "node:fs";
@@ -26,6 +27,7 @@ async function fakeProvider(content) {
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "reach-rules-"));
   const db = openDatabase(join(root, "rules.sqlite"));
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "Admin", token: "tok" });
   return { root, db, user };
 }
@@ -40,14 +42,12 @@ async function waitFor(fn, timeoutMs = 3000) {
   }
 }
 
-test("run with no material becomes missed", async () => {
+test("run with no configured Skill is rejected before enqueue", async () => {
   const { db, user } = fixture();
   const channelId = createChannel(db, user.id, { name: "empty", prompt: "p" });
   const engine = makeRunEngine(db);
-  const { runId } = engine.start(channelId);
-  await waitFor(() => db.prepare("SELECT state FROM runs WHERE id=?").get(runId).state === "missed" ? true : null);
-  assert.equal(db.prepare("SELECT state FROM runs WHERE id=?").get(runId).state, "missed");
-  assert.equal(db.prepare("SELECT missed_reason FROM runs WHERE id=?").get(runId).missed_reason, "no-material");
+  assert.throws(()=>engine.start(channelId),{code:"collector_skill_required"});
+  assert.equal(db.prepare("SELECT count(*) c FROM runs").get().c,0);
   db.close();
 });
 
@@ -83,14 +83,17 @@ test("overall timeout fails the run and aborts collection", async () => {
   const url = `http://127.0.0.1:${slow.address().port}/feed`;
   const connectorId = crypto.randomUUID();
   db.prepare("INSERT INTO connectors(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)").run(connectorId, "slow", "rss", JSON.stringify({ url }), new Date().toISOString());
-  const channelId = createChannel(db, user.id, { name: "slow", prompt: "p", connectorIds: [connectorId] });
+  const channelId = createChannel(db, user.id, { name: "slow", prompt: "p", collectorSkillIds:[TEST_COLLECTORS[0].id] });
+  const previous={base:process.env.LLM_BASE_URL,key:process.env.LLM_API_KEY,model:process.env.LLM_MODEL};
+  process.env.LLM_BASE_URL=url;process.env.LLM_API_KEY="test";process.env.LLM_MODEL="test";
   const engine = makeRunEngine(db, { timeoutMs: 60 });
   const { runId } = engine.start(channelId);
   await waitFor(() => db.prepare("SELECT state FROM runs WHERE id=?").get(runId).state === "failed" ? true : null);
   const row = db.prepare("SELECT state,missed_reason FROM runs WHERE id=?").get(runId);
   assert.equal(row.state, "failed");
   assert.equal(row.missed_reason, "overall-timeout");
-  slow.close();
+  for(const [key,name]of [['base','LLM_BASE_URL'],['key','LLM_API_KEY'],['model','LLM_MODEL']]){if(previous[key]===undefined)delete process.env[name];else process.env[name]=previous[key];}
+  slow.closeAllConnections();slow.close();
   db.close();
 });
 
@@ -173,13 +176,13 @@ test("pending change applies approved patch to channel", async () => {
   const { applyPendingChange } = await import("../src/domain.mjs");
   const channelId = createChannel(db, user.id, { name: "before", prompt: "old", tone: "neutral" });
   const changeId = crypto.randomUUID();
-  db.prepare("INSERT INTO pending_changes(id,channel_id,patch_json,status,created_at) VALUES(?,?,?,?,?)").run(changeId, channelId, JSON.stringify({ name: "after", tone: "warm", schedule: { mon: ["08:00"] }, connectorIds: ["rss"] }), "approved", new Date().toISOString());
+  db.prepare("INSERT INTO pending_changes(id,channel_id,patch_json,status,created_at) VALUES(?,?,?,?,?)").run(changeId, channelId, JSON.stringify({ name: "after", tone: "warm", schedule: { mon: ["08:00"] }, collectorSkillIds:[TEST_COLLECTORS[0].id] }), "approved", new Date().toISOString());
   applyPendingChange(db, changeId);
-  const row = db.prepare("SELECT name,tone,schedule_json,connector_ids_json FROM channels WHERE id=?").get(channelId);
+  const row = db.prepare("SELECT name,tone,schedule_json,collector_skill_ids_json FROM channels WHERE id=?").get(channelId);
   assert.equal(row.name, "after");
   assert.equal(row.tone, "warm");
   assert.deepEqual(JSON.parse(row.schedule_json), { mon: ["08:00"] });
-  assert.deepEqual(JSON.parse(row.connector_ids_json), ["rss"]);
+  assert.deepEqual(JSON.parse(row.collector_skill_ids_json), [TEST_COLLECTORS[0].id]);
   assert.equal(db.prepare("SELECT status FROM pending_changes WHERE id=?").get(changeId).status, "applied");
   db.close();
 });

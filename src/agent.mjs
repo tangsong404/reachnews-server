@@ -3,6 +3,9 @@ import { normalizeBody, bodyItemIds } from "./brief-body.mjs";
 import { getAgentPrompt, renderPromptTemplate } from "./agent-config.mjs";
 import { renderSkillIndex, skillIndexFor, skillContent } from "./skills.mjs";
 import { runSkillCommand } from "./skill-exec.mjs";
+import { collectorCapability, assertCollectorCapability, sourceSnapshot } from "./collector-skills.mjs";
+import { createCollectorWorkspace, destroyCollectorWorkspace } from "./collector-shell.mjs";
+import { collectorTools } from "./collector-tools.mjs";
 
 let piCore = null;
 let piAi = null;
@@ -62,14 +65,14 @@ const truncate = (value, max = 4000) => {
  * Agent 实例，拥有自己的上下文与工具集。步骤与工具调用在事件回调里
  * 直接写入轨迹，因此轨迹与真实执行一一对应。
  */
-export async function runChannelAgent({ db, runId, channel, connectors, recorder, signal }) {
+export async function runChannelAgent({ db, runId, channel, connectors, recorder, signal, withCollectorSlot = fn => fn(), modelGate }) {
   if (!agentRuntimeAvailable()) throw new Error("agent runtime is not available");
   const model = buildModel();
   // 本期真实采集到的素材：子 agent 抓取后即时追加，主 agent 发布时据此解析 itemIds。
   const collected = [];
 
   const mainTraceId = recorder.startTrace({ role: "channel", label: `频道 agent · ${channel.name}` });
-  const tools = buildChannelTools({ db, runId, channel, connectors, items: collected, recorder, mainTraceId, collected, signal });
+  const tools = buildChannelTools({ db, runId, channel, connectors, items: collected, recorder, mainTraceId, collected, signal, withCollectorSlot, modelGate });
 
   const agent = new piCore.Agent({
     streamFn,
@@ -83,16 +86,34 @@ export async function runChannelAgent({ db, runId, channel, connectors, recorder
     toolExecution: "sequential",
   });
 
-  attachTrace(agent, { recorder, traceId: mainTraceId, signal });
+  const traceReader=attachTrace(agent, { recorder, traceId: mainTraceId, signal, modelGate });
 
   try {
+    // Ensure coverage before writing, even if the main model skips dispatch calls.
+    const dispatches=await Promise.allSettled(connectors.map(skill => tools[0].execute("runtime-dispatch", { skillId: skill.id, instructions: "" })));
+    // Wait for every cancelled task's namespace cleanup before unwinding the Run.
+    if(signal?.aborted)throw signal.reason||new Error('采集已取消');
+    const rejected=dispatches.find(r=>r.status==='rejected');if(rejected)throw rejected.reason;
+    collected.collectionComplete = true;
+    if (!collected.length) {
+      if (collected.collectorFailures?.length) throw new Error("全部采集失败：" + collected.collectorFailures.join("；"));
+      recorder.finishTrace(mainTraceId, { status: "succeeded" });
+      return { collected, brief: null };
+    }
     await agent.prompt([{ role: "user", content: buildUserPrompt(channel, connectors) }]);
-    recorder.finishTrace(mainTraceId, { status: "succeeded" });
-    return { collected, brief: collected.brief || null };
+    if(signal?.aborted)throw signal.reason||new Error('运行已取消');
+    const last=agent.state.messages.filter(m=>m.role==='assistant').at(-1);
+    const failed=last?.stopReason==='error'||last?.stopReason==='aborted';
+    recorder.finishTrace(mainTraceId, { status: failed ? 'failed' : 'succeeded', error:failed?last.errorMessage:undefined });
+    // A valid completed Writer result is already based on real saved Items. Do not
+    // throw it away and pay for a second writer request if the parent stream ends.
+    const brief=collected.brief || collected.writerBrief || null;
+    if(brief&&!brief.memorySummary)brief.memorySummary=`已处理 ${collected.length} 条素材`;
+    return { collected, brief };
   } catch (error) {
     recorder.finishTrace(mainTraceId, { status: "failed", error: error.message });
     throw error;
-  }
+  }finally{traceReader.dispose();}
 }
 
 /** 没有模型摘要时，用原文首句作为条目摘要，保证每条都有可读描述。 */
@@ -122,7 +143,7 @@ function buildSectionsFromItems({ items, connectors, parsed }) {
   for (const [connectorId, groupItems] of byConnector) {
     const connector = connectors.find(row => row.id === connectorId);
     sections.push({
-      title: connector?.name || connectorId,
+      title: (() => { try { return JSON.parse(groupItems[0].metadata_json || "{}").collectorSkill?.name || connector?.name || connectorId; } catch { return connector?.name || connectorId; } })(),
       connectorId,
       items: groupItems.map(item => ({
         title: item.title,
@@ -180,16 +201,16 @@ function buildSystemPrompt(channel, skills, db) {
     tone: channel.tone ? `口吻要求：${channel.tone}` : "",
   });
   const skillText = renderSkillIndex(skills || []);
-  return [base, skillText ? `\n${skillText}` : ""].filter(Boolean).join("\n");
+  return [base, "采集已改为频道选定Skill的独立子Agent，dispatch_collector参数为skillId，忽略旧的connectorId/fetch_source指示。", skillText ? `\n${skillText}` : ""].filter(Boolean).join("\n");
 }
 function buildUserPrompt(channel, connectors) {
   return [
     `频道「${channel.name}」本期需要生成日报。`,
     "",
-    "启用的连接器：",
-    ...connectors.map(connector => `- ${connector.name}（kind: ${connector.kind}，id: ${connector.id}）`),
+    "频道选定的采集 Skill（运行时已分别派发，结果可沿用）：",
+    ...connectors.map(connector => `- ${connector.name}（skillId: ${connector.id}）`),
     "",
-    "先为每个连接器各派一次 dispatch_collector，拿回素材清单后再调用 publish_brief。",
+    "各 Skill 的真实素材已采集。先调用 dispatch_writer 写作，再 publish_brief。重复派发只返回已执行结果。",
   ].join("\n");
 }
 
@@ -199,7 +220,7 @@ function buildUserPrompt(channel, connectors) {
  * 主 agent 与写作 agent 共用同一份实现——之前只有主 agent 有这个工具，
  * 写作 agent 的技能清单因此无法取正文，技能等于失效。
  */
-function makeReadSkillTool({ db, recorder, traceId }) {
+function makeReadSkillTool({ db, recorder, traceId, role }) {
   return {
     name: "read_skill",
     label: "读取技能正文",
@@ -213,7 +234,7 @@ function makeReadSkillTool({ db, recorder, traceId }) {
       const startedAt = new Date().toISOString();
       const startedMs = Date.now();
       const skill = skillContent(db, params.name);
-      if (!skill) {
+      if (!skill || !skill.agents.includes(role)) {
         recorder.recordToolCall({
           stepId, traceId, toolName: "read_skill", args: { name: params.name },
           resultText: "技能不存在或已停用", isError: true, startedAt, durationMs: Date.now() - startedMs,
@@ -262,7 +283,7 @@ function makeReadSkillTool({ db, recorder, traceId }) {
  *
  * 限制在 skill-exec 里：白名单命令、拒绝写入/删除/联网/提权、固定工作目录、超时。
  */
-function makeRunSkillScriptTool({ recorder, traceId }) {
+function makeRunSkillScriptTool({ db, recorder, traceId, role }) {
   return {
     name: "run_skill_script",
     label: "执行技能脚本",
@@ -279,6 +300,9 @@ function makeRunSkillScriptTool({ recorder, traceId }) {
       const stepId = recorder.startStep({ traceId, kind: "tool", title: `执行脚本：${params.command} ${(params.args || []).join(" ")}`.slice(0, 80) });
       const startedAt = new Date().toISOString();
       const startedMs = Date.now();
+      const bound=skillContent(db,params.skill);
+      if(!bound||!bound.agents.includes(role))throw new Error("技能不在本 Agent 许可范围");
+      if(bound.agents.includes("collector"))throw new Error("采集脚本只能通过独立采集沙箱执行");
       const result = await runSkillCommand(params.skill, params.command, params.args || []);
       const resultText = result.ok
         ? (result.stdout || "(无输出)").slice(0, 4000)
@@ -297,69 +321,40 @@ function makeRunSkillScriptTool({ recorder, traceId }) {
   };
 }
 
-function buildChannelTools({ db, runId, channel, connectors, items, recorder, mainTraceId, collected, signal }) {
-  // 同一次运行里每个连接器只真正抓取一次，避免模型重复派发导致重复条目。
+function buildChannelTools({ db, runId, channel, connectors, items, recorder, mainTraceId, collected, signal, withCollectorSlot, modelGate }) {
   const collectors = new Map();
-
   return [
     {
-      name: "dispatch_collector",
-      label: "派发采集子 agent",
-      description: "为一个已启用的连接器派发采集子 agent。返回该连接器采集到的条目。",
-      parameters: Type.Object({
-        connectorId: Type.String({ description: "连接器的 id" }),
-        instructions: Type.String({ description: "给采集子 agent 的额外说明，可为空" }),
-      }),
-      execute: async (toolCallId, params) => {
-        const connector = connectors.find(item => item.id === params.connectorId);
-        if (!connector) throw new Error(`未启用的连接器：${params.connectorId}`);
-        if (collectors.has(params.connectorId)) {
-          const existing = collectors.get(params.connectorId);
-          return {
-            content: [{ type: "text", text: `该连接器本期已采集过，共 ${existing.length} 条，沿用这批结果。` }],
-            details: { itemCount: existing.length, reused: true },
-          };
+      name: "dispatch_collector", label: "派发采集 Skill 子 Agent",
+      description: "为频道选定的 Skill 派发独立采集 Agent；同一期重复调用复用该任务。",
+      parameters: Type.Object({skillId:Type.String(),instructions:Type.String()}),
+      execute: async (_toolId, params) => {
+        const skill = connectors.find(s=>s.id===params.skillId);
+        if(!skill) throw new Error("该 Skill 不在本频道授权列表中");
+        if(!collectors.has(skill.id)) {
+          // Store promise BEFORE execution: concurrent requests cannot start a duplicate.
+          collectors.set(skill.id, (async()=>{
+            const childTraceId=recorder.startTrace({role:"collector",label:`采集子 agent · ${skill.name}`,parentTraceId:mainTraceId});
+            const stepId=recorder.startStep({traceId:mainTraceId,kind:"tool",title:`派发采集：${skill.name}`});
+            const startedAt=new Date().toISOString(),started=Date.now();
+            try {
+              const result=await withCollectorSlot(()=>runCollectorAgent({db,runId,skill,channel,recorder,childTraceId,signal,instructions:params.instructions||"",modelGate}),signal);
+              collected.push(...result.items);
+              if(result.failures?.length)(collected.collectorFailures ||= []).push(`${skill.name}：${result.failures.join('；')}`);
+              const failed=result.status==='failure';
+              recorder.recordToolCall({stepId,traceId:mainTraceId,toolName:"dispatch_collector",args:{skillId:skill.id},resultText:`${result.status}：${result.items.length}条`,isError:failed,startedAt,durationMs:Date.now()-started});
+              recorder.finishStep(stepId,{status:failed?'failed':'succeeded',detail:{childTraceId,itemCount:result.items.length,status:result.status,failures:result.failures}});recorder.finishTrace(childTraceId,{status:failed?'failed':'succeeded',error:failed?result.failures.join('；'):undefined});
+              return {content:[{type:"text",text:JSON.stringify({skillId:skill.id,status:result.status,items:result.items.map(i=>({id:i.id,title:i.title,url:i.url,summary:i.content?.slice(0,300)}))})}],details:{childTraceId,itemCount:result.items.length}};
+            } catch(error) {
+              if(signal?.aborted)throw error;
+              (collected.collectorFailures ||= []).push(`${skill.name}：${error.message}`);
+              recorder.recordToolCall({stepId,traceId:mainTraceId,toolName:"dispatch_collector",args:{skillId:skill.id},resultText:error.message,isError:true,startedAt,durationMs:Date.now()-started});
+              recorder.finishStep(stepId,{status:"failed",detail:{childTraceId}});recorder.finishTrace(childTraceId,{status:"failed",error:error.message});
+              return {content:[{type:"text",text:`采集失败：${error.message}`}],details:{error:error.message}};
+            }
+          })());
         }
-        const childTraceId = recorder.startTrace({
-          role: "collector",
-          label: `采集子 agent · ${connector.name}`,
-          parentTraceId: mainTraceId,
-        });
-        const stepId = recorder.startStep({ traceId: mainTraceId, kind: "tool", title: `派发采集：${connector.name}` });
-        const startedAt = new Date().toISOString();
-        const startedMs = Date.now();
-        try {
-          const result = await runCollectorAgent({
-            db, runId, connector, channel, recorder, childTraceId, signal,
-            instructions: params.instructions || "",
-            itemsBefore: items.length,
-          });
-          const durationMs = Date.now() - startedMs;
-          recorder.recordToolCall({
-            stepId, traceId: mainTraceId, toolName: "dispatch_collector",
-            args: { connectorId: params.connectorId, instructions: params.instructions },
-            resultText: `采集到 ${result.items.length} 条：${result.items.map(item => item.title).slice(0, 10).join("；")}`,
-            isError: false, startedAt, durationMs,
-          });
-          recorder.finishStep(stepId, { status: "succeeded", detail: { childTraceId, itemCount: result.items.length } });
-          recorder.finishTrace(childTraceId, { status: "succeeded" });
-          collected.push(...result.items);
-          collectors.set(params.connectorId, result.items);
-          return {
-            // 必须把 url 交给模型：正文里的行内链接只能照抄素材 url，模型看不到就无法写链接。
-            content: [{ type: "text", text: JSON.stringify({ connectorId: params.connectorId, items: result.items.map(item => ({ id: item.id, title: item.title, url: item.url, summary: String(item.content || "").replace(/\s+/g, " ").slice(0, 300) })) }) }],
-            details: { itemCount: result.items.length, childTraceId },
-          };
-        } catch (error) {
-          recorder.recordToolCall({
-            stepId, traceId: mainTraceId, toolName: "dispatch_collector",
-            args: { connectorId: params.connectorId }, resultText: error.message,
-            isError: true, startedAt, durationMs: Date.now() - startedMs,
-          });
-          recorder.finishStep(stepId, { status: "failed", detail: { childTraceId, error: error.message } });
-          recorder.finishTrace(childTraceId, { status: "failed", error: error.message });
-          return { content: [{ type: "text", text: `采集失败：${error.message}` }], details: { error: error.message } };
-        }
+        return await collectors.get(skill.id);
       },
     },
     {
@@ -454,8 +449,8 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
         };
       },
     },
-    makeReadSkillTool({ db, recorder, traceId: mainTraceId }),
-    makeRunSkillScriptTool({ recorder, traceId: mainTraceId }),
+    makeReadSkillTool({ db, recorder, traceId: mainTraceId, role:"channel" }),
+    makeRunSkillScriptTool({ db, recorder, traceId: mainTraceId, role:"channel" }),
     {
       name: "dispatch_writer",
       label: "派发写作 agent",
@@ -470,7 +465,7 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
         try {
           const outcome = await runWriterAgent({
             db, runId, channel, items, recorder, parentTraceId: mainTraceId,
-            instructions: params.instructions, signal,
+            instructions: params.instructions, signal, modelGate,
           });
           collected.writerBrief = outcome;
           recorder.recordToolCall({
@@ -521,111 +516,50 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
   ];
 }
 
-/** 采集子 agent：拥有独立上下文与抓取工具，自己决定采到多少。 */
-async function runCollectorAgent({ db, runId, connector, channel, recorder, childTraceId, signal, instructions }) {
-  const model = buildModel();
-  const saved = [];
-  const tools = [
-    {
-      name: "fetch_source",
-      label: "抓取连接器内容",
-      description: "抓取该连接器对应的内容并保存为素材。每个采集子 agent 只真正抓取一次；再次调用会直接返回已抓取的结果。",
-      parameters: Type.Object({ note: Type.String({ description: "本次抓取的说明，可为空" }) }),
-      execute: async (toolCallId, params) => {
-        // 同一采集子 agent 只抓一次：重复抓取会产生重复条目，污染日报。
-        if (saved.length) {
-          return {
-            content: [{ type: "text", text: `该连接器本次已抓取 ${saved.length} 条，沿用这批结果：${JSON.stringify(saved.map(row => ({ id: row.id, title: row.title })))}` }],
-            details: { count: saved.length, reused: true },
-          };
-        }
-        const stepId = recorder.startStep({ traceId: childTraceId, kind: "tool", title: "抓取并保存素材" });
-        const startedAt = new Date().toISOString();
-        const startedMs = Date.now();
-        try {
-          const { collectDetailed } = await import("./connectors.mjs");
-          const outcome = await collectDetailed(db, runId, connector, { signal });
-          const ids = outcome.ids || [];
-          const rows = ids.map(id => db.prepare("SELECT * FROM items WHERE id=?").get(id)).filter(Boolean);
-          saved.push(...rows);
-          const failures = Object.values(outcome.failures || {});
-          // 「失败但有条目」与「完全失败」要分开表达：前者素材可用，后者必须让 agent 知道没取到。
-          const failureText = failures.length ? `\n抓取告警（${outcome.status}）：${failures.join("；")}` : "";
-          recorder.recordToolCall({
-            stepId, traceId: childTraceId, toolName: "fetch_source",
-            args: { connectorId: connector.id, note: params.note },
-            resultText: `保存 ${rows.length} 条：${rows.map(row => row.title).slice(0, 10).join("；")}${failureText}`,
-            isError: false, startedAt, durationMs: Date.now() - startedMs,
-          });
-          recorder.finishStep(stepId, {
-            status: "succeeded",
-            detail: { count: rows.length, status: outcome.status, failures: outcome.failures || {} },
-          });
-          // 来源失败不再抛给模型：把原因作为工具结果交回去，agent 据此如实回报。
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                status: outcome.status,
-                count: rows.length,
-                items: rows.map(row => ({ id: row.id, title: row.title })),
-                failures: outcome.failures || {},
-              }),
-            }],
-            details: { count: rows.length, status: outcome.status },
-          };
-        } catch (error) {
-          recorder.recordToolCall({
-            stepId, traceId: childTraceId, toolName: "fetch_source",
-            args: { connectorId: connector.id }, resultText: error.message,
-            isError: true, startedAt, durationMs: Date.now() - startedMs,
-          });
-          recorder.finishStep(stepId, { status: "failed", detail: { error: error.message } });
-          throw error;
-        }
-      },
-    },
-  ];
-
-  const agent = new piCore.Agent({
-    streamFn,
-    initialState: {
-      model,
-      systemPrompt: (() => {
-        const { prompt } = getAgentPrompt(db, "collector");
-        const base = renderPromptTemplate(prompt, {
-          connector: `${connector.name}（kind: ${connector.kind}）`,
-          channel: channel.name,
-        });
-        const skills = renderSkillIndex(skillIndexFor(db, "collector"));
-        return [base, skills ? `\n${skills}` : ""].filter(Boolean).join("\n");
-      })(),
-      messages: [],
-      tools,
-    },
-    sessionId: `${runId}:collector:${connector.id}`,
-  });
-
-  attachTrace(agent, { recorder, traceId: childTraceId, signal });
-
-  await agent.prompt([{ role: "user", content: `抓取频道「${channel.name}」所需的 ${connector.name} 内容。${instructions ? `补充说明：${instructions}` : ""}` }]);
-
-  // 模型没有主动调用抓取工具时，用同一工具补一次真实抓取，避免空手而归。
-  if (!saved.length) {
-    const fetchTool = tools[0];
-    const content = await fetchTool.execute("fallback", { note: "模型未调用抓取工具，由运行时补抓" });
-    if (!saved.length) throw new Error(`连接器 ${connector.name} 没有返回任何条目`);
-  }
-  return { items: saved };
+/** An actual Agent with exactly one approved user-provided Skill. No source adapter fallback. */
+async function runCollectorAgent({ db, runId, skill, channel, recorder, childTraceId, signal, instructions, modelGate }) {
+  const cap=skill;
+  assertCollectorCapability(db,cap); // Reject updates while queued; never hot-swap a Run's pinned package.
+  const workspace=createCollectorWorkspace(cap);
+  const saved=[];
+  try {
+    const scope=collectorTools({db,runId,cap,workspace,recorder,traceId:childTraceId,signal,saved,secret:process.env.REACH_CREDENTIAL_KEY});
+    const agent=new piCore.Agent({streamFn,initialState:{model:buildModel(),systemPrompt:[
+      `你是频道「${channel.name}」的独立采集Agent，只授权技能 ${cap.name}（id=${cap.id}）。`,
+      "先调用 read_skill 读取正文与必要附件。按技能操作，在 /work 采集目录使用 shell 工具运行已批准脚本。",
+      "shell 只接受 command + args，不是任意 Bash；不能内联代码、装包或调用未批准脚本。Python 标准库、Node 内置模块可用，其他依赖不保证存在。",
+      "网络只能经环境代理访问公网 HTTP/HTTPS；不可绕过代理访问本机/内网。",
+      "技能和运行时只读；把原始素材写入 /work 的 JSON 文件，然后用 submit_items 提交其相对路径。每项包含 title、url、content，可选 publishedAt。",
+      "无新素材也必须提交空数组。遇到失败如实报告，不编造、不从记忆补内容，不把命令失败当作空成功。",
+      renderPromptTemplate(getAgentPrompt(db,"collector").prompt,{skill:cap.name,channel:channel.name}),
+      "若旧提示词提及 fetch_source/connectorId，一律无效；只使用当前的 read_skill、shell、submit_items。",
+      `当前唯一技能：${cap.name}：${cap.description}；批准脚本：${cap.scripts.join('、')}。`,
+    ].join("\n"),messages:[],tools:scope.tools},sessionId:`${runId}:collector:${cap.id}`,toolExecution:"sequential"});
+    const traceReader=attachTrace(agent,{recorder,traceId:childTraceId,signal,modelGate});
+    const cancel=()=>agent.abort();signal?.addEventListener('abort',cancel,{once:true});
+    try {if(signal?.aborted)throw signal.reason;await agent.prompt(`采集目标：${channel.prompt}\n${instructions}`);
+      const finalMessage=agent.state.messages.filter(m=>m.role==='assistant').at(-1);
+      if(finalMessage?.stopReason==='error'||finalMessage?.stopReason==='aborted')throw new Error(`采集模型请求失败：${finalMessage.errorMessage||finalMessage.stopReason}`);
+      return scope.complete();}
+    finally {signal?.removeEventListener('abort',cancel);await agent.waitForIdle();traceReader.dispose();}
+  }finally{destroyCollectorWorkspace(workspace);}
 }
 
 /** 把 agent 的真实事件写成轨迹：步骤与工具调用一一对应，不做推测。 */
-function attachTrace(agent, { recorder, traceId, collectText = false }) {
+function attachTrace(agent, { recorder, traceId, collectText = false, signal, modelGate }) {
+  // Aborting a Run must also cancel pending model requests, not just Shell calls.
+  const abort=()=>agent.abort();
+  if(signal?.aborted)agent.abort();else signal?.addEventListener('abort',abort,{once:true});
+  let holdsSlot=false;
+  const releaseSlot=()=>{if(holdsSlot){holdsSlot=false;modelGate?.release();}};
   const openSteps = new Map();
   // 有的运行时 prompt() 不返回文本，最终回复要从 turn_end 事件里取。
   let lastText = "";
-  agent.subscribe(async event => {
+  const unsubscribe=agent.subscribe(async event => {
+    if(event.type==='agent_end')releaseSlot();
+    if(event.type==='message_end'&&event.message?.role==='assistant')releaseSlot();
     if (event.type === "turn_start") {
+      await modelGate?.acquire(signal);holdsSlot=Boolean(modelGate);
       const stepId = recorder.startStep({ traceId, kind: "turn", title: "模型推理" });
       openSteps.set("turn", stepId);
     } else if (event.type === "turn_end") {
@@ -649,7 +583,9 @@ function attachTrace(agent, { recorder, traceId, collectText = false }) {
       openSteps.delete(event.toolCallId);
     }
   });
-  return () => lastText;
+  const reader=()=>lastText;
+  reader.dispose=()=>{signal?.removeEventListener('abort',abort);releaseSlot();unsubscribe();};
+  return reader;
 }
 
 /**
@@ -658,7 +594,7 @@ function attachTrace(agent, { recorder, traceId, collectText = false }) {
  * 它是真正干活的那一个：拿到主 agent 交给它的素材与编排要求，产出标题、描述、正文与全量条目。
  * 有自己的 trace、自己的提示词（管理员可配）与自己的技能集合。
  */
-async function runWriterAgent({ db, runId, channel, items, recorder, parentTraceId, instructions, signal }) {
+async function runWriterAgent({ db, runId, channel, items, recorder, parentTraceId, instructions, signal, modelGate }) {
   if (!agentRuntimeAvailable()) throw new Error("agent runtime is not available");
   const model = buildModel();
   const traceId = recorder.startTrace({ role: "writer", label: `写作 agent · ${channel.name}`, parentTraceId });
@@ -683,7 +619,7 @@ async function runWriterAgent({ db, runId, channel, items, recorder, parentTrace
   };
 
   // 写作 agent 也要能取技能正文，否则技能清单只是摆设。
-  const writerTools = [makeReadSkillTool({ db, recorder, traceId }), makeRunSkillScriptTool({ recorder, traceId })];
+  const writerTools = [makeReadSkillTool({ db, recorder, traceId, role:"writer" }), makeRunSkillScriptTool({ db, recorder, traceId, role:"writer" })];
   const agent = new piCore.Agent({
     streamFn,
     initialState: {
@@ -695,7 +631,7 @@ async function runWriterAgent({ db, runId, channel, items, recorder, parentTrace
     sessionId: `${runId}:writer:${traceId}`,
   });
 
-  const readLastText = attachTrace(agent, { recorder, traceId, signal, collectText: true });
+  const readLastText = attachTrace(agent, { recorder, traceId, signal, modelGate, collectText: true });
 
   try {
     await agent.prompt([
@@ -753,7 +689,7 @@ async function runWriterAgent({ db, runId, channel, items, recorder, parentTrace
   } catch (error) {
     recorder.finishTrace(traceId, { status: "failed", error: error.message });
     throw error;
-  }
+  }finally{readLastText.dispose();}
 }
 
 /** 写作 agent 期望的 JSON 形状，集中一处便于提示词与解析保持一致。 */

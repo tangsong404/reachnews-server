@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { id, now } from "./db.mjs";
 import { isTier, DEFAULT_TIER, channelLimit } from "./plans.mjs";
+import { validateCollectorSkillIds } from "./collector-skills.mjs";
 
 export const RUN_STATES = Object.freeze(["queued", "collecting", "writing", "published", "failed", "missed", "cancelled"]);
 export function hashToken(token) { return createHash("sha256").update(token).digest("hex"); }
@@ -387,6 +388,7 @@ export function subscriptionCount(db, channelId) {
  * 因此同时取消原订阅，避免同一份内容在本人的列表里出现两次。
  */
 export function forkChannel(db, userId, channelId, overrides = {}) {
+  if((Object.hasOwn(overrides,'connectorIds')||Object.hasOwn(overrides,'connectors')))throw Object.assign(new Error('请改用 collectorSkillIds'),{code:'collector_migration_required',status:400});
   const source = db.prepare("SELECT * FROM channels WHERE id=? AND deleted_at IS NULL").get(channelId);
   if (!source) throw Object.assign(new Error("频道不存在"), { code: "not_found" });
   const own = source.user_id === userId;
@@ -399,7 +401,7 @@ export function forkChannel(db, userId, channelId, overrides = {}) {
       prompt: overrides.prompt ?? source.prompt,
       tone: overrides.tone ?? source.tone,
       schedule: overrides.schedule ?? JSON.parse(source.schedule_json || "{}"),
-      connectorIds: overrides.connectorIds ?? JSON.parse(source.connector_ids_json || "[]"),
+      collectorSkillIds: overrides.collectorSkillIds ?? JSON.parse(source.collector_skill_ids_json || "[]"),
       kind: "channel",
     });
     if (!own) unsubscribeChannel(db, userId, channelId);
@@ -413,17 +415,39 @@ export function forkChannel(db, userId, channelId, overrides = {}) {
 
 export function createChannel(db, userId, input) {
   const channelId = id("chn"), t = now();
-  // 频道只承载配置；标题与描述属于每一期日报，不在这里存。
-  db.prepare("INSERT INTO channels(id,user_id,name,prompt,tone,schedule_json,connector_ids_json,enabled,kind,published,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(channelId, userId, input.name, input.prompt || "", input.tone || "", JSON.stringify(input.schedule || {}), JSON.stringify(input.connectorIds || []), input.enabled === false ? 0 : 1, input.kind || "channel", input.published === true ? 1 : 0, t, t);
+  if ((Object.hasOwn(input, "connectorIds")||Object.hasOwn(input, "connectors"))) throw Object.assign(new Error("内置连接器已下线，请改用 collectorSkillIds"), {code:"collector_migration_required",status:400});
+  if(input.enabled!==undefined&&typeof input.enabled!=='boolean')throw Object.assign(new Error('enabled 必须是布尔值'),{code:'invalid_input',status:400});
+  const requested=input.collectorSkillIds || [];
+  const enabled=input.enabled ?? requested.length>0;
+  const ids = validateCollectorSkillIds(db, requested, { required: enabled });
+  // New channels never write legacy references; paused drafts may await a user-supplied Skill.
+  db.prepare("INSERT INTO channels(id,user_id,name,prompt,tone,schedule_json,collector_skill_ids_json,enabled,kind,published,collection_paused_reason,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)").run(channelId, userId, input.name, input.prompt || "", input.tone || "", JSON.stringify(input.schedule || {}), JSON.stringify(ids), enabled ? 1 : 0, input.kind || "channel", input.published === true ? 1 : 0, ids.length ? null : "collector_skill_required", t, t);
   return channelId;
 }
 export function createFollowFromBrief(db, userId, briefId, input = {}) {
-  const source = db.prepare("SELECT b.*, c.prompt, c.tone, c.schedule_json, c.connector_ids_json FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND c.user_id=?").get(briefId, userId);
+  if((Object.hasOwn(input,'connectorIds')||Object.hasOwn(input,'connectors')))throw Object.assign(new Error('请改用 collectorSkillIds'),{code:'collector_migration_required',status:400});
+  const source = db.prepare("SELECT b.*, c.prompt, c.tone, c.schedule_json, c.collector_skill_ids_json FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND c.user_id=?").get(briefId, userId);
   if (!source) throw new Error("source brief not found");
-  return createChannel(db, userId, { name: input.name || `Follow: ${source.title}`, prompt: input.prompt || source.prompt, tone: input.tone ?? source.tone, schedule: input.schedule || JSON.parse(source.schedule_json || "{}"), connectorIds: input.connectorIds || JSON.parse(source.connector_ids_json || "[]"), kind: "follow" });
+  return createChannel(db, userId, { name: input.name || `Follow: ${source.title}`, prompt: input.prompt || source.prompt, tone: input.tone ?? source.tone, schedule: input.schedule || JSON.parse(source.schedule_json || "{}"), collectorSkillIds: input.collectorSkillIds || JSON.parse(source.collector_skill_ids_json || "[]"), kind: "follow" });
+}
+/** Shared typed source validation for all channel mutation surfaces. */
+export function updateChannelCollection(db, channelId, input) {
+  const row=db.prepare("SELECT * FROM channels WHERE id=? AND deleted_at IS NULL").get(channelId);
+  if(!row)throw Object.assign(new Error('频道不存在'),{code:'not_found',status:404});
+  if((Object.hasOwn(input,'connectorIds')||Object.hasOwn(input,'connectors')))throw Object.assign(new Error('内置连接器已下线，请使用 collectorSkillIds'),{code:'collector_migration_required',status:400});
+  if(input.enabled!==undefined&&typeof input.enabled!=='boolean')throw Object.assign(new Error('enabled 必须是布尔值'),{code:'invalid_input',status:400});
+  const ids=input.collectorSkillIds??JSON.parse(row.collector_skill_ids_json||'[]');
+  if(input.collectorSkillIds!==undefined||input.enabled===true)validateCollectorSkillIds(db,ids,{required:input.enabled??Boolean(row.enabled)});
+  const sets=[],args=[];
+  if(input.collectorSkillIds!==undefined){sets.push('collector_skill_ids_json=?','collection_paused_reason=?');args.push(JSON.stringify([...new Set(ids)]),ids.length?null:'collector_skill_required');}
+  if(input.enabled!==undefined){sets.push('enabled=?');args.push(input.enabled?1:0);}
+  if(sets.length){sets.push('updated_at=?');args.push(now(),channelId);db.prepare(`UPDATE channels SET ${sets.join(',')} WHERE id=?`).run(...args);}
+  return row;
 }
 export function createRetryRun(db, runId, trigger = "retry") {
   const source = db.prepare("SELECT channel_id,state,resume_count FROM runs WHERE id=?").get(runId); if (!source) throw new Error("run not found");
+  const channel=db.prepare("SELECT collector_skill_ids_json FROM channels WHERE id=?").get(source.channel_id);
+  validateCollectorSkillIds(db,JSON.parse(channel?.collector_skill_ids_json||"[]"));
   if (!["failed", "missed"].includes(source.state)) throw new Error("only failed or missed runs can be retried");
   const retryId = createRun(db, source.channel_id, trigger); db.prepare("UPDATE runs SET resume_count=resume_count+1 WHERE id=?").run(runId); return retryId;
 }
@@ -460,12 +484,16 @@ export function applyPendingChange(db, changeId) {
   const change = db.prepare("SELECT * FROM pending_changes WHERE id=? AND status='approved'").get(changeId);
   if (!change) throw new Error("approved pending change not found");
   const patch = JSON.parse(change.patch_json || "{}");
-  const allowed = new Set(["name", "prompt", "tone", "enabled", "schedule", "connectorIds"]);
+  if(patch.enabled!==undefined&&typeof patch.enabled!=='boolean')throw Object.assign(new Error('enabled 必须是布尔值'),{code:'invalid_input',status:400});
+  if ((Object.hasOwn(patch,"connectorIds")||Object.hasOwn(patch,"connectors"))) throw Object.assign(new Error("旧连接器配置已失效，请重新提交采集 Skill 配置"),{code:"collector_migration_required",status:400});
+  const channel = db.prepare("SELECT * FROM channels WHERE id=?").get(change.channel_id);
+  if (Object.hasOwn(patch,"collectorSkillIds") || patch.enabled === true) validateCollectorSkillIds(db,patch.collectorSkillIds ?? JSON.parse(channel.collector_skill_ids_json || "[]"),{required:patch.enabled ?? Boolean(channel.enabled)});
+  const allowed = new Set(["name", "prompt", "tone", "enabled", "schedule", "collectorSkillIds"]);
   const sets = [], args = [];
   for (const [key, value] of Object.entries(patch)) {
     if (!allowed.has(key)) continue;
-    const column = key === "connectorIds" ? "connector_ids_json" : key === "schedule" ? "schedule_json" : key;
-    sets.push(`${column}=?`); args.push(key === "connectorIds" || key === "schedule" ? JSON.stringify(value) : key === "enabled" ? (value ? 1 : 0) : value);
+    const column = key === "collectorSkillIds" ? "collector_skill_ids_json" : key === "schedule" ? "schedule_json" : key;
+    sets.push(`${column}=?`); args.push(key === "collectorSkillIds" || key === "schedule" ? JSON.stringify(value) : key === "enabled" ? (value ? 1 : 0) : value);
   }
   if (sets.length) { sets.push("updated_at=?"); args.push(now(), change.channel_id); db.prepare(`UPDATE channels SET ${sets.join(",")} WHERE id=?`).run(...args); }
   db.prepare("UPDATE pending_changes SET status='applied' WHERE id=?").run(changeId);

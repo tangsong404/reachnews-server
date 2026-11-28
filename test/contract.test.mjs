@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { openDatabase } from "../src/db.mjs";
+import { TEST_COLLECTORS } from "./helpers/collector-fixture.mjs";
 import { addItem, createChannel, createRun, createUser, publishBrief, transitionRun } from "../src/domain.mjs";
 
 let child, base, token, otherToken, channelId, briefId, itemId, dbPath;
@@ -16,12 +17,13 @@ test.before(async () => {
   const root = mkdtempSync(join(tmpdir(), "reach-contract-"));
   dbPath = join(root, "c.sqlite");
   const db = openDatabase(dbPath);
+  const {seedCollectorSkills}=await import("./helpers/collector-fixture.mjs");seedCollectorSkills(db);
   const user = createUser(db, { name: "owner", password: "owner-secret" });
   const other = createUser(db, { name: "other", password: "other-secret" });
   // 父频道要挂真实连接器：从日报派生 follow 时会继承它，而空连接器的频道
   // 在新规则下不允许存在（ADR 0014）。connector id 取自代码清单，与服务启动时同步的一致。
-  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
-  channelId = createChannel(db, user.id, { name: "AI", prompt: "p", tone: "t", schedule: { mon: ["08:00"] }, connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const { TEST_COLLECTORS } = await import("./helpers/collector-fixture.mjs");
+  channelId = createChannel(db, user.id, { name: "AI", prompt: "p", tone: "t", schedule: { mon: ["08:00"] }, collectorSkillIds: [TEST_COLLECTORS[0].id] });
   const runId = createRun(db, channelId);
   transitionRun(db, runId, "collecting");
   itemId = addItem(db, { runId, connectorId: "rss", title: "i1", url: "https://e.test/1", content: "raw-1", root });
@@ -161,13 +163,13 @@ test("A6 free 用户建第 2 个频道被配额拒绝", async () => {
     body: JSON.stringify(registerBody({ nickname: "配额用户", email: "quota@example.com", inviteCode: code })),
   })).json();
   const headers = { authorization: `Bearer ${reg.token}`, "content-type": "application/json" };
-  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
-  const connectorIds = [CONNECTOR_INSTANCES[0].id];
+  const { TEST_COLLECTORS } = await import("./helpers/collector-fixture.mjs");
+  const collectorSkillIds = [TEST_COLLECTORS[0].id];
 
-  const first = await fetch(`${base}/api/v1/channels`, { method: "POST", headers, body: JSON.stringify({ name: "第一", prompt: "p", connectorIds }) });
+  const first = await fetch(`${base}/api/v1/channels`, { method: "POST", headers, body: JSON.stringify({ name: "第一", prompt: "p", collectorSkillIds }) });
   assert.equal(first.status, 201);
 
-  const second = await fetch(`${base}/api/v1/channels`, { method: "POST", headers, body: JSON.stringify({ name: "第二", prompt: "p", connectorIds }) });
+  const second = await fetch(`${base}/api/v1/channels`, { method: "POST", headers, body: JSON.stringify({ name: "第二", prompt: "p", collectorSkillIds }) });
   assert.equal(second.status, 403);
   const err = await second.json();
   assert.equal(err.error.code, "channel_quota_exceeded");
@@ -212,7 +214,7 @@ test("list endpoints use cursor pagination shape and RFC3339 timestamps", async 
   assert.ok("nextCursor" in channels.body);
   const ch = channels.body.items[0];
   assert.match(ch.createdAt, RFC3339);
-  assert.ok(Array.isArray(ch.connectorIds));
+  assert.ok(Array.isArray(ch.collectorSkillIds));
   assert.equal(typeof ch.enabled, "boolean");
   assert.ok("lastBriefAt" in ch);
 
@@ -232,9 +234,9 @@ test("channel detail exposes prompt, tone, schedule and connectors", async () =>
   assert.equal(body.tone, "t");
   assert.deepEqual(body.schedule, { mon: ["08:00"] });
   // 频道必须至少挂一个可用连接器（ADR 0014），detail 也要把它展开成 connectors。
-  assert.ok(body.connectorIds.length >= 1, "频道应至少有一个连接器");
-  assert.equal(body.connectors.length, body.connectorIds.length);
-  assert.equal(typeof body.connectors[0].name, "string");
+  assert.ok(body.collectorSkillIds.length >= 1, "频道应至少有一个连接器");
+  assert.equal(body.collectorSkills.length, body.collectorSkillIds.length);
+  assert.equal(typeof body.collectorSkills[0].name, "string");
 });
 
 test("brief detail returns structured sections with itemIds", async () => {
@@ -477,7 +479,7 @@ test("A33 subscriptions: published channel is shared, subscriber cannot write, f
   const owner = probe.prepare("SELECT id FROM users WHERE name='owner'").get().id;
   const schedule = { mon: ["08:00"] };
   // 已公开、已启用的频道：共享给订阅者，由服务端统一调度。
-  const sharedId = createChannel(probe, owner, { name: "安全频道", prompt: "安全动态", tone: "直接", schedule, published: true });
+  const sharedId = createChannel(probe, owner, { name: "安全频道", prompt: "安全动态", tone: "直接", schedule, published: true,collectorSkillIds:[TEST_COLLECTORS[0].id] });
   probe.close();
 
   // 公开频道照常参与调度（订阅人数不产生额外运行）。
@@ -689,16 +691,16 @@ test("A38 connectors enumerable without secrets; invalid connector rejected", as
   }
   const bad = await fetch(base + "/api/v1/follows", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ prompt: "p", connectorIds: ["does-not-exist"] }),
+    body: JSON.stringify({ prompt: "p", collectorSkillIds: ["does-not-exist"] }),
   });
   assert.equal(bad.status, 400);
-  assert.equal((await bad.json()).error.code, "invalid_connector");
+  assert.equal((await bad.json()).error.code, "invalid_collector_skill");
 });
 
 test("A39 retry no longer returns a serialized Promise field", async () => {
   const probe = openDatabase(dbPath);
   const owner = probe.prepare("SELECT id FROM users WHERE name='owner'").get().id;
-  const ch = createChannel(probe, owner, { name: "retryable", prompt: "p" });
+  const ch = createChannel(probe, owner, { name: "retryable", prompt: "p",collectorSkillIds:[TEST_COLLECTORS[0].id] });
   const r = createRun(probe, ch, "manual");
   transitionRun(probe, r, "collecting");
   transitionRun(probe, r, "failed", "boom");
@@ -770,66 +772,66 @@ test("A42 triggering a channel with an active run returns 409 and creates no sec
 /* --------------------------- A45–A47 手机端频道 CRUD */
 
 test("A45 channel DTO carries connector names, not just uuids", async () => {
-  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
-  const connectorId = CONNECTOR_INSTANCES[0].id;
+  const { TEST_COLLECTORS } = await import("./helpers/collector-fixture.mjs");
+  const connectorId = TEST_COLLECTORS[0].id;
   const created = await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ name: "带连接器", prompt: "p", connectorIds: [connectorId] }),
+    body: JSON.stringify({ name: "带连接器", prompt: "p", collectorSkillIds: [connectorId] }),
   });
   assert.equal(created.status, 201);
   const body = await created.json();
-  assert.ok(Array.isArray(body.connectors), "应返回 connectors");
-  const c = body.connectors.find(x => x.id === connectorId);
+  assert.ok(Array.isArray(body.collectorSkills), "应返回 connectors");
+  const c = body.collectorSkills.find(x => x.id === connectorId);
   assert.ok(c, "应含该连接器");
   assert.equal(typeof c.name, "string", "必须有名称");
   assert.ok(c.name.length > 0);
-  assert.equal(typeof c.kind, "string");
-  assert.equal(c.removed, false);
-  // 兼容：connectorIds 仍存在
-  assert.deepEqual(body.connectorIds, [connectorId]);
+  assert.equal(c.available,true);
+  assert.equal(typeof c.description,"string");
+  // 兼容：collectorSkillIds 仍存在
+  assert.deepEqual(body.collectorSkillIds, [connectorId]);
 });
 
-test("A46 connectorIds can be replaced wholesale, invalid ids rejected", async () => {
-  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
-  const [a, b] = [CONNECTOR_INSTANCES[0].id, CONNECTOR_INSTANCES[1].id];
+test("A46 collectorSkillIds can be replaced wholesale, invalid ids rejected", async () => {
+  const { TEST_COLLECTORS } = await import("./helpers/collector-fixture.mjs");
+  const [a, b] = [TEST_COLLECTORS[0].id, TEST_COLLECTORS[1].id];
   const created = await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ name: "替换测试", prompt: "p", connectorIds: [a] }),
+    body: JSON.stringify({ name: "替换测试", prompt: "p", collectorSkillIds: [a] }),
   });
   const ch = await created.json();
   const patch = ids => fetch(base + `/api/v1/channels/${ch.id}`, {
     method: "PATCH", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ connectorIds: ids }),
+    body: JSON.stringify({ collectorSkillIds: ids }),
   });
 
   // 替换成两个
   assert.equal((await patch([a, b])).status, 200);
   let got = await (await get(`/api/v1/channels/${ch.id}`)).body;
-  assert.deepEqual(got.connectorIds, [a, b]);
+  assert.deepEqual(got.collectorSkillIds, [a, b]);
 
   // 清空被拒绝：频道必须至少挂一个可用连接器（ADR 0014）
   const emptied = await patch([]);
   assert.equal(emptied.status, 400);
-  assert.equal((await emptied.json()).error.code, "connector_required");
+  assert.equal((await emptied.json()).error.code, "collector_skill_required");
   got = await (await get(`/api/v1/channels/${ch.id}`)).body;
-  assert.deepEqual(got.connectorIds, [a, b], "清空请求不应修改");
+  assert.deepEqual(got.collectorSkillIds, [a, b], "清空请求不应修改");
 
   // 非法 id 被拒且不改动
   const bad = await patch(["does-not-exist"]);
   assert.equal(bad.status, 400);
-  assert.equal((await bad.json()).error.code, "invalid_connector");
+  assert.equal((await bad.json()).error.code, "invalid_collector_skill");
   got = await (await get(`/api/v1/channels/${ch.id}`)).body;
-  assert.deepEqual(got.connectorIds, [a, b], "非法请求不应修改");
+  assert.deepEqual(got.collectorSkillIds, [a, b], "非法请求不应修改");
 });
 
 test("A47 mobile can create a channel without any preset", async () => {
-  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
+  const { TEST_COLLECTORS } = await import("./helpers/collector-fixture.mjs");
   const payload = {
     name: "我的新频道",
     prompt: "追踪 AI 进展",
     tone: "冷静",
     schedule: { mon: ["08:00", "20:00"], fri: ["09:30"] },
-    connectorIds: [CONNECTOR_INSTANCES[0].id],
+    collectorSkillIds: [TEST_COLLECTORS[0].id],
   };
   const res = await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
@@ -856,7 +858,7 @@ test("A47 mobile can create a channel without any preset", async () => {
   const asPreset = await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
     // 必须带连接器，否则会先被 ADR 0014 的规则挡在 connector_required，测不到 kind。
-    body: JSON.stringify({ name: "冒充预设", prompt: "p", kind: "preset", connectorIds: [CONNECTOR_INSTANCES[0].id] }),
+    body: JSON.stringify({ name: "冒充预设", prompt: "p", kind: "preset", collectorSkillIds: [TEST_COLLECTORS[0].id] }),
   });
   assert.equal((await asPreset.json()).kind, "channel", "kind 不可被客户端指定");
 
@@ -871,10 +873,10 @@ test("A47 mobile can create a channel without any preset", async () => {
 /* --------------------------- A48–A49 删除频道与读取时区 */
 
 test("A48 mobile can soft-delete own channel, history preserved", async () => {
-  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
+  const { TEST_COLLECTORS } = await import("./helpers/collector-fixture.mjs");
   const created = await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ name: "待删频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] }),
+    body: JSON.stringify({ name: "待删频道", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] }),
   });
   const ch = await created.json();
 
@@ -904,11 +906,11 @@ test("A48 mobile can soft-delete own channel, history preserved", async () => {
 });
 
 test("A48b cannot delete another user's channel, nor a busy one", async () => {
-  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
+  const { TEST_COLLECTORS } = await import("./helpers/collector-fixture.mjs");
   // 别人的频道
   const created = await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { authorization: `Bearer ${otherToken}`, "content-type": "application/json" },
-    body: JSON.stringify({ name: "别人的频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] }),
+    body: JSON.stringify({ name: "别人的频道", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] }),
   });
   const otherCh = await created.json();
   const cross = await fetch(base + `/api/v1/channels/${otherCh.id}`, { method: "DELETE", headers: auth() });
@@ -918,7 +920,7 @@ test("A48b cannot delete another user's channel, nor a busy one", async () => {
   const mine = await (await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
     // 必须带连接器（ADR 0014），否则这一步就先失败了。
-    body: JSON.stringify({ name: "忙碌频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] }),
+    body: JSON.stringify({ name: "忙碌频道", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] }),
   })).json();
   const probe = openDatabase(dbPath);
   createRun(probe, mine.id);
@@ -978,13 +980,13 @@ test("A34 invalid JSON on admin api returns 400", async () => {
 });
 
 test("A113 schedule rejects out-of-range times", async () => {
-  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
-  const connectorIds = [CONNECTOR_INSTANCES[0].id];
+  const { TEST_COLLECTORS } = await import("./helpers/collector-fixture.mjs");
+  const collectorSkillIds = [TEST_COLLECTORS[0].id];
   for (const bad of ["25:99", "99:99", "12:75", "08:60", "24:00", "-1:30"]) {
     const res = await fetch(base + "/api/v1/channels", {
       method: "POST", headers: { ...auth(), "content-type": "application/json" },
       // 带上连接器，否则会先被 ADR 0014 的规则拦成 connector_required，测不到时刻校验。
-      body: JSON.stringify({ name: "越界", prompt: "p", connectorIds, schedule: { mon: [bad] } }),
+      body: JSON.stringify({ name: "越界", prompt: "p", collectorSkillIds, schedule: { mon: [bad] } }),
     });
     assert.equal(res.status, 400, `时刻 ${bad} 应被拒绝，实际 ${res.status}`);
     assert.equal((await res.json()).error.code, "invalid_input", `时刻 ${bad} 应报 invalid_input`);
@@ -993,7 +995,7 @@ test("A113 schedule rejects out-of-range times", async () => {
   for (const good of ["00:00", "23:59", "08:30"]) {
     const res = await fetch(base + "/api/v1/channels", {
       method: "POST", headers: { ...auth(), "content-type": "application/json" },
-      body: JSON.stringify({ name: `边界${good}`, prompt: "p", connectorIds, schedule: { mon: [good] } }),
+      body: JSON.stringify({ name: `边界${good}`, prompt: "p", collectorSkillIds, schedule: { mon: [good] } }),
     });
     assert.equal(res.status, 201, `时刻 ${good} 应被接受`);
   }
@@ -1048,10 +1050,10 @@ test("A20/A77 channel list filters by publication state", async () => {
 });
 
 test("A81 chosen connectors render as removable tags", async () => {
-  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
+  const { TEST_COLLECTORS } = await import("./helpers/collector-fixture.mjs");
   const created = await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ name: "标签测试", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] }),
+    body: JSON.stringify({ name: "标签测试", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] }),
   });
   const ch = await created.json();
   const cookie = await adminCookie();
@@ -1093,10 +1095,10 @@ test("A62 every modal keeps its draft on failure", async () => {
 });
 
 test("A113 schedule range validated on every write path", async () => {
-  const { CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
+  const { TEST_COLLECTORS } = await import("./helpers/collector-fixture.mjs");
   const created = await fetch(base + "/api/v1/channels", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ name: "范围测试", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] }),
+    body: JSON.stringify({ name: "范围测试", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] }),
   });
   const ch = await created.json();
 

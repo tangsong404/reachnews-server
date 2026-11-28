@@ -7,17 +7,14 @@
 ### Scenario: 登录并访问后台
 - **WHEN** 管理员提交正确的用户名与密码
 - **THEN** 服务端创建过期时间明确的会话，页面可通过 Cookie 访问后台，响应不回显密码或哈希
-验收：A1
 
 ### Scenario: 错误凭据
 - **WHEN** 提交错误密码或未设置密码的用户
 - **THEN** 返回登录页并给出错误提示，不签发会话
-验收：A1
 
 ### Scenario: 登录页不含说明文案
 - **WHEN** 打开登录页
 - **THEN** 页面只包含标题、用户名与密码表单、提交按钮和必要的错误提示；不出现引导执行初始化命令、说明密码哈希存储方式或说明会话有效期与手机端 Token 的文案
-验收：A1
 
 ### Scenario: 未授权访问
 - **WHEN** 未登录访问后台或无效会话访问管理 API
@@ -45,7 +42,7 @@
 
 ## Requirement: complete-admin-modules 后台模块完整
 
-后台必须展示并提供操作入口给用户、Channel/Follow、频道公开与订阅、Connector、模型 Provider、并发设置、运行监控、审计和 Pending Change；Provider 的敏感配置只能展示配置状态或掩码。
+后台继续提供用户、频道/Follow、公开订阅、模型、并发、监控审计和待确认配置入口；来源管理改为采集 Skill 的上传/审批/绑定与密钥管理，不再保留应用内置 Connector 管理入口。敏感字段只显示配置状态或掩码。
 
 ### Scenario: 敏感配置脱敏
 - **WHEN** 管理员打开 Provider 模块
@@ -63,46 +60,22 @@
 ### Scenario: 查看主 agent 步骤
 - **WHEN** 管理员打开一次已执行运行的详情
 - **THEN** 页面按发生顺序展示主 agent 的步骤；其中工具调用展示工具名、参数摘要、结果摘要、耗时与成败状态
-验收：A2
 
 ### Scenario: 下钻子 agent
 - **WHEN** 主 agent 的某个步骤派生了子 agent
 - **THEN** 该步骤可进入对应子 agent 的详情，展示该子 agent 自己的步骤与工具调用，并可返回主 agent
-验收：A3
 
 ### Scenario: 轨迹来自真实执行
 - **WHEN** 运行完成或失败
 - **THEN** 轨迹只包含实际发生的步骤与工具调用；未发生的步骤、未调用的工具与未派生的子 agent 不出现
-验收：A4
 
-## Requirement: connector-catalog-in-code
+## Requirement: connector-catalog-in-code 采集来源由用户 Skill 提供
 
-连接器的种类与实例由代码中的注册表声明，启动时与数据库对齐。管理员界面不提供新建或删除连接器的入口，也不能修改连接器的定义性字段；管理员只能启用或禁用。
+应用不再声明或执行来源专用 Connector 注册表。管理员通过既有技能上传功能提供采集 Skill，指定 collector 角色并批准包版本和脚本入口。停用/更新/删除导致资格或许可失效时，相关频道暂停并给出原因。旧连接器记录只读用于历史来源展示，不作为启用目录，不再启动时重建实例。
 
-### Scenario: 后台只能启停
-- **WHEN** 管理员打开连接器模块
-- **THEN** 页面没有新建或删除入口，定义性字段为只读，只提供启用与禁用操作
-验收：A5
+## Requirement: brief-grouped-by-connector 历史来源与新 Skill 来源分组兼容
 
-### Scenario: 代码移除定义
-- **WHEN** 代码中移除了某个连接器定义并重启服务
-- **THEN** 该连接器不再作为可启用实例出现在后台；仍被频道引用的历史记录以只读方式标注为已从代码移除，不被静默删除
-验收：A6
-
-## Requirement: brief-grouped-by-connector
-
-频道本身即分类，日报不再由模型自造二级分类。正文按来源连接器分组：组标题为该连接器，组内列出本期从该连接器采集到的全部条目，每条附一句话摘要并保留可解析的 `itemIds`；`sections` 的既有字段形状保持不变以兼容手机端 API。
-
-### Scenario: 按连接器分组
-- **WHEN** 一期日报生成完成
-- **THEN** 正文分组与本期实际使用的连接器一一对应，组标题为连接器名称，不出现模型自造的其它分类层级；组内条目为该连接器的全部采集结果
-验收：A7
-
-### Scenario: 手机端读取结构不变
-- **WHEN** 手机端通过 Bearer API 读取一期日报
-- **THEN** `sections` 仍为数组、每项含标题与条目列表、条目含可解析的 `itemIds`，既有字段含义不变
-验收：A8
-
+日报的 sections 继续按实际采集来源列全量 Item 并保留 itemIds；可读正文 body 保持既有写作语义。旧期 connectorId 和来源名称保持不变；新期以 Skill 的稳定 id 和名称/版本快照记录来源，可加 collectorSkillId，不能随 Skill 重命名或删除改变历史。原文文件和素材引用均保留。
 
 ## Requirement: dashboard-layout-visual
 
@@ -113,7 +86,6 @@
 ### Scenario: 外壳与配色
 - **WHEN** 管理员打开后台任意页面
 - **THEN** 侧栏为 `#111827` 深色、内容区为 `#f9fafb` 浅灰、卡片为白底 12px 圆角并带 1px 描边；卡片与按钮的强调色为 `#6366f1`，页面不出现第二个强调色系
-- 验收：A16
 
 ### Scenario: 顶部工具栏
 - **WHEN** 管理员打开后台任意页面
@@ -130,12 +102,10 @@
 ### Scenario: 状态与变化率
 - **WHEN** 界面表达正向、负向或警告状态
 - **THEN** 以 10% 透明度底色配实色文字呈现为芯片，不使用实色大色块，也不使用彩虹配色区分数据系列
-- 验收：A17
 
 ### Scenario: 响应式收敛
 - **WHEN** 在 1024px 以下宽度查看后台
 - **THEN** KPI 网格降为 2 列、图表与并排区域改为单列
-- 验收：A18
 
 ### Scenario: 窄屏导航
 - **WHEN** 在 768px 以下窄屏查看后台
@@ -146,40 +116,9 @@
 - **THEN** 既有的登录、频道、日报、运行、连接器、用户、审计等页面与操作入口全部保留，信息不因换肤而丢失或隐藏
 
 
-## Requirement: connector-instance-catalog 连接器实例目录改为 Horizon 来源集
+## Requirement: connector-instance-catalog 采集 Skill 目录替代内置实例
 
-连接器实例清单整体替换为 Horizon 官方示例配置（`data/config.example.json`）声明的来源集：
-覆盖 `rss`、`hackernews`、`github`、`reddit`、`telegram`、`twitter`、`openbb`、`ossinsight`、
-`gdelt`、`google_news` 十个种类，共 17 个实例，全部默认启用。原有九条实例不再出现在代码清单中，
-按既有规则标记为已从代码移除并停用，被频道引用的历史记录以只读方式标注。
-
-这取代了原先「必须覆盖 RSS、Hacker News、GitHub 三类、不少于 8 个实例」以及
-「不可用的来源不得写入代码清单」两条约束。新约束是：来源可以被声明并默认启用，
-但抓取不到、缺凭据或数据质量不可用时**必须如实报为该来源的失败**，
-不得伪造条目、不得静默返回空，也不得因此中断其他来源的采集。
-
-定义性字段（种类、URL、抓取参数）仍由代码声明且只读；连接器页新增凭据填写入口，
-凭据是唯一可写的连接器字段，保存后只回显掩码，任何对外接口都不含凭据。
-
-### Scenario: 十类十七实例
-- **WHEN** 管理员打开连接器模块
-- **THEN** 列表覆盖十个种类、共 17 个实例，每个标明类型与定义地址，默认全部启用
-- 验收：A11
-
-### Scenario: 原有实例被保留为已移除
-- **WHEN** 服务重启并重新同步代码清单
-- **THEN** 原有九条实例被标记为已从代码移除并停用，仍被频道引用时以只读方式标注，不被静默删除
-
-### Scenario: 来源失败如实报告
-- **WHEN** 频道启用某个来源并触发运行，而该来源不可达、缺凭据或数据不可用
-- **THEN** 该来源记为失败并在运行轨迹中写明原因，其他来源的素材照常进入写作，不出现伪造条目
-- 验收：A8
-
-### Scenario: 凭据可写且只回显掩码
-- **WHEN** 管理员为某个连接器填写凭据并保存
-- **THEN** 种类、URL 与抓取参数仍只读；凭据可写入、修改与清除，页面只显示已配置状态与掩码
-- 验收：A10
-
+频道可用来源是用户上传、启用、绑定 collector 角色且版本已审批的 Skill，不要求预置任何种类/数量，不把旧十种适配器迁成 Skill。新目录枚举只返回 id/name/description/可用状态，不返回代码、Token 或目录。旧 GET /api/v1/connectors 返回空 items；旧启停不能恢复内置抓取。
 
 ## Requirement: add-forms-as-modals 添加表单使用模态框
 
@@ -192,7 +131,6 @@
 ### Scenario: 打开与关闭
 - **WHEN** 点击「添加/新建」按钮
 - **THEN** 弹出带遮罩的居中模态框，焦点进入第一个输入框；可通过右上角关闭按钮、点击遮罩或按 Esc 关闭，关闭后焦点回到触发按钮
-- 验收：A20
 
 ### Scenario: 提交失败保留内容
 - **WHEN** 在模态框内提交且服务端返回错误
@@ -210,7 +148,6 @@
 ### Scenario: 内容铺满
 - **WHEN** 在 1440px 宽度打开概览、频道、日报、运行、连接器、模型、用户、待确认、审计、设置任一页面
 - **THEN** 页面主要内容（最宽卡片或表格）占内容区宽度的 90% 以上，右侧不出现整列空白
-- 验收：A21
 
 ### Scenario: 双列只在有内容时使用
 - **WHEN** 页面确实存在副栏内容（如概览的快捷入口与状态分布）
@@ -228,7 +165,6 @@
 ### Scenario: 标识文本单行
 - **WHEN** 表格或列表中展示用户名、频道名、连接器名等标识
 - **THEN** 该文本单行显示，超长以省略号截断，不折成多行
-- 验收：A22
 
 ### Scenario: 行距与留白统一
 - **WHEN** 浏览键值列表、表格与卡片
@@ -242,7 +178,6 @@
 ### Scenario: 列表操作入口
 - **WHEN** 管理员打开频道列表
 - **THEN** 每行都有「编辑」与「删除」两个操作；编辑进入该频道详情页
-- 验收：A23
 
 ### Scenario: 删除需确认
 - **WHEN** 点击某频道的删除
@@ -263,7 +198,6 @@
 ### Scenario: 默认只报告
 - **WHEN** 运行清理脚本且不带 --apply
 - **THEN** 只打印将被删除的频道、用户与关联记录数量，数据库不发生任何变化
-- 验收：A24
 
 ### Scenario: 执行清理
 - **WHEN** 带 --apply 运行
@@ -280,35 +214,11 @@
 
 ### Scenario: 分组结构
 - **WHEN** 管理员打开后台任意页面
-- **THEN** 侧栏只有两个分组：数据（频道、日报、运行记录、用户）与配置（模型、连接器、设置）；总览作为首页入口不在分组内
-- 验收：A25
+- **THEN** 侧栏只有两个分组：数据（频道、日报、运行记录、用户）与配置（模型、技能、设置）；总览作为首页入口不在分组内
 
-## Requirement: unified-channel-editor 统一的频道编辑器
+## Requirement: unified-channel-editor 频道编辑器选择采集 Skill
 
-频道的新建与编辑使用同一个弹窗表单，字段完整一致。
-
-### Scenario: 字段一致
-- **WHEN** 分别打开新建频道与编辑某个频道
-- **THEN** 两者是同一个表单，包含名称、类型、归属用户、提示词、口吻、连接器、采集时间与公开状态八个字段
-- 验收：A27
-
-### Scenario: 连接器下拉多选
-- **WHEN** 选择连接器
-- **THEN** 使用下拉多选控件而非一排独立复选框，已选项以标签形式展示，可移除
-
-### Scenario: 采集时间选择器
-- **WHEN** 设置采集时间
-- **THEN** 按周一至周日分组，每天可用时间选择器添加多个 HH:MM 条目并可逐条删除；不再使用逗号分隔的文本框
-
-### Scenario: 全部编辑都在弹窗
-- **WHEN** 打开频道、模型 Provider、用户页面
-- **THEN** 页面不出现常驻表单，新建与编辑动作全部在弹窗内完成
-
-### Scenario: 频道页无连接器副栏
-- **WHEN** 打开频道页
-- **THEN** 右侧不存在「可用连接器」卡片，连接器选择只在编辑弹窗内出现
-- 验收：A28
-
+频道新建与编辑共用弹窗，包含名称、类型、归属用户、提示词、口吻、采集 Skill、时间表与公开状态。采集选择以 collectorSkillIds 表达，不混用旧 connectorIds；只列合格 collector Skill，后台显示暂停/审批失效原因和历史来源引用。时间表继续闹钟式输入，存储 day -> HH:MM 列表。原先连接器下拉被 Skill 选择取代，不再展示内置目录。桌面/窄屏可读，提交失败草稿保留。
 
 ## Requirement: password-only-auth 登录标识扩展为邮箱或昵称，并开放邀请码注册
 
@@ -327,22 +237,18 @@
 ### Scenario: 用邮箱或昵称登录
 - **WHEN** 客户端用已注册的邮箱或昵称与正确密码提交登录
 - **THEN** 两者都能返回会话凭证
-- 验收：A4
 
 ### Scenario: 客户端自助注册
 - **WHEN** 客户端用有效邀请码提交齐全字段
 - **THEN** 返回 201 与会话凭证，该邀请码随即失效
-- 验收：A2
 
 ### Scenario: 错误凭据仍不泄露账号存在性
 - **WHEN** 用不存在的标识或错误密码登录
 - **THEN** 两种情况返回相同的 401，不提示是标识还是密码错误
-- 验收：A4
 
 ### Scenario: 后台创建账号不变
 - **WHEN** 管理员在后台创建用户
 - **THEN** 与之前行为一致，新账号默认为 free
-- 验收：A5
 
 
 ## Requirement: mobile-api-completeness 手机端 API 完整性
@@ -352,42 +258,34 @@
 ### Scenario: cursor 不泄漏已删数据
 - **WHEN** 某频道被软删除后客户端轮询 `/cursor`
 - **THEN** 该频道的日报与频道变更都不出现
-- 验收：A32
 
 ### Scenario: 订阅频道共用日报端点
 - **WHEN** 客户端读取订阅频道的日报
 - **THEN** `/briefs`、`/channels/:id/briefs`、`/briefs/:id` 与 `/cursor` 都与自建频道走同一批端点并返回同一份服务端产出的日报
-- 验收：A33
 
 ### Scenario: 日报与运行端点对已删频道 404
 - **WHEN** 用已删除频道的日报或运行 id 调用 detail/items/ask/regenerate/retry/resume 或作为 follows 来源
 - **THEN** 一律 404，且不产生新运行或新频道
-- 验收：A34
 
 ### Scenario: 全量日报一次取回
 - **WHEN** 客户端请求 `GET /api/v1/briefs?cursor=&limit=`
 - **THEN** 跨频道按发布时间倒序返回，同一毫秒内以 id 兜底排序，深分页不重复不遗漏，每条含频道名与类型
-- 验收：A35
 
 ### Scenario: 负游标不返回数据
 - **WHEN** cursor 为负数
 - **THEN** 从第 0 条开始返回，且 `nextCursor` 永不为负
-- 验收：A36
 
 ### Scenario: Ask 返回引用素材
 - **WHEN** 客户端发起 Ask
 - **THEN** 响应含 `citedItemIds`，指向本期实际素材，客户端可渲染引用卡
-- 验收：A37
 
-### Scenario: 连接器可枚举且无凭证
-- **WHEN** 客户端请求 `GET /api/v1/connectors`
-- **THEN** 返回 id、name、kind，不含 config 或任何凭证；创建频道时传入不存在的连接器返回 400 `invalid_connector`
-- 验收：A38
+### Scenario: 采集 Skill 可枚举且无凭证
+- **WHEN** 客户端请求 `GET /api/v1/collector-skills`
+- **THEN** 返回可用 Skill 的 id、name、description 与可用状态，不含脚本或凭据；频道提交不存在/停用/未批准的 Skill 返回明确错误
 
 ### Scenario: 字段风格统一
 - **WHEN** 客户端解析 `/cursor` 与 `/ask` 历史
 - **THEN** 字段为 camelCase、布尔而非 0/1，与主体端点一致
-- 验收：A39
 
 
 ## Requirement: request-hardening
@@ -397,17 +295,14 @@
 ### Scenario: 非法 JSON
 - **WHEN** 客户端向任意 JSON 端点发送无法解析的请求体
 - **THEN** 返回 `400 invalid_input`，不返回 500，且不产生任何副作用
-- 验收：A40
 
 ### Scenario: 限流可预期
 - **WHEN** 登录被限流
 - **THEN** 返回 `429 too_many_attempts`，`Retry-After` 头与响应体 `retryAfterSeconds` 均为窗口剩余秒数
-- 验收：A41
 
 ### Scenario: 频道不重复触发
 - **WHEN** 某频道已有排队/采集/写作中的运行时再次触发
 - **THEN** 返回 `409 busy`，运行总数不变
-- 验收：A42
 
 
 ## Requirement: atomic-run-enqueue
@@ -417,7 +312,6 @@
 ### Scenario: 并发触发同一个频道
 - **WHEN** 同一频道在短时间内被并发触发多次
 - **THEN** 只有 1 个运行入队，其余返回 busy；运行总数等于成功次数而非触发次数
-- 验收：A43
 
 ### Scenario: 调度器去重
 - **WHEN** 调度器在同一分钟内对同一频道重复入队
@@ -434,7 +328,6 @@
 ### Scenario: 修改时区
 - **WHEN** 管理员在设置页把时区改为合法 IANA 名（如 `Asia/Tokyo`）并保存
 - **THEN** 该值持久化为字符串；调度器下一轮即按新时区判断到点，无需重启
-- 验收：A44
 
 ### Scenario: 时区影响触发时刻
 - **WHEN** 频道时间表配置为 `08:00` 且时区为 `Asia/Tokyo`
@@ -449,29 +342,9 @@
 - **THEN** 显示的是当前配置的时区，不是硬编码文本
 
 
-## Requirement: channel-crud-on-mobile 手机端频道增删改
+## Requirement: channel-crud-on-mobile 手机频道采集 Skill 绑定
 
-手机端必须能独立创建频道并管理其连接器，不需要任何模板或订阅关系，也不需要用 UUID 展示连接器。
-
-### Scenario: 频道带连接器名称
-- **WHEN** 客户端读取任意 channel DTO
-- **THEN** 含 `connectors: [{ id, name, kind }]`，与连接器枚举端点同结构；已从代码移除的项带 `removed: true` 且仍有 name
-- 验收：A45
-
-### Scenario: 增删频道连接器
-- **WHEN** 客户端 `PATCH /channels/:id` 传新的 `connectorIds` 数组
-- **THEN** 整体替换生效；数组为空表示不启用任何连接器；含不可用 id 时返回 `400 invalid_connector` 且不修改
-- 验收：A46
-
-### Scenario: 不依赖模板建频道
-- **WHEN** 客户端 `POST /api/v1/channels` 提交名称、提示词与连接器
-- **THEN** 创建成功并返回完整 DTO，`kind` 为 `channel`；缺必填项或连接器非法时 400；客户端不能借此把频道设为公开
-- 验收：A47
-
-### Scenario: 时间表结构
-- **WHEN** 客户端提交 `schedule`
-- **THEN** 结构为 `{ day: ["HH:MM", ...] }`，每天可含多个时刻，非法值被拒绝
-
+手机端可独立创建/编辑/删除频道并选择 collectorSkillIds；DTO 包含 collectorSkills 的安全名称/说明与采集配置状态。Follow/fork 继承新 Skill 绑定，校验统一。旧 connectorIds/connectors 保留为历史读取，不作为可写采集配置；显式提交旧字段应返回迁移错误而不是静默忽略或猜映射。时间表、订阅只读和软删除语义继续有效。
 
 ## Requirement: mobile-channel-delete-and-settings
 
@@ -480,7 +353,6 @@
 ### Scenario: 删除自己的频道
 - **WHEN** 客户端 `DELETE /api/v1/channels/:id`
 - **THEN** 频道被软删除，返回 `200 { id, deleted: true }`；随后列表、详情、日报、运行、cursor 都不再出现该频道
-- 验收：A48
 
 ### Scenario: 不能删别人的或运行中的
 - **WHEN** 删除不属于自己的频道、已删除的频道、或存在未结束运行的频道
@@ -493,7 +365,6 @@
 ### Scenario: 读取时区
 - **WHEN** 客户端 `GET /api/v1/settings`
 - **THEN** 返回 `{ timeZone }`，为当前生效时区；配置缺失或非法时返回 `Asia/Shanghai`
-- 验收：A49
 
 ### Scenario: 设置只读且最小
 - **WHEN** 客户端调用 `GET /api/v1/settings`
@@ -515,57 +386,46 @@
 ### Scenario: 管理员公开频道
 - **WHEN** 管理员在频道页把某个频道设为公开或取消公开
 - **THEN** 公开状态持久化，只有公开频道出现在可订阅列表中，私有频道对非创建者不可见
-- 验收：A10
 
 ### Scenario: 订阅幂等
 - **WHEN** 用户对同一已公开频道重复发起订阅
 - **THEN** 返回现有订阅而不是创建第二条记录；订阅项带用户自选颜色
-- 验收：A11
 
 ### Scenario: 订阅者只能改颜色
 - **WHEN** 订阅者提交除颜色以外的字段（提示词、口吻、时间表、连接器）修改订阅
 - **THEN** 这些字段被拒绝或忽略，订阅项只有颜色发生变化
-- 验收：A12
 
 ### Scenario: 一份日报发给所有订阅者
 - **WHEN** 一个有多名订阅者的公开频道按时间表到点
 - **THEN** 服务端只产生一期运行与一份日报，全部订阅者读到同一份，订阅人数不增加运行次数
-- 验收：A13
 
 ### Scenario: 取消订阅立即不可见
 - **WHEN** 用户取消对某频道的订阅
 - **THEN** 该频道立即从列表、详情、日报与 cursor 中消失，频道本身及其已发布日报不被删除
-- 验收：A14
 
 ### Scenario: fork 后自动取消订阅
 - **WHEN** 订阅者把订阅频道 fork 成自己的频道
 - **THEN** 复制提示词、口吻、时间表与连接器生成自建频道，原频道不变，同时原订阅被自动取消
-- 验收：A15
 
 ### Scenario: 订阅者不能写频道
 - **WHEN** 订阅者尝试 `PATCH` 订阅频道、触发其运行或删除它
 - **THEN** 请求返回 403 或 409 且不产生任何变更
-- 验收：A54
 
 ### Scenario: 发现可订阅频道
 - **WHEN** 客户端请求 `GET /api/v1/channels?discover=1`
 - **THEN** 返回全部已公开频道（含自己创建的），每条带 `subscribed` 布尔与 `subscriptionColor`，未公开频道不出现
-- 验收：A50
 
 ### Scenario: 默认列表只含自己的与已订阅的
 - **WHEN** 客户端请求 `GET /api/v1/channels`
 - **THEN** 只返回自己创建或已订阅的频道，订阅频道带订阅关系标识与 `subscriptionColor`，可与自建频道区分
-- 验收：A51
 
 ### Scenario: 管理员频道页展示公开与订阅
 - **WHEN** 管理员打开频道页
 - **THEN** 可按「全部 / 已公开 / 私有」筛选，每行显示公开状态与订阅人数，不再有「预设」类型
-- 验收：A26
 
 ### Scenario: 集中验证订阅行为
 - **WHEN** 提交本节实现
 - **THEN** 新增的订阅、取消、fork、discover 与迁移测试与既有测试一起通过
-- 验收：A9
 
 ## Requirement: subscription-migration 存量预设迁移与旧入口下线
 
@@ -574,12 +434,10 @@
 ### Scenario: 存量预设迁移
 - **WHEN** 服务启动并执行迁移
 - **THEN** 每个 `kind='preset'` 频道变成普通频道，`published=1`、`enabled=0`，此后任何接口都不再返回 `preset` 这一 kind
-- 验收：A52
 
 ### Scenario: 旧入口下线
 - **WHEN** 客户端调用 `GET /api/v1/presets` 或 `POST /api/v1/presets/:id/instantiate`，或管理员打开旧预设页
 - **THEN** 预设接口不再提供（404 或明确下线），频道页的「实例化」按钮移除，旧 `/admin/presets` 继续重定向到频道页
-- 验收：A53
 
 ## Requirement: invite-code-management 邀请码管理
 
@@ -593,17 +451,14 @@
 ### Scenario: 生成并只显示一次
 - **WHEN** 管理员选择一个 tier 并生成邀请码
 - **THEN** 响应中给出完整码值，列表随后只显示前缀与状态
-- 验收：A1
 
 ### Scenario: 不能生成 admin 码
 - **WHEN** 提交 tier 为 admin 或未声明的值
 - **THEN** 请求被拒绝并给出明确错误，不创建记录
-- 验收：A1
 
 ### Scenario: 作废未使用的码
 - **WHEN** 管理员作废一个未使用的邀请码
 - **THEN** 状态变为已作废，之后用它注册被拒，审计留下记录
-- 验收：A1
 
 ## Requirement: user-tier-management 用户分级管理
 
@@ -617,12 +472,10 @@ free 没有日报配图能力），
 ### Scenario: 看到 tier 与邮箱
 - **WHEN** 管理员打开用户页
 - **THEN** 每行显示 tier、邮箱与自有频道数
-- 验收：A10
 
 ### Scenario: 修改 tier 立即生效
 - **WHEN** 管理员把某用户改为 ultra
 - **THEN** 该用户立刻可以创建第 2 到第 10 个频道，且获得日报配图能力位
-- 验收：A10
 
 ## Requirement: user-profiles-and-avatars 用户信息与头像接口
 
@@ -637,39 +490,16 @@ free 没有日报配图能力），
 ### Scenario: 读取本人信息
 - **WHEN** 已登录用户请求自己的信息
 - **THEN** 返回昵称、tier、邮箱、头像 URL 与能力字段，不含任何哈希
-- 验收：A9
 
 ### Scenario: 上传与读取头像
 - **WHEN** 用户上传合法图片，随后读取该头像
 - **THEN** 返回该图片；从未上传过则返回 404
-- 验收：A9
 
 ### Scenario: 拒绝非法上传
 - **WHEN** 上传非图片或超过大小限制的文件
 - **THEN** 返回 400 且文件不落盘
-- 验收：A9
 
-## Requirement: connector-credentials-and-proxy 连接器凭据与出口代理
+## Requirement: connector-credentials-and-proxy 按 Skill 隔离凭据与公网出口
 
-连接器页为需要凭据的连接器提供填写入口（全局作用域），凭据加密存储于数据库，
-保存后页面只显示「已配置」与掩码，永不回显原文；支持清除，写入与清除都记入审计。
-采集层的出口代理（`HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`）同样可在后台填写，
-采用相同的加密存储与掩码回显规则。
-
-`GET /api/v1/connectors` 及任何面向普通用户的接口都不含凭据或代理地址。
-
-### Scenario: 填写并掩码显示
-- **WHEN** 管理员为某个连接器填写凭据并保存，随后重新打开页面
-- **THEN** 显示「已配置」与掩码，不回显原文
-- 验收：A10
-
-### Scenario: 对外接口不含凭据
-- **WHEN** 普通用户请求 `GET /api/v1/connectors`
-- **THEN** 响应只含 id、名称与类型，不含凭据、配置或代理地址
-- 验收：A10
-
-### Scenario: 写入受审计
-- **WHEN** 管理员保存或清除凭据
-- **THEN** 审计日志记录该操作、目标连接器与操作者，但不记录凭据值
-- 验收：A10
+旧连接器凭据管理不再用于新采集。技能页按 Skill 的许可键提供加密密钥填写与清除，值不回显，审计不含值；子采集 Shell 仅可见该 Skill 的授权凭据，不自动继承旧 Token 或宿主环境。旧密文保存供回溯；通用加密能力供 SMTP/hCaptcha 继续使用。公网 HTTP/HTTPS 经受控出口，禁止宿主 NO_PROXY 绕过、生产内网/metadata/localhost 访问。
 

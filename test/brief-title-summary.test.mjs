@@ -6,22 +6,22 @@ import { join } from "node:path";
 import { openDatabase } from "../src/db.mjs";
 import { createUser, createChannel, createRun, transitionRun, addItem, publishBrief } from "../src/domain.mjs";
 import { isGenericTitle } from "../src/agent.mjs";
-import { syncConnectors, CONNECTOR_INSTANCES } from "../src/connector-catalog.mjs";
+import { seedCollectorSkills, TEST_COLLECTORS } from "./helpers/collector-fixture.mjs";
 import { briefsPage, briefDetailPage, buildContext, channelEditorModal } from "../src/admin/pages.mjs";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "reach-title-"));
   const db = openDatabase(join(root, "t.sqlite"));
-  syncConnectors(db);
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "admin", password: "correct-horse-battery" });
   return { root, db, user };
 }
 
 function publish(db, root, user, { title, summary, channelName = "安全频道" }) {
-  const ch = createChannel(db, user.id, { name: channelName, prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const ch = createChannel(db, user.id, { name: channelName, prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
   const run = createRun(db, ch);
   transitionRun(db, run, "collecting");
-  const item = addItem(db, { runId: run, connectorId: CONNECTOR_INSTANCES[0].id, title: "素材", url: "https://e.test/a", content: "c", root: join(root, "items") });
+  const item = addItem(db, { runId: run, connectorId: TEST_COLLECTORS[0].id, title: "素材", url: "https://e.test/a", content: "c", root: join(root, "items") });
   transitionRun(db, run, "writing");
   const briefId = publishBrief(db, {
     runId: run, channelId: ch, title, summary,
@@ -46,10 +46,10 @@ test("brief carries its own AI-written summary", () => {
 
 test("summary and memorySummary are stored separately", () => {
   const { root, db, user } = fixture();
-  const ch = createChannel(db, user.id, { name: "c", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const ch = createChannel(db, user.id, { name: "c", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
   const run = createRun(db, ch);
   transitionRun(db, run, "collecting");
-  const item = addItem(db, { runId: run, connectorId: CONNECTOR_INSTANCES[0].id, title: "素材", url: "https://e.test/a", content: "c", root: join(root, "items") });
+  const item = addItem(db, { runId: run, connectorId: TEST_COLLECTORS[0].id, title: "素材", url: "https://e.test/a", content: "c", root: join(root, "items") });
   transitionRun(db, run, "writing");
   const briefId = publishBrief(db, {
     runId: run, channelId: ch, title: "标题",

@@ -1,3 +1,4 @@
+import {seedCollectorSkills,TEST_COLLECTORS} from "./helpers/collector-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { scheduleKey, isDue } from "../src/scheduler.mjs";
@@ -19,11 +20,12 @@ test("soft-deleted channels are excluded from scheduling", async () => {
 
   const dir = mkdtempSync(join(tmpdir(), "reach-sched-"));
   const db = openDatabase(join(dir, "s.sqlite"));
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "admin", token: "t" });
   // 同一时间表：一个正常、一个待删
   const schedule = { thu: ["08:00"] };
-  const alive = createChannel(db, user.id, { name: "活跃", prompt: "p", schedule });
-  const doomed = createChannel(db, user.id, { name: "已删", prompt: "p", schedule });
+  const alive = createChannel(db, user.id, { name: "活跃", prompt: "p", collectorSkillIds:[TEST_COLLECTORS[0].id],schedule });
+  const doomed = createChannel(db, user.id, { name: "已删", prompt: "p", collectorSkillIds:[TEST_COLLECTORS[0].id],schedule });
 
   const at = new Date("2026-11-19T00:00:00.000Z");
   const before = dueChannels(db, at).map(c => c.id);
@@ -61,9 +63,10 @@ test("dueChannels uses the time zone it is given, not a hardcoded one", async ()
 
   const dir = mkdtempSync(join(tmpdir(), "reach-tz-"));
   const db = openDatabase(join(dir, "t.sqlite"));
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "owner", token: "t" });
   // 东京 09:00 == UTC 00:00 == 北京 08:00
-  const chId = createChannel(db, user.id, { name: "东京频道", prompt: "p", schedule: { thu: ["09:00"] } });
+  const chId = createChannel(db, user.id, { name: "东京频道", prompt: "p", collectorSkillIds:[TEST_COLLECTORS[0].id],schedule: { thu: ["09:00"] } });
   const at = new Date("2026-11-19T00:00:00.000Z");
 
   assert.ok(!dueChannels(db, at, "Asia/Shanghai").some(c => c.id === chId), "北京 08:00 时东京频道不应到点");

@@ -1,8 +1,11 @@
 import { openDatabase } from "./db.mjs";
 import { enqueueDue } from "./scheduler.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
+import { retireBuiltinCollectors, pauseUnavailableCollectorChannels } from "./collector-skills.mjs";
 
 const db = openDatabase();
+retireBuiltinCollectors(db);
+pauseUnavailableCollectorChannels(db);
 const engine = makeRunEngine(db);
 const DEFAULT_TIME_ZONE = "Asia/Shanghai";
 

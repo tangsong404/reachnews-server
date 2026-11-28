@@ -13,6 +13,7 @@
 
 import YAML from "yaml";
 import { id as makeId, now } from "./db.mjs";
+import { pauseUnavailableCollectorChannels } from "./collector-skills.mjs";
 
 /** 官方 quick_validate.py 允许的全部 frontmatter 字段。 */
 export const ALLOWED_FRONTMATTER = Object.freeze(["name", "description", "license", "allowed-tools", "metadata", "compatibility"]);
@@ -192,6 +193,8 @@ export function saveSkill(db, { name, description, body, frontmatter = {}, agent
   if (existing) {
     db.prepare("UPDATE skills SET description=?, body=?, frontmatter_json=?, agents=?, enabled=?, updated_at=? WHERE id=?")
       .run(description, body, JSON.stringify(frontmatter || {}), agentList, enabled ? 1 : 0, t, existing.id);
+    db.prepare("DELETE FROM collector_skill_approvals WHERE skill_id=?").run(existing.id);
+    pauseUnavailableCollectorChannels(db);
     return existing.id;
   }
   const skillId = makeId("skl");
@@ -202,18 +205,23 @@ export function saveSkill(db, { name, description, body, frontmatter = {}, agent
 
 export function setSkillAgents(db, skillId, agents) {
   db.prepare("UPDATE skills SET agents=?, updated_at=? WHERE id=?").run(normalizeAgents(agents).join(","), now(), skillId);
+  pauseUnavailableCollectorChannels(db);
 }
 
 export function setSkillEnabled(db, skillId, enabled) {
   db.prepare("UPDATE skills SET enabled=?, updated_at=? WHERE id=?").run(enabled ? 1 : 0, now(), skillId);
+  pauseUnavailableCollectorChannels(db);
 }
 
 /** 删除技能与其附属文件。 */
 export function deleteSkill(db, skillId) {
   db.exec("BEGIN IMMEDIATE");
   try {
+    db.prepare("DELETE FROM collector_skill_credentials WHERE skill_id=?").run(skillId);
+    db.prepare("DELETE FROM collector_skill_approvals WHERE skill_id=?").run(skillId);
     db.prepare("DELETE FROM skill_files WHERE skill_id=?").run(skillId);
     const removed = db.prepare("DELETE FROM skills WHERE id=?").run(skillId).changes;
+    pauseUnavailableCollectorChannels(db);
     db.exec("COMMIT");
     return removed > 0;
   } catch (error) {

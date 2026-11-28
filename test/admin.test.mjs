@@ -120,7 +120,7 @@ test("every admin page renders with navigation and correct active state", async 
     ["/admin/channels", "频道", "channels"],
     ["/admin/briefs", "日报", "briefs"],
     ["/admin/runs", "运行记录", "runs"],
-    ["/admin/connectors", "连接器", "connectors"],
+    ["/admin/skills", "技能", "skills"],
     ["/admin/providers", "模型", "providers"],
     ["/admin/users", "用户", "users"],
     ["/admin/pending", "待确认变更", "pending"],

@@ -65,6 +65,7 @@ input,select,textarea{font:inherit;color:inherit}
 .side-brand{padding:0 10px 20px;margin-bottom:16px;border-bottom:1px solid rgba(255,255,255,.08)}
 .side-brand .mark{display:block;font-size:17px;font-weight:700;letter-spacing:-.02em;color:#fff}
 .side-brand .tag{display:block;margin-top:2px;font-size:10px;font-weight:500;letter-spacing:.12em;text-transform:uppercase;color:rgba(255,255,255,.4)}
+.nav-toggle{display:none}
 .nav-group{margin-bottom:24px}
 .nav-group + .nav-group{padding-top:20px;border-top:1px solid rgba(255,255,255,.08);margin-top:0}
 .nav-label{font-size:11px;font-weight:500;letter-spacing:.04em;text-transform:uppercase;color:rgba(255,255,255,.35);padding:0 10px 8px}
@@ -486,6 +487,10 @@ select.inp.multi option{padding:3px 4px;border-radius:4px}
   .sidebar{position:static;height:auto;width:auto;padding:12px;border-bottom:1px solid rgba(255,255,255,.08)}
   .side-brand{padding:0 4px 10px;margin-bottom:8px;border-bottom:0;display:flex;align-items:baseline;justify-content:space-between;gap:10px}
   .side-brand .tag{margin-top:0}
+  .nav-toggle{display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:0 12px;border:1px solid rgba(255,255,255,.2);border-radius:8px;background:transparent;color:#fff;flex:none}
+  .sidebar .nav-wrap,.sidebar .side-foot{display:none}
+  .sidebar.nav-open .nav-wrap{display:block}
+  .sidebar.nav-open .side-foot{display:flex}
   .nav-group{margin-bottom:8px}
   .nav-group + .nav-group{padding-top:8px;border-top:0;margin-top:0}
   .nav-label{display:none}

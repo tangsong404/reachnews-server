@@ -9,7 +9,7 @@ import {
   createUser, createChannel, verifyCredentials, updateNickname, changePassword,
   clearAvatar, PASSWORD_MIN_LENGTH,
 } from "../src/domain.mjs";
-import { syncConnectors, CONNECTOR_INSTANCES } from "../src/connector-catalog.mjs";
+import { seedCollectorSkills, TEST_COLLECTORS } from "./helpers/collector-fixture.mjs";
 import {
   ensureVerificationTable, generateCode, checkSendRate, issueCode, discardCode,
   verifyCode, consumeVerification, clearCodes, CODE_TTL_MS, MAX_ATTEMPTS, HOURLY_LIMIT,
@@ -29,7 +29,7 @@ const SECRET = "unit-test-credential-key";
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "reach-account-"));
   const db = openDatabase(join(root, "account.sqlite"));
-  syncConnectors(db);
+  seedCollectorSkills(db);
   ensureVerificationTable(db);
   ensureInviteTable(db);
   return { root, db };

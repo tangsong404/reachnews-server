@@ -9,12 +9,12 @@ import {
   settleStaleRuns, RUN_OVERALL_TIMEOUT_MS,
 } from "../src/domain.mjs";
 import { scheduleToReminders, weekdayLabel, channelEditorModal } from "../src/admin/pages.mjs";
-import { syncConnectors, CONNECTOR_INSTANCES } from "../src/connector-catalog.mjs";
+import { seedCollectorSkills, TEST_COLLECTORS } from "./helpers/collector-fixture.mjs";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "reach-ux-"));
   const db = openDatabase(join(root, "ux.sqlite"));
-  syncConnectors(db);
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "admin", password: "correct-horse-battery" });
   return { root, db, user };
 }
@@ -50,12 +50,12 @@ test("editor renders one time picker plus weekday buttons, not seven rows", () =
   const { db, user } = fixture();
   const chId = createChannel(db, user.id, {
     name: "频道", prompt: "p", schedule: { mon: ["08:00"], tue: ["08:00"] },
-    connectorIds: [CONNECTOR_INSTANCES[0].id],
+    collectorSkillIds: [TEST_COLLECTORS[0].id],
   });
   const ch = db.prepare("SELECT * FROM channels WHERE id=?").get(chId);
   const html = channelEditorModal({
     id: "m", users: [{ id: user.id, name: "admin" }],
-    connectors: [{ id: CONNECTOR_INSTANCES[0].id, name: CONNECTOR_INSTANCES[0].name, kind: "hn" }],
+    connectors: [{ id: TEST_COLLECTORS[0].id, name: TEST_COLLECTORS[0].name, kind: "hn" }],
     channel: ch,
   });
 
@@ -86,15 +86,15 @@ test("schedule storage format is unchanged by the new input", () => {
   db.close();
 });
 
-/* --------------------------------------------- A4 连接器胶囊 */
+/* --------------------------------------------- A4 采集 Skill胶囊 */
 
 test("connector picker is chips plus a dropdown, no multi-select", () => {
   const { db, user } = fixture();
   const chId = createChannel(db, user.id, {
-    name: "c", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id],
+    name: "c", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id],
   });
   const ch = db.prepare("SELECT * FROM channels WHERE id=?").get(chId);
-  const connectors = CONNECTOR_INSTANCES.slice(0, 3).map(c => ({ id: c.id, name: c.name, kind: c.kind }));
+  const connectors = TEST_COLLECTORS.slice(0, 3).map(c => ({ id: c.id, name: c.name, kind: c.kind }));
   const html = channelEditorModal({ id: "m", users: [{ id: user.id, name: "admin" }], connectors, channel: ch });
 
   assert.match(html, /data-connector-picker/, "胶囊容器");
@@ -104,9 +104,9 @@ test("connector picker is chips plus a dropdown, no multi-select", () => {
   assert.doesNotMatch(html, /\smultiple[\s>]/, "不再有原生多选");
   assert.doesNotMatch(html, /按住\s*Ctrl/, "不再提示按修饰键");
   // 已选项在下拉里被禁用，避免重复添加
-  assert.match(html, new RegExp(`data-connector-pick="${CONNECTOR_INSTANCES[0].id}"[^>]*disabled`), "已选项在下拉里不可再选");
-  // 提交仍用 connectorIds
-  assert.match(html, /name="connectorIds"/, "提交字段名不变");
+  assert.match(html, new RegExp(`data-connector-pick="${TEST_COLLECTORS[0].id}"[^>]*disabled`), "已选项在下拉里不可再选");
+  // 提交仍用 collectorSkillIds
+  assert.match(html, /name="collectorSkillIds"/, "提交新Skill字段");
   db.close();
 });
 
@@ -209,45 +209,47 @@ test("settlement tolerates a run already finished elsewhere", () => {
   db.close();
 });
 
-/* ---------------------------------------- 失效连接器引用不能挡住保存 */
+/* ---------------------------------------- 失效采集 Skill引用不能挡住保存 */
 
-test("编辑器不提交界面上看不见的连接器（旧实例残留）", () => {
+test("编辑器不提交界面上看不见的采集 Skill（旧实例残留）", () => {
   const { db, user } = fixture();
-  // 模拟升级前的老频道：还挂着已被标记为 removed 的旧连接器。
+  // 模拟升级前的老频道：还挂着已被标记为 removed 的旧采集 Skill。
   db.prepare("INSERT INTO connectors(id,name,kind,config_json,enabled,removed,source,created_at) VALUES(?,?,?,?,1,1,'unknown',?)")
     .run("legacy-connector", "旧实例", "hn", "{}", new Date().toISOString());
   const channelId = createChannel(db, user.id, {
     name: "老频道",
     prompt: "p",
     schedule: { mon: ["08:00"] },
-    connectorIds: ["legacy-connector", CONNECTOR_INSTANCES[0].id],
+    collectorSkillIds: [TEST_COLLECTORS[0].id],
   });
+  db.prepare("UPDATE channels SET collector_skill_ids_json=? WHERE id=?").run(JSON.stringify(["legacy-connector",TEST_COLLECTORS[0].id]),channelId);
   const channel = db.prepare("SELECT * FROM channels WHERE id=?").get(channelId);
-  const connectors = db.prepare("SELECT id,name,kind FROM connectors WHERE removed=0 ORDER BY name").all();
+  const connectors=TEST_COLLECTORS;
 
   const html = channelEditorModal({ id: "m", users: [{ id: user.id, name: "admin" }], connectors, channel });
 
   // 关键：失效引用既不能出现在隐藏字段里（会让保存被拒），也不能只出现在胶囊里（用户以为它还在）。
-  assert.doesNotMatch(html, /value="legacy-connector"/, "失效连接器不得出现在隐藏字段");
-  assert.doesNotMatch(html, /data-connector-chip="legacy-connector"/, "失效连接器不得渲染成胶囊");
-  assert.match(html, new RegExp(`value="${CONNECTOR_INSTANCES[0].id}"`), "可用连接器必须保留");
-  // 用户要被告知发生了什么，否则只会看到「未选择连接器」。
-  assert.match(html, /已停用或已移除的连接器/, "失效引用要被明确提示");
+  assert.doesNotMatch(html, /value="legacy-connector"/, "失效采集 Skill不得出现在隐藏字段");
+  assert.doesNotMatch(html, /data-connector-chip="legacy-connector"/, "失效采集 Skill不得渲染成胶囊");
+  assert.match(html, new RegExp(`value="${TEST_COLLECTORS[0].id}"`), "可用采集 Skill必须保留");
+  // 用户要被告知发生了什么，否则只会看到「未选择采集 Skill」。
+  assert.match(html, /已停用或已移除的采集 Skill/, "失效引用要被明确提示");
 });
 
 test("只有失效引用时编辑器显示未选择并有提示", () => {
   const { db, user } = fixture();
   db.prepare("INSERT INTO connectors(id,name,kind,config_json,enabled,removed,source,created_at) VALUES(?,?,?,?,0,0,'unknown',?)")
     .run("disabled-connector", "已停用实例", "rss", "{}", new Date().toISOString());
-  const channelId = createChannel(db, user.id, { name: "停用频道", prompt: "p", connectorIds: ["disabled-connector"] });
+  const channelId=createChannel(db,user.id,{name:"停用频道",prompt:"p",enabled:false});
+  db.prepare("UPDATE channels SET collector_skill_ids_json=? WHERE id=?").run(JSON.stringify(["disabled-connector"]),channelId);
   const channel = db.prepare("SELECT * FROM channels WHERE id=?").get(channelId);
-  // 页面只把「可用」连接器交给编辑器，这里沿用同一口径。
+  // 页面只把「可用」采集 Skill交给编辑器，这里沿用同一口径。
   const connectors = db.prepare("SELECT id,name,kind FROM connectors WHERE removed=0 AND enabled=1 ORDER BY name").all();
 
   const html = channelEditorModal({ id: "m", users: [{ id: user.id, name: "admin" }], connectors, channel });
-  assert.doesNotMatch(html, /value="disabled-connector"/, "已停用连接器不得出现在隐藏字段");
+  assert.doesNotMatch(html, /value="disabled-connector"/, "已停用采集 Skill不得出现在隐藏字段");
   assert.match(html, /data-empty/, "没有可用选择时显示空状态");
-  assert.match(html, /已停用或已移除的连接器/, "要告诉用户原因");
+  assert.match(html, /已停用或已移除的采集 Skill/, "要告诉用户原因");
 });
 
 /* ------------------------------------------- 日报软删除 */
@@ -255,14 +257,14 @@ test("只有失效引用时编辑器显示未选择并有提示", () => {
 test("删除日报是软删除：从列表消失但记录与素材保留", async () => {
   const { root, db, user } = fixture();
   const { addItem, publishBrief, softDeleteBrief, transitionRun, createRun } = await import("../src/domain.mjs");
-  const channelId = createChannel(db, user.id, { name: "频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const channelId = createChannel(db, user.id, { name: "频道", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
   const runId = createRun(db, channelId);
   transitionRun(db, runId, "collecting");
-  const itemId = addItem(db, { runId, connectorId: CONNECTOR_INSTANCES[0].id, title: "素材", url: "https://e.test/x", content: "raw", root });
+  const itemId = addItem(db, { runId, connectorId: TEST_COLLECTORS[0].id, title: "素材", url: "https://e.test/x", content: "raw", root });
   transitionRun(db, runId, "writing");
   const briefId = publishBrief(db, {
     runId, channelId, title: "要删的一期",
-    sections: [{ title: "组", connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "素材", summary: "s", itemIds: [itemId] }] }],
+    sections: [{ title: "组", connectorId: TEST_COLLECTORS[0].id, items: [{ title: "素材", summary: "s", itemIds: [itemId] }] }],
     memorySummary: "m",
   });
 
@@ -288,13 +290,13 @@ test("删除的日报不再出现在后台列表与运行详情", async () => {
   const { root, db, user } = fixture();
   const { addItem, publishBrief, softDeleteBrief, transitionRun, createRun } = await import("../src/domain.mjs");
   const { briefsPage, runDetailPage } = await import("../src/admin/pages.mjs");
-  const channelId = createChannel(db, user.id, { name: "频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const channelId = createChannel(db, user.id, { name: "频道", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
   const mk = title => {
     const runId = createRun(db, channelId);
     transitionRun(db, runId, "collecting");
-    const itemId = addItem(db, { runId, connectorId: CONNECTOR_INSTANCES[0].id, title: "i", url: "https://e.test/x", content: "r", root });
+    const itemId = addItem(db, { runId, connectorId: TEST_COLLECTORS[0].id, title: "i", url: "https://e.test/x", content: "r", root });
     transitionRun(db, runId, "writing");
-    const id = publishBrief(db, { runId, channelId, title, sections: [{ title: "g", connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "i", summary: "s", itemIds: [itemId] }] }], memorySummary: "m" });
+    const id = publishBrief(db, { runId, channelId, title, sections: [{ title: "g", connectorId: TEST_COLLECTORS[0].id, items: [{ title: "i", summary: "s", itemIds: [itemId] }] }], memorySummary: "m" });
     return { id, runId };
   };
   const kept = mk("保留期");

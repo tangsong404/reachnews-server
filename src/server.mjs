@@ -2,10 +2,10 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser, updateNickname, changePassword, clearAvatar, findAccountByIdentifier, hashPassword, PASSWORD_MIN_LENGTH } from "./domain.mjs";
+import { updateChannelCollection, createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser, updateNickname, changePassword, clearAvatar, findAccountByIdentifier, hashPassword, PASSWORD_MIN_LENGTH } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
-import { syncConnectors, connectorCredentials } from "./connector-catalog.mjs";
+import { retireBuiltinCollectors, pauseUnavailableCollectorChannels, validateCollectorSkillIds, listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, approveCollectorSkill, revokeCollectorSkill, saveCollectorCredential, clearCollectorCredential, collectorCredentialDisplay, replaceSkillFiles } from "./collector-skills.mjs";
 import { capabilities, canUseAsk, channelLimit, quotaError, tierOptions, isTier, plan, DEFAULT_TIER } from "./plans.mjs";
 import { createInvite, checkInvite, revokeInvite, listInvites, inviteStats, ensureInviteTable } from "./invites.mjs";
 import { registerAccount } from "./register.mjs";
@@ -13,30 +13,29 @@ import { saveAvatar, readAvatar, removeAvatar, contentTypeFor, avatarRoot, MAX_A
 import { saveMailConfig, readMailConfig, mailConfigured, mailConfigForDisplay, sendMail, sendTestMail, sendVerificationMail } from "./mail.mjs";
 import { saveCaptchaConfig, captchaConfigured, captchaConfigForDisplay, verifyCaptcha } from "./captcha.mjs";
 import { checkSendRate, issueCode, discardCode, verifyCode, consumeVerification, ensureVerificationTable, clearCodes, normalizeEmail } from "./verification.mjs";
-import { saveCredential, clearCredential, configuredKeys, saveProxySetting, readProxySettings, proxyConfigured, applyProxySettings, maskValue, PROXY_KEYS } from "./connector-credentials.mjs";
+
 import { AGENT_ROLES, setAgentPrompt } from "./agent-config.mjs";
 import { parseAndValidateSkill, saveSkill, getSkill, setSkillEnabled, setSkillAgents, deleteSkill } from "./skills.mjs";
 import { extractSkillsFromZip } from "./skill-package.mjs";
-import { materializeSkillFiles, removeSkillDir } from "./skill-exec.mjs";
+import { removeSkillDir } from "./skill-exec.mjs";
+import { stageSkillDirectories } from "./skill-import.mjs";
 import { traceById } from "./trace.mjs";
 import {
   buildContext,
   overviewPage, channelsPage, channelDetailPage,
   briefsPage, briefDetailPage,
   runsPage, runDetailPage,
-  connectorsPage, providersPage, usersPage, invitesPage,
+  providersPage, usersPage, invitesPage,
   pendingPage, auditPage, settingsPage, agentTracePage,
   agentsPage, skillsPage,
 } from "./admin/pages.mjs";
 
 const db = openDatabase();
-// 连接器由代码声明；每次启动都按代码清单与数据库对齐。
-syncConnectors(db);
+// Idempotently retire builtin execution, preserving history.
+retireBuiltinCollectors(db);
+pauseUnavailableCollectorChannels(db);
 // 邀请码表：启动时建好，避免首次访问邀请码页时才发现缺表。
 ensureInviteTable(db);
-// 库里保存的出口代理在启动时应用一次，供采集层的 proxyConfig() 读取。
-// 密钥缺失时静默跳过：没有 REACH_CREDENTIAL_KEY 就说明这个部署不用后台凭据。
-try { applyProxySettings(db); } catch (error) { console.log(JSON.stringify({ service: "reach-news", proxySettings: "skipped", reason: error.message })); }
 // 启动时就把「加密密钥缺失」喊出来。
 // 之前这个检查只在管理员点保存时才触发，表现为一句「保存失败：未配置 REACH_CREDENTIAL_KEY」——
 // 用户得先填完一整张表单才发现整个功能没配好。启动日志里明说，部署时就能发现。
@@ -157,71 +156,12 @@ function readSchedule(input) {
   return schedule;
 }
 
-/**
- * 校验连接器 id 是否都落在「已启用且未从代码移除」的集合内。
- * 返回不合法的 id 列表；空数组表示全部合法。
- */
-function validateConnectorIds(ids) {
-  const available = new Set(db.prepare("SELECT id FROM connectors WHERE enabled = 1 AND removed = 0").all().map(r => r.id));
-  return ids.filter(id => !available.has(String(id)));
+function collectorProblem(ids, required=true) {
+  try { validateCollectorSkillIds(db,ids,{required});return null; }
+  catch(e) {return {code:e.code||"invalid_collector_skill",message:e.message};}
 }
-
-/**
- * 频道必须至少挂一个可用连接器（ADR 0018）。
- *
- * 校验顺序固定为「先逐个判合法性、再判数量」：否则用户传了一个不存在的 id，
- * 会被告知「你没选连接器」，而真正的问题是他选的连接器不可用。
- *
- * 对「混着失效引用」的请求只剔除失效项、不整体拒绝：
- * 频道可能还挂着已被停用或已从代码移除的连接器，而编辑器画不出它们的胶囊。
- * 此时用户确实选了可用的来源，整单拒绝会让他反复遇到一个自己看不见的拦路虎。
- * 只有「剔除后一个可用来源都不剩」才是真的错误。
- */
-function requireUsableConnectors(ids) {
-  if (!Array.isArray(ids)) return { code: "invalid_input", message: "connectorIds must be an array" };
-  const unknown = validateConnectorIds(ids);
-  if (unknown.length) return { code: "invalid_connector", message: `Unknown or disabled connector: ${unknown.join(", ")}` };
-  if (!ids.length) return { code: "connector_required", message: "A channel needs at least one usable connector; add one in its settings" };
-  return null;
-}
-
-/**
- * 把提交的 connectorIds 收敛成「确实可用」的集合。
- *
- * - 去掉不存在、已停用、已移除的 id（编辑器不会提交它们，旧页面或脚本可能会）。
- * - 返回 `{ ids, dropped }`；`dropped` 供调用方决定是否提示。
- */
-function usableConnectorIds(ids) {
-  const available = new Set(db.prepare("SELECT id FROM connectors WHERE enabled = 1 AND removed = 0").all().map(r => r.id));
-  const kept = [];
-  const dropped = [];
-  for (const id of ids) {
-    if (available.has(String(id))) kept.push(String(id));
-    else dropped.push(String(id));
-  }
-  return { ids: kept, dropped };
-}
-
-/**
- * 停用连接器前的连带破坏检查（ADR 0018）。
- *
- * 只保护「未删除且启用中」的频道：停用后它们会失去最后一个可用来源。
- * 返回受影响的频道名列表；空数组表示可以安全停用。
- */
-function channelsLosingLastConnector(connectorId) {
-  const rows = db.prepare("SELECT id,name,connector_ids_json FROM channels WHERE deleted_at IS NULL AND enabled=1").all();
-  const available = new Set(
-    db.prepare("SELECT id FROM connectors WHERE enabled = 1 AND removed = 0 AND id != ?").all(connectorId).map(r => r.id)
-  );
-  return rows
-    .filter(row => {
-      let ids = [];
-      try { ids = JSON.parse(row.connector_ids_json || "[]"); } catch { return false; }
-      if (!ids.includes(connectorId)) return false;
-      // 去掉待停用的这个之后，还剩几个可用？
-      return !ids.some(other => other !== connectorId && available.has(other));
-    })
-    .map(row => row.name);
+function oldConnectorInput(input) {
+  return (Object.hasOwn(input,"connectorIds")||Object.hasOwn(input,"connectors")) ? {code:"collector_migration_required",message:"内置连接器已下线，请使用 collectorSkillIds"}:null;
 }
 
 /** 校验时间表结构：{ mon: ["08:00"], ... }，非法返回 null。 */
@@ -249,8 +189,8 @@ function validateSchedule(schedule) {
 }
 
 /** 连接器多选：下拉多选提交多个同名字段。 */
-function readConnectorIds(input) {
-  return [].concat(input.connectorIds ?? []).map(v => String(v).trim()).filter(Boolean);
+function readCollectorIds(input) {
+  return [].concat(input.collectorSkillIds ?? []).map(v => String(v).trim()).filter(Boolean);
 }
 
 function listRows(sql, args = []) { return db.prepare(sql).all(...args); }
@@ -274,7 +214,9 @@ function channel(row, viewerId = null) {
     // 已从代码移除的连接器仍给原名，客户端可据此提示「已失效」而不是显示裸 UUID。
     return c ? { id: c.id, name: c.name, kind: c.kind, removed: Boolean(c.removed) } : { id, name: null, kind: null, removed: true };
   });
-  const dto = { id: row.id, name: row.name, prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), published: Boolean(row.published), connectorIds, connectors, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
+  const skillIds=parseJson(row.collector_skill_ids_json,[]);
+  const skills=skillIds.map(id=>collectorSkillStatus(db,id));
+  const dto = { collectorSkillIds:skillIds,collectorSkills:skills,collectionStatus:{available:skills.length>0&&skills.every(s=>s.available),pausedReason:row.collection_paused_reason||null},id: row.id, name: row.name, prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), published: Boolean(row.published), connectorIds, connectors, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
   if (viewerId) {
     const mine = row.user_id === viewerId;
     const subscription = mine ? null : db.prepare("SELECT id, color, created_at FROM channel_subscriptions WHERE user_id=? AND channel_id=?").get(viewerId, row.id);
@@ -507,20 +449,26 @@ async function adminPost(req, res, path, query) {
     if (!uploaded) return backWith(res, "/admin/skills", "error", "没有收到 zip 文件");
     try {
       const { skills, rejected } = extractSkillsFromZip(uploaded.buffer, { parseAndValidate: parseAndValidateSkill });
-      let imported = 0;
-      for (const skill of skills) {
+      let imported=0;
+      const staged=stageSkillDirectories(skills);
+      let transaction=false;
+      try {
+      db.exec("BEGIN IMMEDIATE");transaction=true;
+      for(const skill of skills){
         const skillId = saveSkill(db, {
           name: skill.name, description: skill.description, body: skill.body,
           frontmatter: skill.frontmatter, agents: [], enabled: false, source: "zip",
         });
-        for (const file of skill.files) {
-          db.prepare("INSERT INTO skill_files(id,skill_id,path,content,size,created_at) VALUES(?,?,?,?,?,?)")
-            .run(crypto.randomUUID(), skillId, file.path, file.content, file.size, now());
-        }
-        // 脚本要能真的跑，文件必须落到磁盘：数据库里的文本没法执行。
-        materializeSkillFiles(skill.name, skill.files);
+        replaceSkillFiles(db,skillId,skill.files);
         imported += 1;
       }
+      pauseUnavailableCollectorChannels(db);
+      staged.publish();
+      db.exec("COMMIT");
+      }catch(e){if(transaction)db.exec("ROLLBACK");staged.rollback();throw e;}
+      // Published directories are complete replacements, preserving non-collector
+      // execution without leaving old scripts. Collector uses approved snapshots.
+      staged.finish();
       audit(user.id, "skill.import", "skill", null, { imported, rejected: rejected.length });
       if (!imported) {
         const why = rejected.map(item => `${item.dir}：${item.error}`).join("；");
@@ -536,11 +484,11 @@ async function adminPost(req, res, path, query) {
   const input = await formBody(req);
 
   if (path === "/admin/channels") {
-    const chDraft = { name: input.name || "", prompt: input.prompt || "", tone: input.tone || "", kind: input.kind || "channel", userId: input.userId || "", connectorIds: readConnectorIds(input) };
+    const chDraft = { name: input.name || "", prompt: input.prompt || "", tone: input.tone || "", kind: input.kind || "channel", userId: input.userId || "", collectorSkillIds: readCollectorIds(input) };
     if (!input.name || !input.prompt || !input.userId) return backWithDraft(res, "/admin/channels", "error", "名称、提示词和归属用户都是必填项", user.id, "modal-channel-new", chDraft);
-    const createdConnectors = usableConnectorIds(readConnectorIds(input));
-    const connectorProblem = requireUsableConnectors(createdConnectors.ids);
-    if (connectorProblem) return backWithDraft(res, "/admin/channels", "error", "请至少选择一个可用连接器（频道没有来源就产不出日报）", user.id, "modal-channel-new", chDraft);
+    const selectedIds=readCollectorIds(input);
+    const connectorProblem=oldConnectorInput(input)||collectorProblem(selectedIds,input.enabled!=="0");
+    if (connectorProblem) return backWithDraft(res, "/admin/channels", "error", connectorProblem.message, user.id, "modal-channel-new", chDraft);
     const schedule = readSchedule(input);
     if (schedule === null) return backWithDraft(res, "/admin/channels", "error", "采集时间格式不正确，应为 00:00–23:59 的 HH:MM", user.id, "modal-channel-new", chDraft);
     const created = createChannel(db, input.userId, {
@@ -550,7 +498,8 @@ async function adminPost(req, res, path, query) {
       kind: ["channel", "follow"].includes(input.kind) ? input.kind : "channel",
       published: input.published === "1",
       schedule,
-      connectorIds: createdConnectors.ids,
+      collectorSkillIds:selectedIds,
+      enabled:input.enabled!=="0",
     });
     audit(user.id, "channel.create", "channel", created, { kind: input.kind || "channel" });
     return backWith(res, "/admin/channels", "ok", "频道已创建");
@@ -573,23 +522,23 @@ async function adminPost(req, res, path, query) {
     const row = db.prepare("SELECT * FROM channels WHERE id=?").get(channelEdit[1]);
     if (!row) return backWith(res, "/admin/channels", "error", "频道不存在");
     const editModal = `modal-ch-${row.id}`;
-    const editDraft = { name: input.name || "", prompt: input.prompt || "", tone: input.tone || "", connectorIds: readConnectorIds(input) };
+    const editDraft = { name: input.name || "", prompt: input.prompt || "", tone: input.tone || "", collectorSkillIds: readCollectorIds(input) };
     if (db.prepare("SELECT count(*) c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(row.id).c) {
       return backWithDraft(res, `/admin/channels/${row.id}`, "error", "运行进行中，频道暂不可编辑", user.id, editModal, editDraft);
     }
     const schedule = readSchedule(input);
     if (schedule === null) return backWithDraft(res, `/admin/channels/${row.id}`, "error", "采集时间格式不正确，应为 00:00–23:59 的 HH:MM", user.id, editModal, editDraft);
     // 旧页面或频道里残留的失效引用在这里被剔除；只要还剩一个可用来源就照常保存。
-    const { ids, dropped } = usableConnectorIds(readConnectorIds(input));
-    const connectorProblem = requireUsableConnectors(ids);
-    if (connectorProblem) return backWithDraft(res, `/admin/channels/${row.id}`, "error", "请至少保留一个可用连接器（删掉最后一个会让这个频道再也产不出日报）", user.id, editModal, editDraft);
+    const ids=readCollectorIds(input);
+    const connectorProblem=oldConnectorInput(input)||collectorProblem(ids,input.enabled!=="0");
+    if (connectorProblem) return backWithDraft(res, `/admin/channels/${row.id}`, "error", connectorProblem.message, user.id, editModal, editDraft);
     const kind = ["channel", "follow"].includes(input.kind) ? input.kind : row.kind;
     // published 未出现在表单里（如旧页面）时保持原值，避免编辑器把它悄悄关掉。
     const published = input.published === undefined ? row.published : (input.published === "1" ? 1 : 0);
-    db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, kind=?, published=?, schedule_json=?, connector_ids_json=?, updated_at=? WHERE id=?")
-      .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, published, JSON.stringify(schedule), JSON.stringify(ids), now(), row.id);
+    db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, kind=?, published=?, schedule_json=?, collector_skill_ids_json=?, collection_paused_reason=?, updated_at=? WHERE id=?")
+      .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, published, JSON.stringify(schedule), JSON.stringify(ids), ids.length?null:"collector_skill_required", now(), row.id);
     audit(user.id, "channel.update", "channel", row.id);
-    const droppedNote = dropped.length ? `（已自动移除 ${dropped.length} 个失效连接器引用）` : "";
+    const droppedNote="";
     return backWith(res, `/admin/channels/${row.id}`, "ok", `配置已保存${droppedNote}`);
   }
 
@@ -646,74 +595,14 @@ async function adminPost(req, res, path, query) {
   if (regenerate) {
     const row = db.prepare("SELECT * FROM briefs WHERE id=? AND deleted_at IS NULL").get(regenerate[1]);
     if (!row) return backWith(res, "/admin/briefs", "error", "日报不存在");
+    validateCollectorSkillIds(db,parseJson(db.prepare("SELECT collector_skill_ids_json FROM channels WHERE id=?").get(row.channel_id)?.collector_skill_ids_json,[]));
     const runId = createRun(db, row.channel_id, "regenerate");
     runEngine.drain(1);
     audit(user.id, "brief.regenerate", "brief", row.id, { runId });
     return backWith(res, `/admin/channels/${row.channel_id}`, "ok", "已触发重新生成，将产出新的一期");
   }
 
-  const connectorToggle = path.match(/^\/admin\/connectors\/([^/]+)\/toggle$/);
-  if (connectorToggle) {
-    const row = db.prepare("SELECT * FROM connectors WHERE id=?").get(connectorToggle[1]);
-    if (!row) return backWith(res, "/admin/connectors", "error", "连接器不存在");
-    if (row.removed) return backWith(res, "/admin/connectors", "error", "该连接器已从代码移除，只能修改代码后重启");
-    const next = row.enabled ? 0 : 1;
-    // 停用会连带让某些频道失去最后一个来源时拒绝（ADR 0018）。
-    if (!next) {
-      const broken = channelsLosingLastConnector(row.id);
-      if (broken.length) {
-        return backWith(res, "/admin/connectors", "error",
-          `无法停用 ${row.name}：${broken.join("、")} 只挂了它一个连接器，停用后这些频道将产不出日报。请先给这些频道加上别的来源。`);
-      }
-    }
-    db.prepare("UPDATE connectors SET enabled=? WHERE id=?").run(next, row.id);
-    audit(user.id, next ? "connector.enable" : "connector.disable", "connector", row.id);
-    return backWith(res, "/admin/connectors", "ok", next ? `${row.name} 已启用` : `${row.name} 已停用`);
-  }
-
-  // 连接器凭据：唯一可在后台写入的连接器字段（定义性字段仍只读）。
-  // 审计只记「谁对哪个连接器改了哪个键」，绝不记录凭据值。
-  const credentialSave = path.match(/^\/admin\/connectors\/([^/]+)\/credentials$/);
-  if (credentialSave) {
-    const row = db.prepare("SELECT * FROM connectors WHERE id=?").get(credentialSave[1]);
-    if (!row) return backWith(res, "/admin/connectors", "error", "连接器不存在");
-    const key = String(input.key || "").trim();
-    const declared = connectorCredentials(row);
-    if (!declared.some(entry => entry.key === key)) {
-      return backWith(res, "/admin/connectors", "error", `该连接器不接受凭据键：${key || "（空）"}`);
-    }
-    try {
-      if (input.clear === "1") {
-        clearCredential(db, { connectorId: row.id, key, userId: user.id });
-        audit(user.id, "connector.credential.clear", "connector", row.id, { key });
-        return backWith(res, "/admin/connectors", "ok", `${row.name} 的 ${key} 已清除`);
-      }
-      if (!String(input.value || "").trim()) return backWith(res, "/admin/connectors", "error", "凭据不能为空");
-      saveCredential(db, { connectorId: row.id, key, value: String(input.value).trim(), userId: user.id });
-      audit(user.id, "connector.credential.save", "connector", row.id, { key });
-      return backWith(res, "/admin/connectors", "ok", `${row.name} 的 ${key} 已保存`);
-    } catch (error) {
-      return backWith(res, "/admin/connectors", "error", `保存失败：${error.message}`);
-    }
-  }
-
-  // 出口代理：采集层读取 HTTPS_PROXY / HTTP_PROXY / NO_PROXY，同样加密存储、只回显掩码。
-  const proxySave = path.match(/^\/admin\/connectors\/proxy$/);
-  if (proxySave) {
-    const key = String(input.key || "").trim();
-    try {
-      if (input.clear === "1") {
-        saveProxySetting(db, { key, value: "", userId: user.id });
-        audit(user.id, "connector.proxy.clear", "setting", key);
-        return backWith(res, "/admin/connectors", "ok", `${key} 已清除`);
-      }
-      saveProxySetting(db, { key, value: String(input.value || "").trim(), userId: user.id });
-      audit(user.id, "connector.proxy.save", "setting", key);
-      return backWith(res, "/admin/connectors", "ok", `${key} 已保存`);
-    } catch (error) {
-      return backWith(res, "/admin/connectors", "error", `保存失败：${error.message}`);
-    }
-  }
+  if(path.startsWith("/admin/connectors/"))return backWith(res,"/admin/skills","error","内置连接器已下线，请配置采集 Skill");
 
   if (path === "/admin/providers") {
     if (!input.name) return backWithDraft(res, "/admin/providers", "error", "名称必填", user.id, "modal-provider", { name: "", baseUrl: input.baseUrl || "", kind: input.kind || "" });
@@ -785,6 +674,21 @@ async function adminPost(req, res, path, query) {
   // 技能只能通过上传 zip 创建；这里不提供手写 SKILL.md 的入口。
 
   // 生效 agent 是绑定关系，不是技能内容——允许在只读详情里单独调整。
+  const permissionRoute=path.match(/^\/admin\/skills\/([^/]+)\/(approve|revoke|credentials)$/);
+  if(permissionRoute){
+    const skillId=permissionRoute[1],action=permissionRoute[2];
+    try{
+      if(!getSkill(db,skillId))throw new Error("技能不存在");
+      if(action==="approve")approveCollectorSkill(db,skillId,{version:input.version,scripts:[].concat(input.scripts||[]),keys:String(input.keys||"").split(/[\s,]+/).filter(Boolean),userId:user.id});
+      else if(action==="revoke")revokeCollectorSkill(db,skillId);
+      else if(input.clear==="1")clearCollectorCredential(db,skillId,String(input.key||""));
+      else saveCollectorCredential(db,skillId,String(input.key||""),String(input.value||""),{secret:credentialSecret(),userId:user.id});
+      pauseUnavailableCollectorChannels(db);
+      audit(user.id,`skill.${action}`,"skill",skillId,{key:action==="credentials"?input.key:undefined});
+      return backWith(res,`/admin/skills?view=${encodeURIComponent(skillId)}`,"ok","采集权限配置已保存；频道不会自动启用");
+    }catch(e){return backWith(res,`/admin/skills?view=${encodeURIComponent(skillId)}`,"error",e.message);}
+  }
+
   const skillAgents = path.match(/^\/admin\/skills\/([^/]+)\/agents$/);
   if (skillAgents) {
     const skill = getSkill(db, skillAgents[1]);
@@ -978,11 +882,7 @@ async function adminGet(req, res, path, query) {
   }
   if (path === "/admin/briefs") return wrap(briefsPage(ctx, { ok, bad }));
   if (path === "/admin/runs") return wrap(runsPage(ctx, { query: Object.fromEntries(query.searchParams) }));
-  if (path === "/admin/connectors") return wrap(connectorsPage(ctx, {
-    ok, bad,
-    credentialKeysFor: id => configuredKeys(db, id),
-    proxy: { configured: proxyConfigured(db), keys: PROXY_KEYS, masked: Object.fromEntries(Object.entries(readProxySettings(db)).map(([k, v]) => [k, maskValue(v)])) },
-  }));
+  if(path==="/admin/connectors")return redirect(res,"/admin/skills?ok="+encodeURIComponent("内置连接器已下线，请上传并批准采集 Skill"));
   if (path === "/admin/providers") {
     const draft = takeFormDraft(query.searchParams.get("draft"));
     ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
@@ -1091,47 +991,32 @@ async function route(req, res) {
         const input = await body(req);
         const row = db.prepare("SELECT * FROM channels WHERE id=? AND deleted_at IS NULL").get(adminChannelApi[1]);
         if (!row) return error(res, 404, "not_found", "Channel not found");
+        const migration=oldConnectorInput(input);if(migration)return error(res,400,migration.code,migration.message);
+        const nextSchedule=input.schedule!==undefined?validateSchedule(input.schedule):undefined;
+        if(nextSchedule===null)return error(res,400,'invalid_input','采集时间格式不正确');
+        if(input.published!==undefined&&typeof input.published!=='boolean')return error(res,400,'invalid_input','published must be a boolean');
+        if(input.collectorSkillIds!==undefined||input.enabled!==undefined)updateChannelCollection(db,row.id,input);
+        if(nextSchedule!==undefined)db.prepare('UPDATE channels SET schedule_json=?,updated_at=? WHERE id=?').run(JSON.stringify(nextSchedule),now(),row.id);
         if (input.published !== undefined) {
-          if (typeof input.published !== "boolean") return error(res, 400, "invalid_input", "published must be a boolean");
           db.prepare("UPDATE channels SET published=?, updated_at=? WHERE id=?").run(input.published ? 1 : 0, now(), row.id);
           audit(admin.id, input.published ? "channel.publish" : "channel.unpublish", "channel", row.id);
         }
         return json(res, 200, { ...channel(db.prepare("SELECT * FROM channels WHERE id=?").get(row.id), admin.id), subscribers: subscriptionCount(db, row.id) });
       }
-      if (method === "POST" && path === "/admin/api/channels") { const input = await body(req); if (!input.userId || !input.name || !input.prompt) return error(res, 400, "invalid_input", "userId, name and prompt are required"); const owner = db.prepare("SELECT id FROM users WHERE id=?").get(input.userId); if (!owner) return error(res, 404, "not_found", "User not found"); const connectorProblem = requireUsableConnectors(input.connectorIds ?? []); if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message); const id = createChannel(db, input.userId, input); audit(admin.id, "channel.create", "channel", id, input); return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(id))); }
+      if (method === "POST" && path === "/admin/api/channels") { const input = await body(req); if (!input.userId || !input.name || !input.prompt) return error(res, 400, "invalid_input", "userId, name and prompt are required"); const owner = db.prepare("SELECT id FROM users WHERE id=?").get(input.userId); if (!owner) return error(res, 404, "not_found", "User not found"); const connectorProblem = (oldConnectorInput(input)||collectorProblem(input.collectorSkillIds??[],input.enabled!==false)); if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message); const id = createChannel(db, input.userId, input); audit(admin.id, "channel.create", "channel", id, input); return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(id))); }
       if (method === "POST" && path === "/admin/api/users") {
         const input = await body(req);
         const name = (input.name || "").trim();
         const password = input.password || "";
         if (!name || password.length < PASSWORD_MIN_LENGTH) return error(res, 400, "invalid_input", `name and a ${PASSWORD_MIN_LENGTH}+ character password are required`);
         if (db.prepare("SELECT 1 FROM users WHERE name=?").get(name)) return error(res, 409, "conflict", "username already exists");
-        const created = createUser(db, { name, password });
+        const created = createUser(db, { name, password, tier: DEFAULT_TIER });
         audit(admin.id, "user.create", "user", created.id);
         return json(res, 201, { id: created.id, name: created.name, note: "手机端用同一账号密码登录 /api/v1/login 换取会话凭证" });
       }
-      if (method === "GET" && path === "/admin/api/connectors") return json(res, 200, pageFrom(req, listRows("SELECT * FROM connectors ORDER BY created_at DESC").map(connector)));
-      // 连接器由代码声明，管理 API 不提供新建或删除；只允许启用/禁用。
-      if (method === "POST" && path === "/admin/api/connectors") return error(res, 405, "method_not_allowed", "Connectors are declared in code; use PATCH /admin/api/connectors/:id to enable or disable");
-      const connectorApi = path.match(/^\/admin\/api\/connectors\/([^/]+)$/);
-      if (connectorApi && method === "PATCH") {
-        const input = await body(req);
-        const row = db.prepare("SELECT * FROM connectors WHERE id=?").get(connectorApi[1]);
-        if (!row) return error(res, 404, "not_found", "Connector not found");
-        if (row.removed) return error(res, 409, "connector_removed", "This connector is no longer declared in code; change the code and restart");
-        if (typeof input.enabled !== "boolean") return error(res, 400, "invalid_input", "enabled must be a boolean");
-        // 停用前的连带破坏检查：列出会因此失去最后一个可用来源的频道（ADR 0018）。
-        if (!input.enabled) {
-          const broken = channelsLosingLastConnector(row.id);
-          if (broken.length) {
-            return error(res, 409, "connector_in_use",
-              `Cannot disable this connector: ${broken.join(", ")} would be left without any usable connector. Add another source to those channels first.`);
-          }
-        }
-        db.prepare("UPDATE connectors SET enabled=? WHERE id=?").run(input.enabled ? 1 : 0, row.id);
-        audit(admin.id, input.enabled ? "connector.enable" : "connector.disable", "connector", row.id);
-        return json(res, 200, connector(db.prepare("SELECT * FROM connectors WHERE id=?").get(row.id)));
-      }
-      if (connectorApi && method === "DELETE") return error(res, 405, "method_not_allowed", "Connectors are declared in code and cannot be deleted from the admin API");
+      if(method==="GET"&&path==="/admin/api/collector-skills")return json(res,200,pageFrom(req,listCollectorSkills(db,{includeUnavailable:true})));
+      if(method==="GET"&&path==="/admin/api/connectors")return json(res,200,pageFrom(req,[]));
+      if(path.startsWith("/admin/api/connectors"))return error(res,410,"collectors_removed","内置连接器已下线，请使用采集 Skill");
       // 预设已下线：订阅是关系而不是频道类型。公开状态用 PATCH /admin/api/channels/:id 的 published 字段。
       if (path === "/admin/api/presets") return error(res, 404, "presets_removed", "预设已移除；请用频道列表的 published 字段管理公开状态");
       if (method === "GET" && path === "/admin/api/providers") return json(res, 200, pageFrom(req, listRows("SELECT * FROM model_providers ORDER BY created_at DESC").map(safeProvider)));
@@ -1156,7 +1041,7 @@ async function route(req, res) {
     } catch (e) {
       // 与 /api/v1/* 一致：请求体无法解析是客户端错误。
       if (e instanceof InvalidBodyError) return error(res, 400, "invalid_input", e.message);
-      return error(res, 500, "internal_error", e.message);
+      return error(res,e.status||500,e.code||"internal_error",e.message);
     }
   }
 
@@ -1381,7 +1266,7 @@ async function route(req, res) {
         if (quota) return error(res, 403, quota.code, quota.message);
 
         // 频道必须至少挂一个可用连接器（ADR 0018）；先判 id 合法性再判数量。
-        const connectorProblem = requireUsableConnectors(input.connectorIds ?? []);
+        const connectorProblem = (oldConnectorInput(input)||collectorProblem(input.collectorSkillIds??[],input.enabled!==false));
         if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
         const schedule = validateSchedule(input.schedule);
         if (schedule === null) return error(res, 400, "invalid_input", "schedule must be { day: [\"HH:MM\", ...] } with day in mon..sun");
@@ -1391,7 +1276,7 @@ async function route(req, res) {
           prompt,
           tone: typeof input.tone === "string" ? input.tone : "",
           schedule,
-          connectorIds: input.connectorIds,
+          collectorSkillIds: input.collectorSkillIds,
           enabled: input.enabled !== false,
           kind: "channel",
         });
@@ -1495,10 +1380,8 @@ async function route(req, res) {
       }
 
       // 连接器枚举：只暴露 id/name/kind。绝不返回 config——里面可能含 headers 等凭证。
-      if (method === "GET" && path === "/api/v1/connectors") {
-        const rows = listRows("SELECT id, name, kind FROM connectors WHERE enabled = 1 AND removed = 0 ORDER BY name");
-        return json(res, 200, { items: rows, nextCursor: null });
-      }
+      if(method==="GET"&&path==="/api/v1/collector-skills")return json(res,200,pageFrom(req,listCollectorSkills(db)));
+      if(method==="GET"&&path==="/api/v1/connectors")return json(res,200,pageFrom(req,[]));
 
       // 预设接口已下线：订阅是关系而不是类型，用 /channels/:id/subscribe 与 /channels/:id/fork。
       if (method === "GET" && path === "/api/v1/presets") {
@@ -1542,6 +1425,7 @@ async function route(req, res) {
       const forkMatch = path.match(/^\/api\/v1\/channels\/([^/]+)\/fork$/);
       if (method === "POST" && forkMatch) {
         const input = await body(req);
+        const migration=oldConnectorInput(input);if(migration)return error(res,400,migration.code,migration.message);
         try {
           const newId = forkChannel(db, user.id, forkMatch[1], {
             name: typeof input.name === "string" && input.name.trim() ? input.name.trim() : undefined,
@@ -1549,7 +1433,7 @@ async function route(req, res) {
           audit(user.id, "channel.fork", "channel", newId, { sourceChannelId: forkMatch[1] });
           return json(res, 201, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(newId), user.id));
         } catch (e) {
-          const status = e.code === "not_found" ? 404 : 403;
+          const status = e.status || (e.code === "not_found" ? 404 : 403);
           return error(res, status, e.code || "invalid_request", e.message);
         }
       }
@@ -1575,11 +1459,15 @@ async function route(req, res) {
     const schedule = validateSchedule(input.schedule);
     if (schedule === null) return error(res, 400, "invalid_input", "schedule must be { day: [\"HH:MM\", ...] } with day in mon..sun and time in 00:00-23:59");
     sets.push("schedule_json=?"); args.push(JSON.stringify(schedule));
-  } if (input.connectorIds !== undefined) {
-    // 整体替换语义：更新后仍必须至少有一个可用连接器（ADR 0018）。
-    const connectorProblem = requireUsableConnectors(input.connectorIds);
-    if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
-    sets.push("connector_ids_json=?"); args.push(JSON.stringify(input.connectorIds));
+  }
+  const sourceProblem=oldConnectorInput(input);
+  if(sourceProblem)return error(res,400,sourceProblem.code,sourceProblem.message);
+  if(input.enabled!==undefined&&typeof input.enabled!=='boolean')return error(res,400,'invalid_input','enabled 必须是布尔值');
+  if(input.collectorSkillIds!==undefined||input.enabled===true){
+    const ids=input.collectorSkillIds??parseJson(row.collector_skill_ids_json,[]);
+    const issue=collectorProblem(ids,input.enabled??Boolean(row.enabled));
+    if(issue)return error(res,400,issue.code,issue.message);
+    if(input.collectorSkillIds!==undefined){sets.push("collector_skill_ids_json=?","collection_paused_reason=?");args.push(JSON.stringify([...new Set(ids)]),ids.length?null:'collector_skill_required');}
   } if (sets.length) { sets.push("updated_at=?"); args.push(now(), cm[1]); db.prepare(`UPDATE channels SET ${sets.join(",")} WHERE id=?`).run(...args); audit(user.id, "channel.update", "channel", cm[1], input); } return json(res, 200, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(cm[1]), user.id)); }
       // 订阅者与创建者读同一份日报：可见性按频道关系判断，不按 user_id。
       const briefs = path.match(/^\/api\/v1\/channels\/([^/]+)\/briefs$/);
@@ -1628,9 +1516,10 @@ async function route(req, res) {
       if (method === "POST" && path === "/api/v1/follows") {
         const input = await body(req);
 
-        // 显式传了 connectorIds 就先校验：既是「可用」也是「至少一个」（ADR 0018）。
-        if (input.connectorIds !== undefined) {
-          const connectorProblem = requireUsableConnectors(input.connectorIds);
+        const legacyProblem=oldConnectorInput(input);if(legacyProblem)return error(res,400,legacyProblem.code,legacyProblem.message);
+        // 显式传了 collectorSkillIds 就先校验：既是「可用」也是「至少一个」（ADR 0018）。
+        if (input.collectorSkillIds !== undefined) {
+          const connectorProblem = collectorProblem(input.collectorSkillIds);
           if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
         }
 
@@ -1638,11 +1527,11 @@ async function route(req, res) {
           const source = liveBrief(db, input.sourceBriefId, user.id);
           if (!source) return error(res, 404, "not_found", "Source brief not found");
           // 从日报派生会继承父频道的连接器；父频道若没有可用来源（历史遗留），派生同样不成立。
-          const inherited = db.prepare("SELECT connector_ids_json FROM channels WHERE id=?").get(source.channel_id);
-          if (input.connectorIds === undefined) {
+          const inherited = db.prepare("SELECT collector_skill_ids_json FROM channels WHERE id=?").get(source.channel_id);
+          if (input.collectorSkillIds === undefined) {
             let inheritedIds = [];
-            try { inheritedIds = JSON.parse(inherited?.connector_ids_json || "[]"); } catch { inheritedIds = []; }
-            const connectorProblem = requireUsableConnectors(inheritedIds);
+            try { inheritedIds = JSON.parse(inherited?.collector_skill_ids_json || "[]"); } catch { inheritedIds = []; }
+            const connectorProblem = collectorProblem(inheritedIds);
             if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
           }
           const id = createFollowFromBrief(db, user.id, input.sourceBriefId, input);
@@ -1651,7 +1540,7 @@ async function route(req, res) {
         }
         if (!input.prompt) return error(res, 400, "invalid_input", "prompt is required");
         // 手动新建的跟踪同样要选来源，否则它永远产不出东西。
-        const connectorProblem = requireUsableConnectors(input.connectorIds ?? []);
+        const connectorProblem = (oldConnectorInput(input)||collectorProblem(input.collectorSkillIds??[],input.enabled!==false));
         if (connectorProblem) return error(res, 400, connectorProblem.code, connectorProblem.message);
         const id = createChannel(db, user.id, { ...input, name: input.name || "Follow", kind: "follow" });
         audit(user.id, "follow.create", "channel", id);
@@ -1676,6 +1565,7 @@ async function route(req, res) {
       if (method === "POST" && regenerate) {
         const source = liveBrief(db, regenerate[1], user.id);
         if (!source) return error(res, 404, "not_found", "Brief not found");
+        validateCollectorSkillIds(db,parseJson(db.prepare("SELECT collector_skill_ids_json FROM channels WHERE id=?").get(source.channel_id)?.collector_skill_ids_json,[]));
         const runId = createRun(db, source.channel_id, "regenerate");
         await runEngine.drain(1);
         return json(res, 202, { sourceBriefId: regenerate[1], runId, state: "queued" });
@@ -1719,6 +1609,6 @@ async function route(req, res) {
 createServer((req, res) => route(req, res).catch(e => {
   // 请求体无法解析属于客户端错误，不能兜成 500。
   if (e instanceof InvalidBodyError) return error(res, 400, "invalid_input", e.message);
-  return error(res, 500, "internal_error", e.message);
+  return error(res,e.status||500,e.code||"internal_error",e.message);
 }))
   .listen(port, () => console.log(JSON.stringify({ service: "reach-news", port })));

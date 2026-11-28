@@ -1,13 +1,13 @@
 import MarkdownIt from "markdown-it";
 import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtTime, shortId, initials, dataTable, modal, modalButton } from "./layout.mjs";
-import { CONNECTOR_KINDS, connectorChannels, connectorCredentials } from "../connector-catalog.mjs";
+import { listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, collectorCredentialDisplay } from "../collector-skills.mjs";
 import { listInvites, inviteStats } from "../invites.mjs";
 import { CHANNEL_KINDS, CHANNEL_KIND_LABEL } from "../domain.mjs";
 import { loadTraces, traceById } from "../trace.mjs";
 import { getAllAgentPrompts, AGENT_ROLES } from "../agent-config.mjs";
 import { listSkills, normalizeAgents } from "../skills.mjs";
 
-const connectorCatalog = () => CONNECTOR_KINDS;
+
 
 /** 当前配置的时区，供界面显示。 */
 function currentTimeZone(ctx) {
@@ -22,7 +22,7 @@ export function buildContext(db, extras = {}) {
     briefs: get("SELECT count(*) c FROM briefs WHERE deleted_at IS NULL").c,
     subscriptions: get("SELECT count(*) c FROM channel_subscriptions").c,
     runs: get("SELECT count(*) c FROM runs").c,
-    connectors: get("SELECT count(*) c FROM connectors").c,
+    skills: get("SELECT count(*) c FROM skills").c,
     providers: get("SELECT count(*) c FROM model_providers").c,
     users: get("SELECT count(*) c FROM users").c,
     pending: get("SELECT count(*) c FROM pending_changes WHERE status='pending'").c,
@@ -51,28 +51,27 @@ export function overviewPage(ctx) {
   const recentRuns = all(`SELECT r.*, c.name AS channel_name FROM runs r JOIN channels c ON c.id=r.channel_id ORDER BY r.created_at DESC LIMIT 6`);
   const recentBriefs = all(`SELECT b.*, c.name AS channel_name FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.deleted_at IS NULL ORDER BY b.created_at DESC LIMIT 5`);
 
+  // Compare equal rolling windows; never invent a percentage when the base is zero.
+  const end=new Date(),start=new Date(end.getTime()-86400000),previousStart=new Date(end.getTime()-172800000);
+  const metric=(table,where='1=1')=>{
+    const count=(from,to)=>get(`SELECT count(*) c FROM ${table} WHERE ${where} AND created_at>=? AND created_at<?`,from,to).c;
+    const current=count(start.toISOString(),end.toISOString()),previous=count(previousStart.toISOString(),start.toISOString());
+    const rate=previous===0?(current===0?'0%':'不可计算（前期为0）'):`${current>=previous?'+':''}${(((current-previous)/previous)*100).toFixed(1)}%`;
+    return {current,previous,rate,tone:current>previous?'up':current<previous?'down':'neutral'};
+  };
+  const metrics=[
+    ['已发布日报 · 24h',metric('briefs','deleted_at IS NULL')],
+    ['运行次数 · 24h',metric('runs')],
+    ['新建频道 · 24h',metric('channels','deleted_at IS NULL')],
+    ['新增配置建议 · 24h',metric('pending_changes')],
+  ];
   const body = `
     <div class="metrics">
-      <div class="metric">
-        <div class="k">已发布日报<span class="chip neutral">累计</span></div>
-        <div class="v">${published}</div>
-        <div class="d">全部频道累计</div>
-      </div>
-      <div class="metric">
-        <div class="k">运行次数<span class="chip ${failed ? "down" : "up"}">${failed ? `${failed} 异常` : "全部正常"}</span></div>
-        <div class="v">${runs}</div>
-        <div class="d">其中 ${failed} 次失败或 Missed</div>
-      </div>
-      <div class="metric">
-        <div class="k">启用频道<span class="chip up">运行中</span></div>
-        <div class="v">${activeChannels}</div>
-        <div class="d">共 ${ctx.counts.channels} 个频道</div>
-      </div>
-      <div class="metric">
-        <div class="k">待确认变更<span class="chip ${ctx.counts.pending ? "flat" : "neutral"}">${ctx.counts.pending ? "待处理" : "无"}</span></div>
-        <div class="v">${ctx.counts.pending}</div>
-        <div class="d">来自对话的配置修改</div>
-      </div>
+      ${metrics.map(([label,m])=>`<div class="metric">
+        <div class="k">${esc(label)}</div>
+        <div class="v">${m.current}</div>
+        <div class="d"><span class="chip ${m.tone}" data-kpi-rate title="当前24小时 ${m.current}，前24小时 ${m.previous}，比较相邻等长窗口">${esc(m.rate)} · 较前24h</span></div>
+      </div>`).join('')}
     </div>
 
     <section class="card" style="margin-bottom:16px">
@@ -118,7 +117,7 @@ export function overviewPage(ctx) {
           </div>
           <div class="quick-links">
             <a class="btn sm" href="/admin/channels">管理频道</a>
-            <a class="btn sm" href="/admin/connectors">配置连接器</a>
+            <a class="btn sm" href="/admin/skills">配置采集 Skill</a>
             <a class="btn sm" href="/admin/providers">查看模型</a>
             <a class="btn sm" href="/admin/audit">审计日志</a>
           </div>
@@ -146,9 +145,9 @@ export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} 
     FROM channels c WHERE c.deleted_at IS NULL ${publishedFilter ? "AND c.published=?" : ""} ORDER BY c.created_at DESC`,
     ...(publishedFilter ? [publishedFilter === "published" ? 1 : 0] : []));
   const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
-  // 只列出「可用」连接器（未移除且已启用）：下拉里出现一个选了就会被拒的选项，
+  // 只列出「可用」采集 Skill（未移除且已启用）：下拉里出现一个选了就会被拒的选项，
   // 等于把服务端校验错误变成用户看不见的陷阱。
-  const connectors = ctx.all("SELECT id,name,kind FROM connectors WHERE removed=0 AND enabled=1 ORDER BY name");
+  const connectors = listCollectorSkills(ctx.db).map(s=>({...s,kind:"Skill"}));
   // 失效引用要能报出名字（而不是一串 UUID）：这里连带已停用/已移除的也查出来只作显示用。
   const knownConnectorNames = Object.fromEntries(ctx.all("SELECT id,name FROM connectors").map(row => [row.id, row.name]));
 
@@ -195,7 +194,7 @@ export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} 
     active: "channels",
     title: "频道",
     eyebrow: "数据",
-    description: "频道是一段提示词、一个口吻、一张时间表和一组连接器。",
+    description: "频道是一段提示词、一个口吻、一张时间表和一组采集 Skill。",
     actions: users.length ? modalButton({ id: "modal-channel-new", label: "新建频道" }) : "",
     reopen: ctx.reopen || null,
     body,
@@ -213,13 +212,13 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
   const isNew = !channel;
   // 草稿优先：提交失败后回填用户刚填的内容。
   const schedule = draft?.schedule ?? (isNew ? {} : JSON.parse(channel.schedule_json || "{}"));
-  // 只保留「界面上真的能看见」的连接器。
+  // 只保留「界面上真的能看见」的采集 Skill。
   //
-  // 频道可能还挂着已被停用或已从代码移除的连接器：它们不在可选项里，画不出胶囊，
+  // 频道可能还挂着已被停用或已从代码移除的采集 Skill：它们不在可选项里，画不出胶囊，
   // 但若照原样塞进隐藏字段，就会变成一个用户既看不见、又删不掉、还会让保存失败的幽灵。
   // 编辑器提交的内容必须与用户所见一致，所以这里先剔除。
   const selectableIds = new Set(connectors.map(c => c.id));
-  const rawSelected = draft?.connectorIds ?? (isNew ? [] : JSON.parse(channel.connector_ids_json || "[]"));
+  const rawSelected = draft?.collectorSkillIds ?? (isNew ? [] : JSON.parse(channel.collector_skill_ids_json || "[]"));
   const staleSelected = rawSelected.filter(cid => !selectableIds.has(cid));
   // 提示里优先用名字，拿不到名字（实例已从代码删除）时只报数量，不把内部 UUID 摆给用户看。
   const staleNames = staleSelected
@@ -269,29 +268,29 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
           <span class="hint">公开频道由服务端按上面的时间表统一产出一期日报，所有订阅者读同一份。</span>
         </div>
         <div class="field">
-          <label for="${esc(id)}-connectors">连接器</label>
+          <label for="${esc(id)}-connectors">采集 Skill</label>
           <div class="connector-picker" data-connector-picker>
             <div class="chosen-tags" data-chosen>
               ${selected.size
                 ? connectors.filter(c => selected.has(c.id)).map(c => connectorChip(c)).join("")
-                : `<span class="meta" data-empty>未选择连接器</span>`}
+                : `<span class="meta" data-empty>未选择采集 Skill</span>`}
             </div>
             <div class="picker-row">
-              <button type="button" class="btn sm" data-connector-toggle aria-expanded="false" aria-controls="${esc(id)}-connector-menu">+ 添加连接器</button>
+              <button type="button" class="btn sm" data-connector-toggle aria-expanded="false" aria-controls="${esc(id)}-connector-menu">+ 添加采集 Skill</button>
               <div class="picker-menu" id="${esc(id)}-connector-menu" data-connector-menu hidden>
                 ${connectors.map(c => `<button type="button" class="picker-item${selected.has(c.id) ? " is-picked" : ""}" data-connector-pick="${esc(c.id)}" data-name="${esc(c.name)}" data-kind="${esc(c.kind)}"${selected.has(c.id) ? " disabled" : ""}>
                   <span class="truncate">${esc(c.name)}</span><span class="pill">${esc(c.kind)}</span>
-                </button>`).join("") || `<div class="picker-empty">没有可用连接器</div>`}
+                </button>`).join("") || `<div class="picker-empty">没有可用采集 Skill</div>`}
               </div>
             </div>
             <div class="connector-hidden" data-connector-hidden>
-              ${[...selected].map(cid => `<input type="hidden" name="connectorIds" value="${esc(cid)}">`).join("")}
+              ${[...selected].map(cid => `<input type="hidden" name="collectorSkillIds" value="${esc(cid)}">`).join("")}
             </div>
           </div>
           ${staleSelected.length
-            ? `<div class="note warn">这个频道还引用着 ${staleSelected.length} 个已停用或已移除的连接器${staleNames.length ? `（${esc(staleNames.join("、"))}）` : ""}。保存后这些引用会被移除——请从下拉里重新选择一个可用来源。</div>`
+            ? `<div class="note warn">这个频道还引用着 ${staleSelected.length} 个已停用或已移除的采集 Skill${staleNames.length ? `（${esc(staleNames.join("、"))}）` : ""}。它们当前不可用；请重新选择已批准的 Skill。旧连接器历史引用不会删除。</div>`
             : ""}
-          <span class="hint">点「添加连接器」从下拉里挑选；点胶囊上的 × 移除。</span>
+          <span class="hint">点「添加采集 Skill」从下拉里挑选；点胶囊上的 × 移除。</span>
         </div>
         <div class="field">
           <label>采集时间（${esc(timeZone)}）</label>
@@ -310,8 +309,8 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
           </div>
           <span class="hint">一次添加一条提醒：选好时间、点上要重复的星期（可多选），再点添加。留空表示不采集。</span>
         </div>
-        ${isNew ? "" : `<div class="field"><label for="${esc(id)}-enabled">启用</label>
-          <select class="inp" id="${esc(id)}-enabled" name="enabled"><option value="1"${channel.enabled ? " selected" : ""}>启用</option><option value="0"${channel.enabled ? "" : " selected"}>停用</option></select></div>`}
+        ${`<div class="field"><label for="${esc(id)}-enabled">启用</label>
+          <select class="inp" id="${esc(id)}-enabled" name="enabled"><option value="1"${(isNew ? selected.size>0 : channel.enabled) ? " selected" : ""}>启用</option><option value="0"${(isNew ? selected.size>0 : channel.enabled) ? "" : " selected"}>停用</option></select></div>`}
       </div>
       <div class="modal-foot">
         <button type="button" class="btn" data-modal-close>取消</button>
@@ -367,7 +366,7 @@ function reminderRow(reminder, index) {
   </div>`;
 }
 
-/** 已选连接器胶囊。 */
+/** 已选采集 Skill胶囊。 */
 function connectorChip(connector) {
   return `<span class="connector-tag" data-connector-chip="${esc(connector.id)}">${esc(connector.name)}<span class="pill">${esc(connector.kind)}</span><button type="button" class="tag-remove" data-remove-connector="${esc(connector.id)}" aria-label="移除 ${esc(connector.name)}">×</button></span>`;
 }
@@ -446,16 +445,16 @@ export function subscribersModal(ctx, c) {
 }
 
 export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = null } = {}) {
-  const allConnectors = ctx.all("SELECT * FROM connectors ORDER BY name");
-  const enabledIds = new Set(JSON.parse(channel.connector_ids_json || "[]"));
+  const allConnectors = listCollectorSkills(ctx.db,{includeUnavailable:true}).map(s=>({...s,kind:"Skill"}));
+  const enabledIds = new Set(JSON.parse(channel.collector_skill_ids_json || "[]"));
   const runs = ctx.all(`SELECT * FROM runs WHERE channel_id=? ORDER BY created_at DESC LIMIT 10`, channel.id);
   const briefs = ctx.all(`SELECT * FROM briefs WHERE channel_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 10`, channel.id);
   const schedule = JSON.parse(channel.schedule_json || "{}");
   const dayNames = [["mon", "周一"], ["tue", "周二"], ["wed", "周三"], ["thu", "周四"], ["fri", "周五"], ["sat", "周六"], ["sun", "周日"]];
   const busy = runs.some(r => ["queued", "collecting", "writing"].includes(r.state));
   const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
-  // 与列表页同一口径：已停用的连接器不能出现在编辑器里，否则选择一个已停用的来源会保存失败。
-  const selectable = allConnectors.filter(row => !row.removed && row.enabled);
+  // 与列表页同一口径：已停用的采集 Skill不能出现在编辑器里，否则选择一个已停用的来源会保存失败。
+  const selectable = allConnectors.filter(row => row.available);
   const knownConnectorNames = Object.fromEntries(allConnectors.map(row => [row.id, row.name]));
 
   const scheduleText = dayNames
@@ -517,18 +516,20 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
               <dt>状态</dt><dd>${enabledBadge(channel.enabled)}</dd>
               <dt>时间表</dt><dd>${esc(scheduleText)}</dd>
               <dt>时区</dt><dd>${esc(ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai")}</dd>
-              <dt>连接器</dt><dd>${[...enabledIds].length ? [...enabledIds].map(id => {
+              <dt>采集 Skill</dt><dd>${[...enabledIds].length ? [...enabledIds].map(id => {
                   const row = allConnectors.find(c => c.id === id);
                   if (!row) return `<span class="pill">${esc(id.slice(0, 8))}（未知）</span>`;
-                  return row.removed
-                    ? `<span class="badge warn">${esc(row.name)} · 已从代码移除</span>`
+                  return !row.available
+                    ? `<span class="badge warn">${esc(row.name)} · ${esc(row.message||'不可用')}</span>`
                     : `<span class="pill">${esc(row.name)}</span>`;
                 }).join(" ") : "未启用"}</dd>
+              ${JSON.parse(channel.connector_ids_json||'[]').length?`<dt>历史来源（只读）</dt><dd>${JSON.parse(channel.connector_ids_json||'[]').map(id=>esc(ctx.get('SELECT name FROM connectors WHERE id=?',id)?.name||'历史来源')).join('、')} · 已退出执行</dd>`:''}
               <dt>创建</dt><dd>${fmtTime(channel.created_at)}</dd>
             </dl>
             <div class="form-actions" style="margin-top:16px;justify-content:flex-start">
               <form method="post" action="/admin/channels/${esc(channel.id)}/run"><button class="btn accent sm" ${busy ? "disabled" : ""}>立即运行一期</button></form>
             </div>
+            ${channel.collection_paused_reason ? `<div class="note warn" style="margin-top:12px">采集已暂停：${esc(channel.collection_paused_reason)}。请绑定已批准的采集 Skill 后手动启用。历史来源和日报保留。</div>`:""}
             ${busy ? `<div class="note" style="margin-top:12px">运行进行中，频道暂时不可编辑。</div>` : ""}
           </div>
         </section>
@@ -822,7 +823,7 @@ export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = nu
     ${secretMissing ? `<section class="card" style="margin-bottom:16px;border-color:#fecaca">
       <div class="card-head" style="background:var(--negative-soft);border-color:#fecaca"><h2>加密密钥未配置</h2></div>
       <div class="card-pad">
-        <div class="note">服务没有 <code>REACH_CREDENTIAL_KEY</code>，因此下面两张卡片的密码与 secret <b>无论填什么都会保存失败</b>；连接器凭据同理。</div>
+        <div class="note">服务没有 <code>REACH_CREDENTIAL_KEY</code>，因此下面两张卡片的密码与 secret <b>无论填什么都会保存失败</b>；采集 Skill凭据同理。</div>
         <div class="note" style="margin-top:10px">在 <code>/etc/reach-news/env</code> 里加一行，然后重启服务：<br><code class="mono">REACH_CREDENTIAL_KEY=$(openssl rand -hex 32)</code></div>
       </div>
     </section>` : ""}
@@ -966,7 +967,7 @@ export function agentsPage(ctx, { ok = "", bad = "" } = {}) {
           <div class="field">
             <label for="ap-${esc(item.role)}">提示词（当前生效）</label>
             <textarea class="inp mono-prompt" id="ap-${esc(item.role)}" name="prompt" rows="12" spellcheck="false">${esc(item.prompt)}</textarea>
-            <span class="hint">占位符：<code>{{channel}}</code> 频道名、<code>{{prompt}}</code> 频道方向、<code>{{tone}}</code> 口吻、<code>{{connector}}</code> 连接器（仅采集 agent）。</span>
+            <span class="hint">占位符：<code>{{channel}}</code> 频道名、<code>{{prompt}}</code> 频道方向、<code>{{tone}}</code> 口吻、<code>{{skill}}</code> 采集 Skill（仅采集 agent）。</span>
           </div>
           <div class="form-actions" style="justify-content:flex-start;gap:8px">
             <button class="btn primary">保存</button>
@@ -997,7 +998,23 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
   const rows = listSkills(ctx.db);
   const agentLabel = { channel: "主", collector: "采集", writer: "写作" };
 
-  const detailFiles = detail ? ctx.all("SELECT path, size FROM skill_files WHERE skill_id=? ORDER BY path", detail.id) : [];
+  const detailFiles = detail ? ctx.all("SELECT path, size, content FROM skill_files WHERE skill_id=? ORDER BY path", detail.id) : [];
+  const permission=detail?collectorPermission(ctx.db,detail.id):null;
+  const pkg=detail?collectorPackage(ctx.db,detail.id):null;
+  const approvalPanel=detail?.agents.includes("collector")?`<section class="card" style="margin-bottom:16px">
+    <div class="card-head"><h2>采集执行许可</h2><span class="badge ${permission.approved?"ok":"warn"}">${permission.approved?"本版本已批准":"需审查批准"}</span></div>
+    <div class="card-pad">
+      <div class="note">每个选中的 Skill 对应独立子采集 Agent。脚本可联网，只能在本任务目录工作。请审查整个包及辅助模块，更新包会撤销许可；不会自动恢复频道。</div>
+      <form method="post" action="/admin/skills/${esc(detail.id)}/approve" class="form" style="margin-top:16px">
+        <input type="hidden" name="version" value="${esc(pkg.version)}">
+        <div class="field"><label>内容版本</label><div class="mono" style="overflow-wrap:anywhere">${esc(pkg.version)}</div></div>
+        <div class="field"><label>允许执行的入口脚本</label>${pkg.files.filter(f=>/^scripts\/.+\.(py|mjs|js)$/.test(f.path)).map(f=>`<label><input type="checkbox" name="scripts" value="${esc(f.path)}"${permission.approved&&permission.scripts.includes(f.path)?" checked":""}> ${esc(f.path)}</label>`).join("")||`<span class="meta">无 Python/Node 入口脚本，不能批准采集执行。</span>`}</div>
+        <div class="field"><label>允许注入的凭据键（空格或逗号分隔）</label><input class="inp" name="keys" value="${esc(permission.keys.join(", "))}" placeholder="API_TOKEN COOKIE"><span class="hint">仅声明许可键，密钥在下方单独填写；不继承服务器环境。</span></div>
+        <button class="btn primary">批准当前版本与所选脚本</button>
+      </form>
+      <form method="post" action="/admin/skills/${esc(detail.id)}/revoke" style="margin-top:12px"><button class="btn danger">撤销执行许可并暂停相关频道</button></form>
+      ${permission.approved?collectorCredentialDisplay(ctx.db,detail.id,{secret:process.env.REACH_CREDENTIAL_KEY}).map(key=>`<form method="post" action="/admin/skills/${esc(detail.id)}/credentials" class="form" style="margin-top:16px"><input type="hidden" name="key" value="${esc(key.key)}"><div class="field"><label>${esc(key.key)} ${key.configured?`<span class="meta">已配置 ${esc(key.mask)}</span>`:"（未配置）"}</label><input class="inp" name="value" type="password" autocomplete="new-password" placeholder="填写密钥"></div><div class="form-actions"><button class="btn">保存凭据</button><button class="btn danger" name="clear" value="1">清除</button></div></form>`).join(""):""}
+    </div></section>`:"";
   const detailPanel = detail ? `<section class="card">
       <div class="card-head">
         <h2>${esc(detail.name)}</h2>
@@ -1029,7 +1046,7 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
         </div>
         ${detailFiles.length
           ? `<div class="field" style="margin-top:16px"><label>附属文件 ${detailFiles.length} 个</label>
-              <div class="rows">${detailFiles.map(file => `<div class="row"><div class="t"><b class="mono truncate">${esc(file.path)}</b></div><span class="meta">${file.size} B</span></div>`).join("")}</div></div>`
+              <div class="rows">${detailFiles.map(file => `<details><summary class="row"><span class="t"><b class="mono truncate">${esc(file.path)}</b></span><span class="meta">${file.size} B · 查看内容</span></summary><pre class="skill-readonly">${esc(file.content)}</pre></details>`).join("")}</div></div>`
           : `<div class="meta" style="margin-top:16px">这个技能没有附属文件。</div>`}
         <div class="note" style="margin-top:16px">技能内容只能通过上传同名 zip 更新；页面不提供在线编辑。</div>
       </div>
@@ -1066,6 +1083,7 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
   const body = `
     ${flashes(ok, bad)}
     ${detailPanel}
+    ${approvalPanel}
     ${needsAttention ? `<div class="note" style="margin-bottom:12px">
       有 ${rows.filter(r => !r.agents.length || !r.enabled).length} 个技能还没有生效：
       点技能名进入详情，指定生效到哪个 agent 并启用后，它才会进入对应 agent 的上下文。
@@ -1117,7 +1135,7 @@ function uploadSkillModal() {
             包内顶层是技能目录，目录下有 <code>SKILL.md</code>，可带 <code>references/</code>、<code>assets/</code>、
             <code>scripts/</code> 等附属文件。一个包可以含多个技能。
             <br>安全限制：拒绝路径穿越、绝对路径与符号链接；解压后总大小 ≤ 10 MB、单文件 ≤ 2 MB、文件数 ≤ 200。
-            附属文件只支持文本类型；<code>scripts/</code> 里的脚本只保存、永不执行。
+            附属文件只支持文本类型；<code>scripts/</code> 里的脚本默认无执行许可，采集角色须逐个批准固定版本后才能在隔离目录运行。
             <br>同名技能会被本次上传覆盖（<code>name</code> 相同即视为同一个技能）。
           </div>
         </details>
@@ -1128,146 +1146,6 @@ function uploadSkillModal() {
       </div>
     </form>
   </dialog>`;
-}
-
-export function connectorsPage(ctx, { ok = "", bad = "", credentialKeysFor = () => [], proxy = null } = {}) {
-  const rows = ctx.all("SELECT * FROM connectors ORDER BY removed, name");
-  const removed = rows.filter(row => row.removed);
-  const active = rows.filter(row => !row.removed);
-  const catalog = connectorCatalog();
-  const channelsOf = row => connectorChannels(ctx.db, row.id);
-  const credentialStateOf = row => {
-    // 走共享解析：实例级声明（如 LWN 的订阅 key）优先于种类级声明。
-    const declared = connectorCredentials(row);
-    if (!declared.length) return null;
-    const configured = new Set(credentialKeysFor(row.id));
-    return declared.map(entry => ({ ...entry, configured: configured.has(entry.key) }));
-  };
-
-  const body = `
-    ${flashes(ok, bad)}
-    <section class="card">
-      <div class="card-head"><h2>连接器</h2><span class="meta">${active.length} 个</span></div>
-      <div class="card-body">
-        <div class="note">连接器的种类与实例由代码声明，后台只能启用或禁用。新增、删除或修改定义请改代码后重启服务。</div>
-      </div>
-      ${
-        dataTable({
-          columns: [
-            { label: "名称", cell: c => `<b class="truncate" title="${esc(c.name)}">${esc(c.name)}</b>` },
-            { label: "类型", cell: c => {
-                const kind = catalog[c.kind];
-                return `<span class="pill">${esc(kind?.label || c.kind)}</span>`;
-              } },
-            { label: "状态", cell: c => enabledBadge(c.enabled) },
-            { label: "凭据", optional: true, cell: c => {
-                const state = credentialStateOf(c);
-                if (!state) return `<span class="meta">无需凭据</span>`;
-                const chips = state.map(entry => entry.configured
-                  ? `<span class="badge ok">${esc(entry.key)} 已配置</span>`
-                  : `<span class="badge ${entry.required ? "warn" : ""}">${esc(entry.key)} ${entry.required ? "未配置（必需）" : "未配置"}</span>`);
-                return `<div class="stack-sm">${chips.join(" ")}</div>
-                  <button type="button" class="btn sm" data-modal-open="modal-credential-${esc(c.id)}">填写</button>`;
-              } },
-            { label: "定义", cls: "mono", optional: true, cell: c => {
-                const cfg = JSON.parse(c.config_json || "{}");
-                return cfg.url ? esc(cfg.url) : Object.keys(cfg).length ? "已配置（只读）" : "无配置";
-              } },
-            { label: "被引用", optional: true, cell: c => {
-                const uses = channelsOf(c);
-                return uses.length ? uses.map(ch => `<span class="pill">${esc(ch.name)}</span>`).join(" ") : `<span class="meta">未被引用</span>`;
-              } },
-            { label: "操作", cls: "nowrap", cell: c => `
-                <form method="post" action="/admin/connectors/${esc(c.id)}/toggle" style="display:inline">
-                  <button class="btn sm${c.enabled ? "" : " primary"}">${c.enabled ? "停用" : "启用"}</button>
-                </form>` },
-          ],
-          rows: active,
-          empty: emptyBlock("代码里还没有声明任何连接器", "在 src/connector-catalog.mjs 中添加实例后重启服务。"),
-        })
-      }
-    </section>
-
-    ${
-      removed.length
-        ? `<section class="card">
-            <div class="card-head"><h2>已从代码移除</h2><span class="meta">${removed.length} 个</span></div>
-            <div class="card-body"><div class="note">这些连接器已不在代码清单里，记录只为保留引用关系，不能启用。仍被频道引用的条目需要改频道或恢复代码定义。</div></div>
-            ${
-              dataTable({
-                columns: [
-                  { label: "名称", cell: c => `<b>${esc(c.name)}</b>` },
-                  { label: "类型", cell: c => `<span class="pill">${esc(c.kind)}</span>` },
-                  { label: "状态", cell: () => `<span class="badge warn">已移除</span>` },
-                  { label: "被引用", optional: true, cell: c => {
-                      const uses = channelsOf(c);
-                      return uses.length ? uses.map(ch => `<span class="pill">${esc(ch.name)}</span>`).join(" ") : `<span class="meta">未被引用，可安全清理</span>`;
-                    } },
-                ],
-                rows: removed,
-                empty: "",
-              })
-            }
-          </section>`
-        : ""
-    }
-
-    ${
-      proxy
-        ? `<section class="card">
-            <div class="card-head"><h2>出口代理</h2><span class="meta">${proxy.configured ? "已配置" : "未配置"}</span></div>
-            <div class="card-body">
-              <div class="note">采集层按 <code>HTTPS_PROXY</code> / <code>HTTP_PROXY</code> / <code>NO_PROXY</code> 决定是否经代理出网。地址加密存储，页面只显示掩码。</div>
-              <dl class="kv" style="margin-top:12px">
-                ${proxy.keys.map(key => `<dt>${esc(key)}</dt><dd class="mono">${proxy.masked?.[key] ? esc(proxy.masked[key]) : `<span class="meta">未配置</span>`}</dd>`).join("")}
-              </dl>
-            </div>
-            <div class="card-body">
-              ${proxy.keys.map(key => `<form method="post" action="/admin/connectors/proxy" class="row-form">
-                <input type="hidden" name="key" value="${esc(key)}">
-                <input class="inp mono" name="value" placeholder="${esc(key)} 地址，如 http://user:pass@proxy:8080" autocomplete="off">
-                <button class="btn sm primary">保存</button>
-                <button class="btn sm" name="clear" value="1">清除</button>
-              </form>`).join("")}
-            </div>
-          </section>`
-        : ""
-    }
-
-    ${active.filter(c => credentialStateOf(c)).map(c => modal({
-      id: `modal-credential-${c.id}`,
-      title: `${c.name} · 凭据`,
-      formAction: `/admin/connectors/${c.id}/credentials`,
-      submitLabel: "保存凭据",
-      body: `
-        <div class="note">凭据加密存储，保存后只显示掩码，不会回显原文。种类、地址与抓取参数仍由代码声明。</div>
-        ${credentialStateOf(c).map(entry => `
-          <div class="field">
-            <label for="cred-${esc(c.id)}-${esc(entry.key)}">${esc(entry.label)} <span class="pill">${esc(entry.key)}</span></label>
-            <input class="inp mono" id="cred-${esc(c.id)}-${esc(entry.key)}" name="value" type="password" autocomplete="off"
-                   placeholder="${entry.configured ? "已配置，留空则保持不变" : (entry.required ? "必需" : "可选")}">
-            <div class="hint">${esc(entry.hint || "")}</div>
-            <input type="hidden" name="key" value="${esc(entry.key)}">
-          </div>
-        `).join("")}
-      `,
-    })).join("\n")}
-
-    <section class="card">
-      <div class="card-head"><h2>可用类型</h2><span class="meta">${Object.keys(catalog).length} 种</span></div>
-      <div class="card-body">
-        <dl class="kv">
-          ${Object.entries(catalog).map(([kind, meta]) => `<dt>${esc(meta.label)}</dt><dd><span class="pill">${esc(kind)}</span> ${esc(meta.description)}</dd>`).join("")}
-        </dl>
-      </div>
-    </section>`;
-  return pageShell(ctx, {
-    active: "connectors",
-    title: "连接器",
-    eyebrow: "Infrastructure",
-    description: "连接器的种类与实例由代码声明，管理员负责启停；凭据是唯一可写的连接器字段，加密存储且只回显掩码。",
-    body,
-  });
 }
 
 /* --------------------------------------------------------------- providers */
@@ -1426,7 +1304,7 @@ export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
                     <span class="pill">${esc(i.connector_id.slice(0, 8))}</span>
                   </div>`)
                   .join("")}</div>`
-              : emptyBlock("这次运行没有采集到素材", "可能是连接器没有返回内容。")
+              : emptyBlock("这次运行没有采集到素材", "可能是采集 Skill没有返回内容。")
           }
         </section>
       </div>
@@ -1660,7 +1538,7 @@ export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
                     <h4>${target ? `<a href="${esc(target.url)}" target="_blank" rel="noreferrer">${esc(it.title || "未命名条目")}</a>` : esc(it.title || "未命名条目")}</h4>
                     <p>${esc(it.summary || "")}</p>
                   </div>`;
-                }).join("") || `<div class="sec-item"><p class="mono">这个连接器本期没有条目</p></div>`}
+                }).join("") || `<div class="sec-item"><p class="mono">这个采集 Skill本期没有条目</p></div>`}
               </div>`;
               }).join("") || emptyBlock("这一期没有结构化分节")}
             </div>

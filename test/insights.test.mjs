@@ -8,7 +8,8 @@ import { once } from "node:events";
 import { openDatabase } from "../src/db.mjs";
 import { addItem, createChannel, createRun, createUser, publishBrief, transitionRun } from "../src/domain.mjs";
 import { loginPage } from "../src/admin/layout.mjs";
-import { CONNECTOR_KINDS, CONNECTOR_INSTANCES, syncConnectors, connectorChannels } from "../src/connector-catalog.mjs";
+import {seedCollectorSkills,TEST_COLLECTORS} from "./helpers/collector-fixture.mjs";
+import {retireBuiltinCollectors} from "../src/collector-skills.mjs";
 import { createRecorder, loadTraces } from "../src/trace.mjs";
 
 function fixture() {
@@ -40,11 +41,11 @@ test("login page drops the three explanatory notices but keeps the form", () => 
 
 test("brief sections group by source connector and keep itemIds resolvable", async () => {
   const { root, db, user } = fixture();
-  syncConnectors(db);
+  seedCollectorSkills(db);
   const channelId = createChannel(db, user.id, {
     name: "安全频道",
     prompt: "p",
-    connectorIds: [CONNECTOR_INSTANCES[0].id],
+    collectorSkillIds: [TEST_COLLECTORS[0].id],
   });
   const secondConnectorId = "test-second-connector";
   db.prepare("INSERT INTO connectors(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)")
@@ -52,14 +53,14 @@ test("brief sections group by source connector and keep itemIds resolvable", asy
 
   const runId = createRun(db, channelId);
   transitionRun(db, runId, "collecting");
-  const firstItem = addItem(db, { runId, connectorId: CONNECTOR_INSTANCES[0].id, title: "安全条目", url: "https://e.test/1", content: "raw-1", root });
+  const firstItem = addItem(db, { runId, connectorId: TEST_COLLECTORS[0].id, title: "安全条目", url: "https://e.test/1", content: "raw-1", root });
   const secondItem = addItem(db, { runId, connectorId: secondConnectorId, title: "另一条", url: "https://e.test/2", content: "raw-2", root });
   transitionRun(db, runId, "writing");
 
   // 组标题按连接器当前名称渲染（清单会随代码更换，这里跟着常量走，不写死名字）。
-  const firstConnectorName = CONNECTOR_INSTANCES[0].name;
+  const firstConnectorName = TEST_COLLECTORS[0].name;
   const sections = [
-    { title: firstConnectorName, connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "安全条目", summary: "s1", itemIds: [firstItem] }] },
+    { title: firstConnectorName, connectorId: TEST_COLLECTORS[0].id, items: [{ title: "安全条目", summary: "s1", itemIds: [firstItem] }] },
     { title: "第二个源", connectorId: secondConnectorId, items: [{ title: "另一条", summary: "s2", itemIds: [secondItem] }] },
   ];
   const briefId = publishBrief(db, { runId, channelId, title: "一期", sections, memorySummary: "m" });
@@ -77,44 +78,23 @@ test("brief sections group by source connector and keep itemIds resolvable", asy
   assert.equal(ids.length, 2);
   const found = db.prepare(`SELECT count(*) c FROM items WHERE id IN (${ids.map(() => "?").join(",")})`).get(...ids).c;
   assert.equal(found, 2, "每个 itemIds 都必须指向真实素材");
-  assert.equal(stored[0].connectorId, CONNECTOR_INSTANCES[0].id);
+  assert.equal(stored[0].connectorId, TEST_COLLECTORS[0].id);
   assert.equal(stored[1].connectorId, secondConnectorId);
   db.close();
 });
 
 /* ------------------------------------------------ A5/A6 连接器只读 */
 
-test("connector catalog is declared in code and only exposes enable state", () => {
-  const { db } = fixture();
-  syncConnectors(db);
-  const declared = db.prepare("SELECT id, name, removed FROM connectors").all();
-  assert.equal(declared.length, CONNECTOR_INSTANCES.length);
-  for (const row of declared) assert.equal(row.removed, 0);
-
-  // 启用/禁用是管理员能做的唯一变更。
-  const target = declared[0];
-  db.prepare("UPDATE connectors SET enabled=0 WHERE id=?").run(target.id);
-  assert.equal(db.prepare("SELECT enabled FROM connectors WHERE id=?").get(target.id).enabled, 0);
-  assert.equal(db.prepare("SELECT name FROM connectors WHERE id=?").get(target.id).name, target.name, "启停不应改变定义");
-  db.close();
-});
-
-test("a connector removed from code is marked read-only instead of deleted", () => {
-  const { db } = fixture();
-  syncConnectors(db);
-  // 模拟一条历史上存在、但当前代码清单里没有的连接器。
-  const legacyId = "legacy-connector-from-old-code";
-  db.prepare("INSERT INTO connectors(id,name,kind,config_json,created_at) VALUES(?,?,?,?,?)")
-    .run(legacyId, "旧连接器", "rss", "{}", new Date().toISOString());
-  const channelId = createChannel(db, createUser(db, { name: "u2" }).id, { name: "引用它的频道", prompt: "p", connectorIds: [legacyId] });
-
-  syncConnectors(db);
-
-  const row = db.prepare("SELECT removed, name FROM connectors WHERE id=?").get(legacyId);
-  assert.ok(row, "记录不能被静默删除");
-  assert.equal(row.removed, 1, "应标记为已从代码移除");
-  const uses = connectorChannels(db, legacyId);
-  assert.ok(uses.some(channel => channel.id === channelId), "仍被引用的事实必须可查");
+test("builtin sources are retired without deleting their metadata",()=>{
+  const {db,user}=fixture();
+  db.prepare("INSERT INTO connectors(id,name,kind,created_at) VALUES('legacy','旧来源','rss','now')").run();
+  const ch=createChannel(db,user.id,{name:'旧频道',enabled:false});
+  db.prepare("UPDATE channels SET connector_ids_json='[\"legacy\"]',enabled=1 WHERE id=?").run(ch);
+  retireBuiltinCollectors(db);
+  const source=db.prepare("SELECT * FROM connectors WHERE id='legacy'").get();
+  assert.equal(source.removed,1);assert.equal(source.enabled,0);assert.equal(source.name,'旧来源');
+  assert.equal(db.prepare('SELECT connector_ids_json FROM channels WHERE id=?').get(ch).connector_ids_json,'["legacy"]');
+  assert.equal(db.prepare('SELECT enabled FROM channels WHERE id=?').get(ch).enabled,0);
   db.close();
 });
 
@@ -241,16 +221,16 @@ test("admin pages render traces, sub-agent drill-down and read-only connectors",
   const root = mkdtempSync(join(tmpdir(), "reach-page-"));
   const dbFile = join(root, "page.sqlite");
   const db = openDatabase(dbFile);
-  syncConnectors(db);
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "admin", token: "tok", password: "correct-horse-battery" });
-  const channelId = createChannel(db, user.id, { name: "安全频道", prompt: "p", connectorIds: [CONNECTOR_INSTANCES[0].id] });
+  const channelId = createChannel(db, user.id, { name: "安全频道", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
   const runId = createRun(db, channelId);
   transitionRun(db, runId, "collecting");
-  const itemId = addItem(db, { runId, connectorId: CONNECTOR_INSTANCES[0].id, title: "OpenSSL 溢出入侵", url: "https://e.test/1", content: "raw", root });
+  const itemId = addItem(db, { runId, connectorId: TEST_COLLECTORS[0].id, title: "OpenSSL 溢出入侵", url: "https://e.test/1", content: "raw", root });
   transitionRun(db, runId, "writing");
   const briefId = publishBrief(db, {
     runId, channelId, title: "安全一期",
-    sections: [{ title: CONNECTOR_INSTANCES[0].name, connectorId: CONNECTOR_INSTANCES[0].id, items: [{ title: "OpenSSL 溢出入侵", summary: "高危", itemIds: [itemId] }] }],
+    sections: [{ title: TEST_COLLECTORS[0].name, connectorId: TEST_COLLECTORS[0].id, items: [{ title: "OpenSSL 溢出入侵", summary: "高危", itemIds: [itemId] }] }],
   });
 
   const recorder = createRecorder(db, runId);
@@ -258,10 +238,10 @@ test("admin pages render traces, sub-agent drill-down and read-only connectors",
   const mainStep = recorder.startStep({ traceId: mainTrace, kind: "tool", title: "派发采集：HN 首页" });
   const childTrace = recorder.startTrace({ role: "collector", label: "采集子 agent · HN 首页", parentTraceId: mainTrace });
   const childStep = recorder.startStep({ traceId: childTrace, kind: "tool", title: "抓取并保存素材" });
-  recorder.recordToolCall({ stepId: childStep, traceId: childTrace, toolName: "fetch_source", args: { connectorId: CONNECTOR_INSTANCES[0].id }, resultText: "保存 1 条：OpenSSL 溢出入侵", isError: false, startedAt: new Date().toISOString(), durationMs: 987 });
+  recorder.recordToolCall({ stepId: childStep, traceId: childTrace, toolName: "fetch_source", args: { connectorId: TEST_COLLECTORS[0].id }, resultText: "保存 1 条：OpenSSL 溢出入侵", isError: false, startedAt: new Date().toISOString(), durationMs: 987 });
   recorder.finishStep(childStep, { status: "succeeded" });
   recorder.finishTrace(childTrace, { status: "succeeded" });
-  recorder.recordToolCall({ stepId: mainStep, traceId: mainTrace, toolName: "dispatch_collector", args: { connectorId: CONNECTOR_INSTANCES[0].id }, resultText: "采集到 1 条", isError: false, startedAt: new Date().toISOString(), durationMs: 1500 });
+  recorder.recordToolCall({ stepId: mainStep, traceId: mainTrace, toolName: "dispatch_collector", args: { connectorId: TEST_COLLECTORS[0].id }, resultText: "采集到 1 条", isError: false, startedAt: new Date().toISOString(), durationMs: 1500 });
   recorder.finishStep(mainStep, { status: "succeeded" });
   recorder.finishTrace(mainTrace, { status: "succeeded" });
   db.close();
@@ -302,16 +282,18 @@ test("admin pages render traces, sub-agent drill-down and read-only connectors",
     assert.ok(childHtml.includes(`/admin/runs/${runId}`), "子 agent 详情能回到主 agent");
 
     const connectorsRes = await get("/admin/connectors");
-    const connectorsHtml = await connectorsRes.text();
+    assert.equal(connectorsRes.status,303);
+    assert.match(connectorsRes.headers.get("location"),/^\/admin\/skills/);
+    const connectorsHtml = await (await get("/admin/skills")).text();
     assert.doesNotMatch(connectorsHtml, /新建连接器/, "不得提供新建入口");
     assert.doesNotMatch(connectorsHtml, /name="kind"/, "定义性字段不可编辑");
     assert.doesNotMatch(connectorsHtml, /name="url"/, "定义性字段不可编辑");
-    assert.match(connectorsHtml, /\/toggle/, "只能启用或禁用");
+    assert.match(connectorsHtml, /上传技能/, "来源改由用户提供Skill");
 
     const briefHtml = await (await get(`/admin/briefs/${briefId}`)).text();
     // 日报详情拆成两块：精写正文 + 本期全部素材（按来源连接器分组，供核对）。
     assert.match(briefHtml, /本期全部素材/, "管理员要能看到这一期采到的全部素材");
-    assert.ok(briefHtml.includes(CONNECTOR_INSTANCES[0].name), "全部素材按来源连接器分组");
+    assert.ok(briefHtml.includes(TEST_COLLECTORS[0].name), "全部素材按来源连接器分组");
   } finally {
     child.kill();
   }
@@ -323,7 +305,7 @@ test("admin API cannot create or delete connectors", async () => {
   const root = mkdtempSync(join(tmpdir(), "reach-api-conn-"));
   const dbFile = join(root, "conn.sqlite");
   const db = openDatabase(dbFile);
-  syncConnectors(db);
+  seedCollectorSkills(db);
   createUser(db, { name: "admin", token: "tok", password: "correct-horse-battery" });
   db.close();
 
@@ -348,7 +330,7 @@ test("admin API cannot create or delete connectors", async () => {
       headers: { cookie, "content-type": "application/json" },
       body: JSON.stringify({ name: "越权新建", kind: "rss", config: { url: "https://evil.test/feed" } }),
     });
-    assert.ok([405, 403].includes(create.status), `新建连接器必须被拒绝，实际 ${create.status}`);
+    assert.ok([410].includes(create.status), `新建连接器必须被拒绝，实际 ${create.status}`);
 
     const probe = openDatabase(dbFile);
     const rogue = probe.prepare("SELECT id FROM connectors WHERE name=?").get("越权新建");
@@ -356,24 +338,17 @@ test("admin API cannot create or delete connectors", async () => {
     assert.equal(rogue, undefined, "被拒绝的新建不得留下数据库记录");
 
     // 删除也必须被拒绝。
-    const target = CONNECTOR_INSTANCES[0].id;
+    const target = TEST_COLLECTORS[0].id;
     const remove = await fetch(`${base}/admin/api/connectors/${target}`, {
       method: "DELETE",
       headers: { cookie },
     });
-    assert.ok([405, 403].includes(remove.status), `删除连接器必须被拒绝，实际 ${remove.status}`);
+    assert.ok([410].includes(remove.status), `删除连接器必须被拒绝，实际 ${remove.status}`);
 
-    // 启用/禁用是允许的唯一变更。
-    const disabled = await fetch(`${base}/admin/api/connectors/${target}`, {
-      method: "PATCH",
-      headers: { cookie, "content-type": "application/json" },
-      body: JSON.stringify({ enabled: false }),
-    });
-    assert.equal(disabled.status, 200, "启停应被允许");
-    const patched = openDatabase(dbFile);
-    assert.equal(patched.prepare("SELECT enabled FROM connectors WHERE id=?").get(target).enabled, 0);
-    assert.equal(patched.prepare("SELECT count(*) c FROM connectors").get().c, CONNECTOR_INSTANCES.length, "连接器数量不应因 API 调用改变");
-    patched.close();
+    const disabled=await fetch(`${base}/admin/api/connectors/${target}`,{method:'PATCH',headers:{cookie,'content-type':'application/json'},body:JSON.stringify({enabled:true})});
+    assert.equal(disabled.status,410,'不能恢复内置采集');
+    const enumeration=await fetch(`${base}/admin/api/connectors`,{headers:{cookie}}).then(r=>r.json());
+    assert.deepEqual(enumeration.items,[]);
   } finally {
     child.kill();
   }
@@ -386,16 +361,17 @@ test("a removed connector cannot be enabled from pages or used by a run", async 
   const root = mkdtempSync(join(tmpdir(), "reach-removed-"));
   const dbFile = join(root, "removed.sqlite");
   const db = openDatabase(dbFile);
-  syncConnectors(db);
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "admin", token: "tok", password: "correct-horse-battery" });
   // 模拟代码曾声明、现已移除的连接器，并让频道引用它。
   const legacyId = "legacy-connector";
   db.prepare("INSERT INTO connectors(id,name,kind,config_json,enabled,removed,source,created_at) VALUES(?,?,?,?,1,0,'code',?)")
     .run(legacyId, "历史连接器", "rss", JSON.stringify({ url: "http://127.0.0.1:1/feed" }), new Date().toISOString());
-  const channelId = createChannel(db, user.id, { name: "引用已移除", prompt: "p", connectorIds: [legacyId] });
+  const channelId = createChannel(db,user.id,{name:"引用已移除",prompt:"p",enabled:false});
+  db.prepare("UPDATE channels SET connector_ids_json=? WHERE id=?").run(JSON.stringify([legacyId]),channelId);
 
-  // 重启时同步：应标记 removed 并同时停用。
-  syncConnectors(db);
+  // 整体退出执行，历史元数据保留。
+  retireBuiltinCollectors(db);
   const afterSync = db.prepare("SELECT removed, enabled FROM connectors WHERE id=?").get(legacyId);
   assert.equal(afterSync.removed, 1, "代码移除后必须标记 removed");
   assert.equal(afterSync.enabled, 0, "代码移除后必须同时停用，避免任何路径误用");
@@ -405,7 +381,7 @@ test("a removed connector cannot be enabled from pages or used by a run", async 
   const engine = makeRunEngine(db);
   const runId = createRun(db, channelId);
   await engine.executeRun(runId, channelId);
-  assert.equal(db.prepare("SELECT state FROM runs WHERE id=?").get(runId).state, "missed");
+  assert.equal(db.prepare("SELECT state FROM runs WHERE id=?").get(runId).state, "failed");
   assert.equal(db.prepare("SELECT count(*) c FROM items WHERE run_id=? AND connector_id=?").get(runId, legacyId).c, 0,
     "已移除的连接器不得产生素材");
   db.close();
@@ -417,12 +393,13 @@ test("channel pages never offer a removed connector for selection", async () => 
   const root = mkdtempSync(join(tmpdir(), "reach-sel-"));
   const dbFile = join(root, "sel.sqlite");
   const db = openDatabase(dbFile);
-  syncConnectors(db);
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "admin", token: "tok", password: "correct-horse-battery" });
   const legacyId = "legacy-connector-2";
   db.prepare("INSERT INTO connectors(id,name,kind,config_json,enabled,removed,source,created_at) VALUES(?,?,?,?,0,1,'unknown',?)")
     .run(legacyId, "已被移除的连接器", "rss", "{}", new Date().toISOString());
-  const channelId = createChannel(db, user.id, { name: "频道", prompt: "p", connectorIds: [legacyId] });
+  const channelId=createChannel(db,user.id,{name:"频道",prompt:"p",enabled:false});
+  db.prepare("UPDATE channels SET connector_ids_json=? WHERE id=?").run(JSON.stringify([legacyId]),channelId);
   db.close();
 
   const child = spawn(process.execPath, ["src/server.mjs", "--admin"], {
@@ -450,7 +427,7 @@ test("channel pages never offer a removed connector for selection", async () => 
     assert.doesNotMatch(detailHtml, /data-connector-pick="legacy-connector-2"/,
       "已移除的连接器不能被渲染成可选来源");
     // 仍被引用的历史记录保留只读标注，不被静默删除（与 A6 的意图一致）。
-    assert.match(detailHtml, /已从代码移除/, "仍被引用的已移除连接器必须有只读标注");
+    assert.match(detailHtml, /采集已暂停|历史来源/, "仍被引用的已移除连接器必须有只读标注");
   } finally {
     child.kill();
   }
@@ -464,7 +441,7 @@ test("channel list exposes edit and delete, delete is soft and keeps history", a
   const root = mkdtempSync(join(tmpdir(), "reach-del-"));
   const dbFile = join(root, "d.sqlite");
   const db = openDatabase(dbFile);
-  syncConnectors(db);
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "admin", token: "tok", password: "correct-horse-battery" });
   const ch = createChannel(db, user.id, { name: "待删频道", prompt: "p" });
   const run = createRun(db, ch); transitionRun(db, run, "collecting");
@@ -535,7 +512,7 @@ test("cleanup script is dry-run by default and preserves real data on apply", as
   const root = mkdtempSync(join(tmpdir(), "reach-clean-"));
   const dbFile = join(root, "c.sqlite");
   const db = openDatabase(dbFile);
-  syncConnectors(db);
+  seedCollectorSkills(db);
   const admin = createUser(db, { name: "admin", token: "t1", password: "correct-horse-battery" });
   const test = createUser(db, { name: "prod-verification", token: "t2" });
   const real = createChannel(db, admin.id, { name: "安全频道", prompt: "p" });
@@ -580,7 +557,7 @@ test("navigation has only data and config groups", async () => {
   const labels = [...html.matchAll(/<div class="nav-label">([^<]+)<\/div>/g)].map(m => m[1]);
   assert.deepEqual(labels, ["数据", "配置"], "导航应只有数据与配置两组");
   assert.match(html, /href="\/admin\/channels"[\s\S]{0,200}频道/, "数据组应含频道");
-  assert.match(html, /href="\/admin\/connectors"[\s\S]{0,200}连接器/, "配置组应含连接器");
+  assert.match(html, /href="\/admin\/skills"[\s\S]{0,200}技能/, "配置组应含技能");
   assert.doesNotMatch(html, /预设模板/, "导航不应再有预设入口");
   assert.doesNotMatch(html, /nav-label">内容</, "不应再有内容分组");
   assert.doesNotMatch(html, /nav-label">管理</, "不应再有管理分组");
@@ -592,12 +569,12 @@ test("channel editor is one shared modal with dropdowns and time picker", async 
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { openDatabase } = await import("../src/db.mjs");
-  const { syncConnectors } = await import("../src/connector-catalog.mjs");
+
   const { createChannel, createUser } = await import("../src/domain.mjs");
 
   const dir = mkdtempSync(join(tmpdir(), "reach-editor-"));
   const db = openDatabase(join(dir, "e.sqlite"));
-  syncConnectors(db);
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "admin", token: "t", password: "correct-horse-battery" });
   const chId = createChannel(db, user.id, { name: "已有频道", prompt: "p", kind: "channel" });
   const ch = db.prepare("SELECT * FROM channels WHERE id=?").get(chId);
@@ -662,11 +639,11 @@ test("channel page has no connector sidebar card", async () => {
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { openDatabase } = await import("../src/db.mjs");
-  const { syncConnectors } = await import("../src/connector-catalog.mjs");
+
   const { createUser } = await import("../src/domain.mjs");
   const dir = mkdtempSync(join(tmpdir(), "reach-noside-"));
   const db = openDatabase(join(dir, "n.sqlite"));
-  syncConnectors(db);
+  seedCollectorSkills(db);
   createUser(db, { name: "admin", token: "t", password: "correct-horse-battery" });
   const ctx = {
     db,
@@ -687,17 +664,17 @@ test("subscriptions are a relation, not a channel kind", async () => {
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { openDatabase } = await import("../src/db.mjs");
-  const { syncConnectors, CONNECTOR_INSTANCES } = await import("../src/connector-catalog.mjs");
+
   const { createChannel, createUser } = await import("../src/domain.mjs");
   const dir = mkdtempSync(join(tmpdir(), "reach-sub-"));
   const db = openDatabase(join(dir, "s.sqlite"));
-  syncConnectors(db);
+  seedCollectorSkills(db);
   const owner = createUser(db, { name: "owner", token: "t1", password: "correct-horse-battery" });
   const reader = createUser(db, { name: "reader", token: "t2", password: "correct-horse-battery" });
 
   const sharedId = createChannel(db, owner.id, {
     name: "安全频道", prompt: "安全动态", tone: "直接",
-    schedule: { mon: ["08:00"] }, connectorIds: [CONNECTOR_INSTANCES[0].id], published: true,
+    schedule: { mon: ["08:00"] }, collectorSkillIds: [TEST_COLLECTORS[0].id], published: true,
   });
 
   // 订阅是关系：写入 channel_subscriptions，不新增频道行。
@@ -731,7 +708,7 @@ test("subscriptions are a relation, not a channel kind", async () => {
   assert.equal(forked.kind, "channel");
   assert.equal(forked.prompt, "安全动态", "复制提示词");
   assert.deepEqual(JSON.parse(forked.schedule_json), { mon: ["08:00"] }, "复制时间表");
-  assert.deepEqual(JSON.parse(forked.connector_ids_json), [CONNECTOR_INSTANCES[0].id], "复制连接器");
+  assert.deepEqual(JSON.parse(forked.collector_skill_ids_json), [TEST_COLLECTORS[0].id], "复制连接器");
   assert.equal(forked.published, 0, "fork 得到的是私有频道");
   assert.equal(subscriptionCount(db, sharedId), 0, "fork 后原订阅自动取消");
 
@@ -797,8 +774,9 @@ test("concurrent starts for one channel enqueue exactly one run", async () => {
 
   const dir = mkdtempSync(join(tmpdir(), "reach-atomic-"));
   const db = openDatabase(join(dir, "a.sqlite"));
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "owner", token: "t" });
-  const channelId = createChannel(db, user.id, { name: "并发频道", prompt: "p" });
+  const channelId = createChannel(db, user.id, { name:"并发频道",prompt:"p",collectorSkillIds:[TEST_COLLECTORS[0].id] });
 
   // 引擎不真的跑：用极小 maxTotal=0 让 drain 不 launch，专注验证入队互斥
   const engine = makeRunEngine(db, { maxTotal: 0 });
@@ -833,6 +811,7 @@ test("scheduler enqueueDue dedupes within the same minute", async () => {
 
   const dir = mkdtempSync(join(tmpdir(), "reach-dedupe-"));
   const db = openDatabase(join(dir, "d.sqlite"));
+  seedCollectorSkills(db);
   const user = createUser(db, { name: "owner", token: "t" });
 
   // 去重窗口按 createRun 写入的「真实当前时间」判断，所以要挑一个确定落在
@@ -841,7 +820,7 @@ test("scheduler enqueueDue dedupes within the same minute", async () => {
   const base = new Date();
   const pinnedNow = new Date(Math.floor(base.getTime() / 60000) * 60000 + 1000);
   const { day, time } = scheduleKey(pinnedNow);
-  createChannel(db, user.id, { name: "定时频道", prompt: "p", schedule: { [day]: [time] } });
+  createChannel(db, user.id, { name:"定时频道",prompt:"p",collectorSkillIds:[TEST_COLLECTORS[0].id],schedule: { [day]: [time] } });
 
   // enqueueDue 用同一时刻判断「到点」，但 createRun 写的是真实时间；
   // 两者都在同一真实分钟内，去重窗口才对得上。
@@ -852,4 +831,3 @@ test("scheduler enqueueDue dedupes within the same minute", async () => {
   assert.equal(db.prepare("SELECT count(*) c FROM runs WHERE trigger='schedule'").get().c, 1, "同分钟应只有 1 个计划运行");
   db.close();
 });
-
