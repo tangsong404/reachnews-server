@@ -17,6 +17,7 @@ import { checkSendRate, issueCode, discardCode, verifyCode, consumeVerification,
 import { AGENT_ROLES, setAgentPrompt } from "./agent-config.mjs";
 import { parseAndValidateSkill, saveSkill, getSkill, setSkillEnabled, setSkillAgents, deleteSkill } from "./skills.mjs";
 import { extractSkillsFromZip } from "./skill-package.mjs";
+import { saveCollectorIcon, clearCollectorIcon, readCollectorIcon, MAX_COLLECTOR_ICON_BYTES } from "./collector-icons.mjs";
 import { removeSkillDir } from "./skill-exec.mjs";
 import { stageSkillDirectories } from "./skill-import.mjs";
 import { traceById } from "./trace.mjs";
@@ -100,15 +101,15 @@ async function formBody(req) {
  * 只支持单个文件的简单表单（技能 zip 上传只用到这种）。
  * 返回 `{ filename, buffer }`，没找到该字段时返回 null。
  */
-async function multipartFile(req, fieldName) {
+async function multipartFile(req, fieldName, {maxBytes=12*1024*1024}={}) {
   const contentType = req.headers["content-type"] || "";
   const boundaryMatch = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
   if (!contentType.toLowerCase().startsWith("multipart/form-data") || !boundaryMatch) {
     throw new Error("请求不是 multipart/form-data");
   }
   const boundary = Buffer.from(`--${boundaryMatch[1] || boundaryMatch[2]}`);
-  const chunks = [];
-  for await (const chunk of req) chunks.push(Buffer.from(chunk));
+  const chunks = [];let received=0;
+  for await (const chunk of req) {received+=chunk.length;if(received>maxBytes)throw Object.assign(new Error('上传内容超过大小限制'),{status:413,code:'upload_too_large'});chunks.push(Buffer.from(chunk));}
   const body = Buffer.concat(chunks);
 
   let index = body.indexOf(boundary);
@@ -438,6 +439,17 @@ async function adminPost(req, res, path, query) {
     return res.end();
   }
 
+  const iconUpload=path.match(/^\/admin\/skills\/([^/]+)\/icon$/);
+  if(iconUpload){
+    try{
+      const file=await multipartFile(req,'icon',{maxBytes:MAX_COLLECTOR_ICON_BYTES+8192});
+      if(!file)throw new Error('请选择 icon 字段的 SVG 文件');
+      if(!/\.svg$/i.test(file.filename))throw new Error('图标文件必须为 .svg');
+      const outcome=saveCollectorIcon(db,iconUpload[1],file.buffer,{userId:user.id});
+      audit(user.id,'skill.icon.save','skill',iconUpload[1]);
+      return backWith(res,`/admin/skills?view=${encodeURIComponent(iconUpload[1])}`,'ok','SVG 图标已保存，不影响脚本审批');
+    }catch(e){return backWith(res,`/admin/skills?view=${encodeURIComponent(iconUpload[1])}`,'error',e.message);}
+  }
   // zip 上传是 multipart：必须在 formBody 消费请求体之前单独处理。
   if (path === "/admin/skills/import") {
     let uploaded;
@@ -482,6 +494,8 @@ async function adminPost(req, res, path, query) {
   }
 
   const input = await formBody(req);
+  const iconDelete=path.match(/^\/admin\/skills\/([^/]+)\/icon\/delete$/);
+  if(iconDelete){clearCollectorIcon(db,iconDelete[1]);audit(user.id,'skill.icon.clear','skill',iconDelete[1]);return backWith(res,`/admin/skills?view=${encodeURIComponent(iconDelete[1])}`,'ok','图标已移除');}
 
   if (path === "/admin/channels") {
     const chDraft = { name: input.name || "", prompt: input.prompt || "", tone: input.tone || "", kind: input.kind || "channel", userId: input.userId || "", collectorSkillIds: readCollectorIds(input) };
@@ -957,6 +971,16 @@ async function route(req, res) {
   const method = req.method;
 
   if (method === "GET" && path === "/health") return json(res, 200, { ok: true, service: "reach-news", time: new Date().toISOString() });
+  // Public display-only SVG assets, safe for native Image loaders without Bearer headers.
+  const iconAsset=path.match(/^\/api\/v1\/collector-skills\/([^/]+)\/icon\.svg$/);
+  if(iconAsset&&['GET','HEAD'].includes(method)){
+    const icon=readCollectorIcon(db,iconAsset[1]);
+    if(!icon)return error(res,404,'collector_icon_not_found','采集器未配置图标');
+    const etag='"'+icon.version+'"';
+    const headers={'content-type':'image/svg+xml; charset=utf-8','x-content-type-options':'nosniff','content-security-policy':"default-src 'none'; style-src 'none'; script-src 'none'; sandbox",'cache-control':'public, max-age=0, must-revalidate','etag':etag};
+    if(req.headers['if-none-match']===etag){res.writeHead(304,headers);return res.end();}
+    res.writeHead(200,{...headers,'content-length':Buffer.byteLength(icon.svg)});return res.end(method==='HEAD'?undefined:icon.svg);
+  }
 
   if (path === "/admin/login" && method === "POST") {
     const input = await formBody(req);

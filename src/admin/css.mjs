@@ -158,6 +158,7 @@ table.tbl{width:100%;border-collapse:collapse;table-layout:auto}
 .pill{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--mist);font-size:11px;color:var(--muted);font-family:var(--mono);border:1px solid var(--line-2)}
 
 /* ---------- 技能页：上传区与只读正文 ---------- */
+.collector-icon{object-fit:contain;vertical-align:middle;flex:none;max-width:100%}
 .dropzone{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
   padding:32px 20px;border:1.5px dashed var(--line-2);border-radius:var(--radius-card);
   background:var(--mist);cursor:pointer;text-align:center;transition:border-color .12s,background .12s}

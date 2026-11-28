@@ -6,6 +6,7 @@ import { CHANNEL_KINDS, CHANNEL_KIND_LABEL } from "../domain.mjs";
 import { loadTraces, traceById } from "../trace.mjs";
 import { getAllAgentPrompts, AGENT_ROLES } from "../agent-config.mjs";
 import { listSkills, normalizeAgents } from "../skills.mjs";
+import { collectorIconUrl } from "../collector-icons.mjs";
 
 
 
@@ -1015,6 +1016,18 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
       <form method="post" action="/admin/skills/${esc(detail.id)}/revoke" style="margin-top:12px"><button class="btn danger">撤销执行许可并暂停相关频道</button></form>
       ${permission.approved?collectorCredentialDisplay(ctx.db,detail.id,{secret:process.env.REACH_CREDENTIAL_KEY}).map(key=>`<form method="post" action="/admin/skills/${esc(detail.id)}/credentials" class="form" style="margin-top:16px"><input type="hidden" name="key" value="${esc(key.key)}"><div class="field"><label>${esc(key.key)} ${key.configured?`<span class="meta">已配置 ${esc(key.mask)}</span>`:"（未配置）"}</label><input class="inp" name="value" type="password" autocomplete="new-password" placeholder="填写密钥"></div><div class="form-actions"><button class="btn">保存凭据</button><button class="btn danger" name="clear" value="1">清除</button></div></form>`).join(""):""}
     </div></section>`:"";
+  const iconUrl=detail?collectorIconUrl(ctx.db,detail.id):null;
+  const iconPanel=detail?.agents.includes('collector')?`<section class="card" style="margin-bottom:16px">
+    <div class="card-head"><h2>采集器图标 · SVG</h2></div>
+    <div class="card-pad"><div style="display:flex;align-items:center;gap:16px;margin-bottom:16px">
+      ${iconUrl?`<img class="collector-icon" src="${esc(iconUrl)}" alt="${esc(detail.name)} 图标" width="48" height="48">`:`<span class="meta">未配置图标，客户端使用默认样式</span>`}
+      <span class="hint">只作展示。更换图标不会改变 Skill 版本或脚本审批。</span></div>
+      <form method="post" action="/admin/skills/${esc(detail.id)}/icon" enctype="multipart/form-data" class="form">
+        <div class="field"><label for="collector-icon-file">上传 SVG 文件</label><input class="inp" id="collector-icon-file" name="icon" type="file" accept=".svg,image/svg+xml" required><span class="hint">不超过 64 KB，仅静态矢量图形；不支持脚本、事件、外部引用、内嵌图片或 CSS。</span></div>
+        <button class="btn primary">保存 SVG 图标</button>
+      </form>
+      ${iconUrl?`<form method="post" action="/admin/skills/${esc(detail.id)}/icon/delete" style="margin-top:12px"><button class="btn danger">移除图标</button></form>`:''}
+    </div></section>`:'';
   const detailPanel = detail ? `<section class="card">
       <div class="card-head">
         <h2>${esc(detail.name)}</h2>
@@ -1057,7 +1070,7 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
   const listRows = rows.length
     ? `<div class="rows">${rows.map(skill => `<div class="row">
         <div class="t">
-          <a class="cell-link truncate" href="/admin/skills?view=${esc(skill.id)}" title="${esc(skill.name)}">${esc(skill.name)}</a>
+          <a class="cell-link truncate" href="/admin/skills?view=${esc(skill.id)}" title="${esc(skill.name)}">${collectorIconUrl(ctx.db,skill.id)?`<img class="collector-icon" width="24" height="24" alt="" src="${esc(collectorIconUrl(ctx.db,skill.id))}"> `:""}${esc(skill.name)}</a>
           <small class="truncate" title="${esc(skill.description)}">${esc(skill.description)}</small>
         </div>
         <div class="row-actions">
@@ -1083,6 +1096,7 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
   const body = `
     ${flashes(ok, bad)}
     ${detailPanel}
+    ${iconPanel}
     ${approvalPanel}
     ${needsAttention ? `<div class="note" style="margin-bottom:12px">
       有 ${rows.filter(r => !r.agents.length || !r.enabled).length} 个技能还没有生效：

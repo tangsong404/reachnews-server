@@ -1,6 +1,7 @@
 /** Collector capabilities are uploaded Skills, never application source adapters. */
 import { createHash, randomUUID } from "node:crypto";
 import { posix } from "node:path";
+import { collectorIconUrl } from "./collector-icons.mjs";
 import { encryptValue, decryptValue, maskValue } from "./connector-credentials.mjs";
 
 const json = (s, fallback) => { try { return JSON.parse(s); } catch { return fallback; } };
@@ -29,14 +30,14 @@ export function collectorPackage(db, skillId) {
 function approvalRow(db, id) { return db.prepare("SELECT * FROM collector_skill_approvals WHERE skill_id=?").get(id); }
 export function collectorSkillStatus(db, skillId) {
   const pkg = collectorPackage(db, skillId);
-  if (!pkg) return { id: skillId, available: false, reason: "skill_not_found", message: "采集技能不存在" };
+  if (!pkg) return { id: skillId, iconUrl: null, available: false, reason: "skill_not_found", message: "采集技能不存在" };
   let reason = null;
   const approval = approvalRow(db, skillId);
   if (!pkg.enabled) reason = "skill_disabled";
   else if (!pkg.agents.includes("collector")) reason = "collector_role_required";
   else if (!approval || approval.package_hash !== pkg.version) reason = "skill_approval_required";
   const messages = { skill_disabled: "采集技能已停用", collector_role_required: "技能未绑定采集角色", skill_approval_required: "技能版本尚未批准执行" };
-  return { id: pkg.id, name: pkg.name, description: pkg.description, version: pkg.version, available: !reason, reason, message: messages[reason] || "可用" };
+  return { id: pkg.id, name: pkg.name, description: pkg.description, iconUrl: collectorIconUrl(db,pkg.id), version: pkg.version, available: !reason, reason, message: messages[reason] || "可用" };
 }
 export function listCollectorSkills(db, { includeUnavailable = false } = {}) {
   return db.prepare("SELECT id,agents FROM skills ORDER BY name").all()

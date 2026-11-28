@@ -40,6 +40,8 @@ CREATE INDEX IF NOT EXISTS idx_skill_files_skill ON skill_files(skill_id, path);
 -- Host-owned collector approvals are separate from the user-supplied Skill manifest.
 CREATE TABLE IF NOT EXISTS collector_skill_approvals (skill_id TEXT PRIMARY KEY REFERENCES skills(id), package_hash TEXT NOT NULL, scripts_json TEXT NOT NULL DEFAULT '[]', keys_json TEXT NOT NULL DEFAULT '[]', approved_by TEXT, approved_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS collector_skill_credentials (skill_id TEXT NOT NULL REFERENCES skills(id), key TEXT NOT NULL, encrypted_value TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT, PRIMARY KEY(skill_id,key));
+-- Display-only assets: replacing an icon must never invalidate a script approval.
+CREATE TABLE IF NOT EXISTS collector_skill_icons (skill_id TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE, svg TEXT NOT NULL, version TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT);
 -- Agent 运行轨迹：一次运行下的 agent（主 agent 与其派生的子 agent）。
 CREATE TABLE IF NOT EXISTS agent_traces (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), parent_trace_id TEXT, role TEXT NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running', started_at TEXT NOT NULL, finished_at TEXT, error TEXT);
 -- 轨迹内的步骤：agent 的一次推理轮次或一次工具调用批次。

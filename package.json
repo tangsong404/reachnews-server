@@ -19,6 +19,7 @@
     "bcryptjs": "^2.4.3",
     "markdown-it": "^15.0.3",
     "nodemailer": "^10.6.1",
+    "saxes": "^6.0.0",
     "yaml": "^2.9.1"
   }
 }

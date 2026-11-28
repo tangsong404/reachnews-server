@@ -217,6 +217,7 @@ export function setSkillEnabled(db, skillId, enabled) {
 export function deleteSkill(db, skillId) {
   db.exec("BEGIN IMMEDIATE");
   try {
+    db.prepare("DELETE FROM collector_skill_icons WHERE skill_id=?").run(skillId);
     db.prepare("DELETE FROM collector_skill_credentials WHERE skill_id=?").run(skillId);
     db.prepare("DELETE FROM collector_skill_approvals WHERE skill_id=?").run(skillId);
     db.prepare("DELETE FROM skill_files WHERE skill_id=?").run(skillId);
