@@ -48,11 +48,11 @@ Content-Type: application/json
   "id": "usr_93d17adc-d63f-42aa-aaca-c5fcca8e518b",
   "name": "新昵称",
   "email": "fe@example.com",
-  "tier": "ultra",
+  "tier": "pro",
   "avatarUrl": null,
   "createdAt": "2026-11-25T08:48:58.119Z",
   "channelCount": 0,
-  "capabilities": { "tier": "ultra", "ask": true, "briefImages": true, "channelLimit": 10 }
+  "capabilities": { "tier": "pro", "ask": true, "briefImages": true, "channelLimit": 10 }
 }
 ```
 
@@ -359,7 +359,7 @@ Content-Type: application/json
 
 **开放注册下仍可带码，且带码有效**：
 
-- 带有效码 → 拿到**码绑定的档位**（例如 ultra），不是 free
+- 带有效码 → 拿到**码绑定的档位**（例如 pro），不是 free
 - 带无效码 → 仍然 `400 invite_not_found`，**不会静默降级为 free**
 
 > 第二点很重要：如果开放注册时静默忽略无效码，用户会以为自己用上了某个邀请码，实际拿到 free 且毫无提示。
@@ -376,7 +376,7 @@ Content-Type: application/json
 {
   "tier": "free",
   "ask": true,           // 能否使用 Ask（当前所有档位都是 true）
-  "briefImages": false,  // 能否使用日报配图（free 为 false，ultra/admin 为 true）
+  "briefImages": false,  // 能否使用日报配图（free 为 false，pro/admin 为 true）
   "channelLimit": 1      // 自建频道上限；null 表示不限
 }
 ```

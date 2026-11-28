@@ -41,38 +41,38 @@ function pngBytes(size = 64) {
 
 /* ============================================================ 档位定义 */
 
-test("只有三档，没有 pro", () => {
-  assert.deepEqual([...TIERS], ["admin", "free", "ultra"]);
-  assert.equal(isTier("pro"), false, "pro 不是合法档位");
+test("只有 admin/free/pro 三档", () => {
+  assert.deepEqual([...TIERS], ["admin", "free", "pro"]);
+  assert.equal(isTier("legacy-tier"), false, "未知名称不是合法档位");
   assert.equal(isTier("admin"), true);
   assert.equal(isTier("free"), true);
-  assert.equal(isTier("ultra"), true);
+  assert.equal(isTier("pro"), true);
   assert.equal(isTier(""), false);
   assert.equal(isTier(null), false);
 });
 
-test("配额：free 1、ultra 10、admin 不限", () => {
+test("配额：free 1、pro 10、admin 不限", () => {
   assert.equal(channelLimit("free"), 1);
-  assert.equal(channelLimit("ultra"), 10);
+  assert.equal(channelLimit("pro"), 10);
   assert.equal(channelLimit("admin"), null);
   // 脏数据按 free 处理，绝不放大权限
-  assert.equal(channelLimit("pro"), 1);
+  assert.equal(channelLimit("legacy-tier"), 1);
   assert.equal(channelLimit(undefined), 1);
 });
 
-test("能力：Ask 三档都有，配图只有 ultra 与 admin", () => {
+test("能力：Ask 三档都有，配图只有 pro 与 admin", () => {
   for (const tier of TIERS) assert.equal(canUseAsk(tier), true, `${tier} 应当能用 Ask`);
   assert.equal(canUseBriefImages("free"), false, "free 没有日报配图");
-  assert.equal(canUseBriefImages("ultra"), true);
+  assert.equal(canUseBriefImages("pro"), true);
   assert.equal(canUseBriefImages("admin"), true);
 });
 
 test("capabilities 是客户端唯一需要的判断依据", () => {
   const free = capabilities("free");
   assert.deepEqual(free, { tier: "free", ask: true, briefImages: false, channelLimit: 1 });
-  const ultra = capabilities("ultra");
-  assert.equal(ultra.briefImages, true);
-  assert.equal(ultra.channelLimit, 10);
+  const pro = capabilities("pro");
+  assert.equal(pro.briefImages, true);
+  assert.equal(pro.channelLimit, 10);
   // 非法档位不放大权限
   assert.equal(capabilities("nope").tier, "free");
 });
@@ -80,8 +80,8 @@ test("capabilities 是客户端唯一需要的判断依据", () => {
 test("配额判定与错误描述", () => {
   assert.equal(withinChannelQuota("free", 0), true);
   assert.equal(withinChannelQuota("free", 1), false);
-  assert.equal(withinChannelQuota("ultra", 9), true);
-  assert.equal(withinChannelQuota("ultra", 10), false);
+  assert.equal(withinChannelQuota("pro", 9), true);
+  assert.equal(withinChannelQuota("pro", 10), false);
   assert.equal(withinChannelQuota("admin", 999), true);
 
   assert.equal(quotaError("free", 0), null);
@@ -92,10 +92,10 @@ test("配额判定与错误描述", () => {
   assert.equal(quotaError("admin", 999), null);
 });
 
-test("邀请码只能绑定 free 或 ultra", () => {
-  assert.deepEqual([...INVITE_TIERS], ["free", "ultra"]);
+test("邀请码只能绑定 free 或 pro", () => {
+  assert.deepEqual([...INVITE_TIERS], ["free", "pro"]);
   const options = tierOptions({ includeAdmin: false });
-  assert.deepEqual(options.map(o => o.id), ["free", "ultra"]);
+  assert.deepEqual(options.map(o => o.id), ["free", "pro"]);
   assert.ok(tierOptions().some(o => o.id === "admin"));
 });
 
@@ -116,15 +116,15 @@ test("邀请码生成：不可猜测、可精确定位、只暴露前缀", () =>
 
 test("不能生成 admin 码", () => {
   const { db } = fixture();
-  assert.throws(() => createInvite(db, { tier: "admin" }), /只能绑定 free 或 ultra/);
-  assert.throws(() => createInvite(db, { tier: "pro" }), /只能绑定 free 或 ultra/);
-  assert.throws(() => createInvite(db, { tier: "" }), /只能绑定 free 或 ultra/);
+  assert.throws(() => createInvite(db, { tier: "admin" }), /只能绑定 free 或 pro/);
+  assert.throws(() => createInvite(db, { tier: "legacy-tier" }), /只能绑定 free 或 pro/);
+  assert.throws(() => createInvite(db, { tier: "" }), /只能绑定 free 或 pro/);
   assert.equal(inviteStats(db).total, 0, "失败的调用不应留下记录");
 });
 
 test("邀请码严格一次性：第二次核销拿不到", () => {
   const { db } = fixture();
-  const invite = createInvite(db, { tier: "ultra" });
+  const invite = createInvite(db, { tier: "pro" });
   const user = createUser(db, { name: "u1", password: "password-123" });
   const first = consumeInvite(db, invite.code, user.id);
   assert.ok(first, "第一次核销成功");
@@ -167,7 +167,7 @@ test("邀请码校验区分不存在/已使用/已作废", () => {
 test("列表只给前缀，统计分状态", () => {
   const { db } = fixture();
   const a = createInvite(db, { tier: "free", note: "给老王" });
-  const b = createInvite(db, { tier: "ultra" });
+  const b = createInvite(db, { tier: "pro" });
   revokeInvite(db, b.id);
   const rows = listInvites(db);
   assert.equal(rows.length, 2);
@@ -186,7 +186,7 @@ test("列表只给前缀，统计分状态", () => {
 
 test("注册成功：拿会话、拿到码绑定的档位、核销邀请码", () => {
   const { db } = fixture();
-  const invite = createInvite(db, { tier: "ultra" });
+  const invite = createInvite(db, { tier: "pro" });
   const outcome = registerAccount(db, {
     nickname: "老王",
     email: "Wang@Example.com",
@@ -196,7 +196,7 @@ test("注册成功：拿会话、拿到码绑定的档位、核销邀请码", ()
   }, { createSession: fakeSession });
 
   assert.equal(outcome.ok, true);
-  assert.equal(outcome.account.tier, "ultra", "档位来自邀请码");
+  assert.equal(outcome.account.tier, "pro", "档位来自邀请码");
   assert.equal(outcome.account.email, "wang@example.com", "邮箱统一小写");
   assert.ok(outcome.session.token);
 
@@ -317,7 +317,7 @@ test("软删除的频道不占配额", () => {
 test("降级收敛：停用最久未产出的，只停用不删除", () => {
   const { root, db } = fixture();
   const user = createUser(db, { name: "shrink" });
-  setUserTier(db, user.id, "ultra");
+  setUserTier(db, user.id, "pro");
 
   // 造 4 个启用频道，产出时间各不相同；一个从未产出
   const make = (name, briefDaysAgo) => {
@@ -359,7 +359,7 @@ test("升档不触发收敛", () => {
   const user = createUser(db, { name: "up" });
   setUserTier(db, user.id, "free");
   createChannel(db, user.id, { name: "c", prompt: "p", collectorSkillIds: [TEST_COLLECTORS[0].id] });
-  setUserTier(db, user.id, "ultra");
+  setUserTier(db, user.id, "pro");
   const disabled = reconcileChannelQuota(db, user.id);
   assert.deepEqual(disabled, []);
 });
@@ -424,9 +424,9 @@ test("改档位即时生效，非法档位被拒", () => {
   const user = createUser(db, { name: "gina" });
   setUserTier(db, user.id, "free");
   assert.equal(userTier(db, user.id), "free");
-  setUserTier(db, user.id, "ultra");
-  assert.equal(userTier(db, user.id), "ultra");
-  assert.throws(() => setUserTier(db, user.id, "pro"), /未知档位/);
+  setUserTier(db, user.id, "pro");
+  assert.equal(userTier(db, user.id), "pro");
+  assert.throws(() => setUserTier(db, user.id, "legacy-tier"), /未知档位/);
   assert.throws(() => setUserTier(db, "missing", "free"), /用户不存在/);
 });
 

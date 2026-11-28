@@ -45,12 +45,13 @@ export function ensureInviteTable(db) {
     revoked_at TEXT
   )`);
   db.exec("CREATE INDEX IF NOT EXISTS idx_invites_status ON invites(status, created_at DESC)");
+  db.prepare("UPDATE invites SET tier='pro' WHERE tier='ultra'").run();
 }
 
 /**
  * 生成一个邀请码。
  *
- * tier 只能是 free / ultra；admin 必须被拒绝，否则等于发一张后台门票。
+ * tier 只能是 free / pro；admin 必须被拒绝，否则等于发一张后台门票。
  */
 export function createInvite(db, { tier, note = "", createdBy = null } = {}) {
   ensureInviteTable(db);

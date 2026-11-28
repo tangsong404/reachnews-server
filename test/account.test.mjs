@@ -585,13 +585,13 @@ test("邀请码开关：开启时仍然必须持码", () => {
 
 test("邀请码开关：开放注册下仍可用码拿到更高档位", () => {
   const { db } = fixture();
-  const invite = createInvite(db, { tier: "ultra" });
+  const invite = createInvite(db, { tier: "pro" });
   const outcome = registerAccount(db, {
     nickname: "持码用户", email: "withcode@example.com",
     password: "password-123", passwordConfirm: "password-123", inviteCode: invite.code,
   }, { createSession: fakeSession, requireInvite: false });
   assert.equal(outcome.ok, true);
-  assert.equal(outcome.account.tier, "ultra", "带码时档位来自码");
+  assert.equal(outcome.account.tier, "pro", "带码时档位来自码");
   assert.equal(db.prepare("SELECT status FROM invites WHERE code=?").get(invite.code).status, "used");
 });
 

@@ -22,7 +22,7 @@ test('admin SVG upload, public image, frontend fields, replacement cache and rem
   const rejected=await upload('<svg onload="alert(1)"></svg>');assert.match(rejected.headers.get('location'),/error=/);assert.equal((await get('/api/v1/collector-skills').then(r=>r.json())).items.find(s=>s.id===id).iconUrl,url);
   await upload(ICON.replace('#6366f1','#10b981'));const next=(await get('/api/v1/collector-skills').then(r=>r.json())).items.find(s=>s.id===id).iconUrl;assert.notEqual(next,url);assert.equal((await fetch(base+url,{headers:{'if-none-match':etag}})).status,200);
   const probe=openDatabase(file);assert.equal(collectorPackage(probe,id).version,version);assert.equal(collectorCapability(probe,id).approved,true);probe.close();
-  const html=await fetch(base+`/admin/skills?view=${id}`,{headers:{cookie}}).then(r=>r.text());assert.match(html,/采集器图标 · SVG/);assert.match(html,/class="collector-icon"/);
+  const html=await fetch(base+`/admin/skills?view=${id}`,{headers:{cookie}}).then(r=>r.text());assert.match(html,/连接器图标 · SVG/);assert.match(html,/class="collector-icon"/);
   assert.equal((await fetch(base+`/admin/skills/${id}/icon/delete`,{method:'POST',redirect:'manual',headers:{cookie,'content-type':'application/x-www-form-urlencoded'},body:''})).status,303);
   assert.equal((await get('/api/v1/collector-skills').then(r=>r.json())).items.find(s=>s.id===id).iconUrl,null);assert.equal((await fetch(base+next)).status,404);
  }finally{if(child.exitCode===null&&child.signalCode===null){const done=once(child,'exit');child.kill();await done;}}

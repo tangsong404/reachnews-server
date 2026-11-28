@@ -57,6 +57,7 @@ const NAV = [
     label: "配置",
     items: [
       { href: "/admin/agents", key: "agents", label: "Agent 配置" },
+      { href: "/admin/connectors", key: "connectors", label: "连接器" },
       { href: "/admin/skills", key: "skills", label: "技能" },
       { href: "/admin/providers", key: "providers", label: "模型", count: "providers" },
       { href: "/admin/settings", key: "settings", label: "设置" },
@@ -233,7 +234,7 @@ const MODAL_SCRIPT = `<script>
     });
   });
 
-  // 采集 Skill：点胶囊上的 × 移除；点「添加采集 Skill」展开未选列表；选中后变胶囊。
+  // 连接器：点胶囊上的 × 移除；点「添加连接器」展开未选列表；选中后变胶囊。
   function syncConnectorEmpty(picker){
     var chosen = picker.querySelector("[data-chosen]");
     if (!chosen) return;
@@ -243,7 +244,7 @@ const MODAL_SCRIPT = `<script>
       var span = document.createElement("span");
       span.className = "meta";
       span.setAttribute("data-empty", "");
-      span.textContent = "未选择采集 Skill";
+      span.textContent = "未选择连接器";
       chosen.appendChild(span);
     } else if (hasChip && empty) {
       empty.remove();
@@ -328,7 +329,7 @@ const MODAL_SCRIPT = `<script>
       if (chip) chip.remove();
       return;
     }
-    // 移除已选采集 Skill：同时移除隐藏字段与胶囊，并让下拉项重新可选。
+    // 移除已选连接器：同时移除隐藏字段与胶囊，并让下拉项重新可选。
     var rmConn = e.target.closest("[data-remove-connector]");
     if (rmConn) {
       var connectorId = rmConn.getAttribute("data-remove-connector");
@@ -355,7 +356,7 @@ const MODAL_SCRIPT = `<script>
         }
         var wrapEl = dialog ? dialog.querySelector(".chosen-tags") : null;
         if (wrapEl && !wrapEl.querySelector(".connector-tag")) {
-          wrapEl.innerHTML = '<span class="meta">未选择采集 Skill</span>';
+          wrapEl.innerHTML = '<span class="meta">未选择连接器</span>';
         }
       }
     }

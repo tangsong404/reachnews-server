@@ -207,7 +207,7 @@ function buildUserPrompt(channel, connectors) {
   return [
     `频道「${channel.name}」本期需要生成日报。`,
     "",
-    "频道选定的采集 Skill（运行时已分别派发，结果可沿用）：",
+    "频道选定的连接器（运行时已分别派发，结果可沿用）：",
     ...connectors.map(connector => `- ${connector.name}（skillId: ${connector.id}）`),
     "",
     "各 Skill 的真实素材已采集。先调用 dispatch_writer 写作，再 publish_brief。重复派发只返回已执行结果。",
@@ -325,7 +325,7 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
   const collectors = new Map();
   return [
     {
-      name: "dispatch_collector", label: "派发采集 Skill 子 Agent",
+      name: "dispatch_collector", label: "派发连接器 子 Agent",
       description: "为频道选定的 Skill 派发独立采集 Agent；同一期重复调用复用该任务。",
       parameters: Type.Object({skillId:Type.String(),instructions:Type.String()}),
       execute: async (_toolId, params) => {

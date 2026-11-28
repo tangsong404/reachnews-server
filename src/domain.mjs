@@ -22,13 +22,15 @@ export function createToken() { return `${crypto.randomUUID()}${crypto.randomUUI
  * `tier` 默认 `admin`，这不是笔误：本函数是底层原语，被 bootstrap、后台代建、
  * 以及既有测试用来准备账号。用户的明确要求是「admin 保持不变」——
  * 让这些既有入口继续拿到不受限的账号才是保持不变。注册路径会显式传入
- * 邀请码绑定的档位（free / ultra），绝不会落到这个默认值上。
+ * 邀请码绑定的档位（free / pro），绝不会落到这个默认值上。
  */
 export function createUser(db, { name, password, email = null, tier = "admin", avatarPath = null } = {}) {
   const token = createToken();
   const userId = id("usr"), t = now();
   const passwordHash = password ? hashPassword(password) : null;
-  const normalizedTier = isTier(tier) ? tier : "admin";
+  // Omitted tier retains the bootstrap default; an explicitly invalid legacy
+  // value must never turn a paid/member account into an administrator.
+  const normalizedTier = isTier(tier) ? tier : DEFAULT_TIER;
   db.prepare("INSERT INTO users(id,name,token_hash,password_hash,email,tier,avatar_path,created_at) VALUES(?,?,?,?,?,?,?,?)")
     .run(userId, name, hashToken(token), passwordHash, email ? String(email).trim().toLowerCase() : null, normalizedTier, avatarPath, t);
   return { id: userId, name, email: email || null, tier: normalizedTier };
@@ -487,7 +489,7 @@ export function applyPendingChange(db, changeId) {
   if (!change) throw new Error("approved pending change not found");
   const patch = JSON.parse(change.patch_json || "{}");
   if(patch.enabled!==undefined&&typeof patch.enabled!=='boolean')throw Object.assign(new Error('enabled 必须是布尔值'),{code:'invalid_input',status:400});
-  if ((Object.hasOwn(patch,"connectorIds")||Object.hasOwn(patch,"connectors"))) throw Object.assign(new Error("旧连接器配置已失效，请重新提交采集 Skill 配置"),{code:"collector_migration_required",status:400});
+  if ((Object.hasOwn(patch,"connectorIds")||Object.hasOwn(patch,"connectors"))) throw Object.assign(new Error("旧连接器配置已失效，请重新提交连接器配置"),{code:"collector_migration_required",status:400});
   const channel = db.prepare("SELECT * FROM channels WHERE id=?").get(change.channel_id);
   if (Object.hasOwn(patch,"collectorSkillIds") || patch.enabled === true) validateCollectorSkillIds(db,patch.collectorSkillIds ?? JSON.parse(channel.collector_skill_ids_json || "[]"),{required:patch.enabled ?? Boolean(channel.enabled)});
   const allowed = new Set(["name", "prompt", "tone", "enabled", "schedule", "collectorSkillIds"]);

@@ -7,7 +7,7 @@
 
 ## 一句话总结
 
-新增**公开注册端点**（需邀请码），用户被分为 `free` / `ultra` 两档并影响频道数量与配图能力；登录改为**邮箱或昵称都能用**；新增**用户信息**与**头像**端点。**所有既有端点保持兼容**，但登录与注册的响应急需读一遍——里面新增了客户端要用的字段。
+新增**公开注册端点**（需邀请码），用户被分为 `free` / `pro` 两档并影响频道数量与配图能力；登录改为**邮箱或昵称都能用**；新增**用户信息**与**头像**端点。**所有既有端点保持兼容**，但登录与注册的响应急需读一遍——里面新增了客户端要用的字段。
 
 ---
 
@@ -25,11 +25,11 @@
     "id": "usr_6029d0d2-2fda-432d-9fa3-8efe0d4eb813",
     "name": "前端",
     "email": "fe@example.com",
-    "tier": "ultra",
+    "tier": "pro",
     "avatarUrl": null
   },
   "capabilities": {
-    "tier": "ultra",
+    "tier": "pro",
     "ask": true,
     "briefImages": true,
     "channelLimit": 10
@@ -82,10 +82,10 @@ Content-Type: application/json
     "id": "usr_6029d0d2-2fda-432d-9fa3-8efe0d4eb813",
     "name": "前端",
     "email": "fe@example.com",
-    "tier": "ultra",
+    "tier": "pro",
     "avatarUrl": null
   },
-  "capabilities": { "tier": "ultra", "ask": true, "briefImages": true, "channelLimit": 10 }
+  "capabilities": { "tier": "pro", "ask": true, "briefImages": true, "channelLimit": 10 }
 }
 ```
 
@@ -126,11 +126,11 @@ Authorization: Bearer <token>
   "id": "usr_6029d0d2-2fda-432d-9fa3-8efe0d4eb813",
   "name": "前端",
   "email": "fe@example.com",
-  "tier": "ultra",
+  "tier": "pro",
   "avatarUrl": null,
   "createdAt": "2026-11-25T03:13:10.477Z",
   "channelCount": 0,
-  "capabilities": { "tier": "ultra", "ask": true, "briefImages": true, "channelLimit": 10 }
+  "capabilities": { "tier": "pro", "ask": true, "briefImages": true, "channelLimit": 10 }
 }
 ```
 
@@ -185,9 +185,9 @@ GET /api/v1/users/:id/avatar
 |---|---|---|---|---|
 | `admin` | 不限 | ✅ | ✅ | 后台账号，客户端一般不会遇到 |
 | `free` | **1** | ✅ | ❌ | 可订阅、可用 Ask，自建 1 条 |
-| `ultra` | **10** | ✅ | ✅ | 可订阅、可用 Ask，自建 10 条 |
+| `pro` | **10** | ✅ | ✅ | 可订阅、可用 Ask，自建 10 条 |
 
-> **没有 `pro` 档。** 早期沟通里出现过 pro，最终确定取消，代码与接口里都不存在。
+> 2026-11-28 更正：付费档统一为 `pro`；原付费用户与邀请码自动迁移，权益不变。当前档位只有 admin/free/pro。
 
 ### `capabilities` 是唯一判断依据
 

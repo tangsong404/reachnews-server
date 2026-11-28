@@ -117,12 +117,15 @@ function migrate(db) {
   // 注册信息：邮箱（暂不验证，但用于登录与唯一性）与头像路径。
   if (!columns.has("email")) db.exec("ALTER TABLE users ADD COLUMN email TEXT");
   if (!columns.has("avatar_path")) db.exec("ALTER TABLE users ADD COLUMN avatar_path TEXT");
-  // 档位：admin / free / ultra。存量账号一律视为 admin——
+  // 档位：admin / free / pro。存量账号一律视为 admin——
   // 它们都是在本需求之前由管理员创建的，降级会让现有后台用户突然失去权限。
   if (!columns.has("tier")) {
     db.exec("ALTER TABLE users ADD COLUMN tier TEXT NOT NULL DEFAULT 'admin'");
     // 新列默认 admin 只对本迁移成立；之后新建的用户由 createUser 显式指定 free。
   }
+  // Product rename, not a downgrade. Include soft-deleted rows for safe restoration.
+  db.prepare("UPDATE users SET tier='pro' WHERE tier='ultra'").run();
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='invites'").get())db.prepare("UPDATE invites SET tier='pro' WHERE tier='ultra'").run();
   // 用户软删除：deleted_at 非空表示管理员已删除该账号。
   // 与频道/日报同一思路——删的是可见性与登录能力，不是数据：
   // 他名下的频道、日报、素材、运行记录全部保留，便于追溯。

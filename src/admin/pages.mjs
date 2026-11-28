@@ -118,7 +118,7 @@ export function overviewPage(ctx) {
           </div>
           <div class="quick-links">
             <a class="btn sm" href="/admin/channels">管理频道</a>
-            <a class="btn sm" href="/admin/skills">配置采集 Skill</a>
+            <a class="btn sm" href="/admin/connectors">配置连接器</a>
             <a class="btn sm" href="/admin/providers">查看模型</a>
             <a class="btn sm" href="/admin/audit">审计日志</a>
           </div>
@@ -146,7 +146,7 @@ export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} 
     FROM channels c WHERE c.deleted_at IS NULL ${publishedFilter ? "AND c.published=?" : ""} ORDER BY c.created_at DESC`,
     ...(publishedFilter ? [publishedFilter === "published" ? 1 : 0] : []));
   const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
-  // 只列出「可用」采集 Skill（未移除且已启用）：下拉里出现一个选了就会被拒的选项，
+  // 只列出「可用」连接器（未移除且已启用）：下拉里出现一个选了就会被拒的选项，
   // 等于把服务端校验错误变成用户看不见的陷阱。
   const connectors = listCollectorSkills(ctx.db).map(s=>({...s,kind:"Skill"}));
   // 失效引用要能报出名字（而不是一串 UUID）：这里连带已停用/已移除的也查出来只作显示用。
@@ -195,7 +195,7 @@ export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} 
     active: "channels",
     title: "频道",
     eyebrow: "数据",
-    description: "频道是一段提示词、一个口吻、一张时间表和一组采集 Skill。",
+    description: "频道是一段提示词、一个口吻、一张时间表和一组连接器。",
     actions: users.length ? modalButton({ id: "modal-channel-new", label: "新建频道" }) : "",
     reopen: ctx.reopen || null,
     body,
@@ -213,9 +213,9 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
   const isNew = !channel;
   // 草稿优先：提交失败后回填用户刚填的内容。
   const schedule = draft?.schedule ?? (isNew ? {} : JSON.parse(channel.schedule_json || "{}"));
-  // 只保留「界面上真的能看见」的采集 Skill。
+  // 只保留「界面上真的能看见」的连接器。
   //
-  // 频道可能还挂着已被停用或已从代码移除的采集 Skill：它们不在可选项里，画不出胶囊，
+  // 频道可能还挂着已被停用或已从代码移除的连接器：它们不在可选项里，画不出胶囊，
   // 但若照原样塞进隐藏字段，就会变成一个用户既看不见、又删不掉、还会让保存失败的幽灵。
   // 编辑器提交的内容必须与用户所见一致，所以这里先剔除。
   const selectableIds = new Set(connectors.map(c => c.id));
@@ -269,19 +269,19 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
           <span class="hint">公开频道由服务端按上面的时间表统一产出一期日报，所有订阅者读同一份。</span>
         </div>
         <div class="field">
-          <label for="${esc(id)}-connectors">采集 Skill</label>
+          <label for="${esc(id)}-connectors">连接器</label>
           <div class="connector-picker" data-connector-picker>
             <div class="chosen-tags" data-chosen>
               ${selected.size
                 ? connectors.filter(c => selected.has(c.id)).map(c => connectorChip(c)).join("")
-                : `<span class="meta" data-empty>未选择采集 Skill</span>`}
+                : `<span class="meta" data-empty>未选择连接器</span>`}
             </div>
             <div class="picker-row">
-              <button type="button" class="btn sm" data-connector-toggle aria-expanded="false" aria-controls="${esc(id)}-connector-menu">+ 添加采集 Skill</button>
+              <button type="button" class="btn sm" data-connector-toggle aria-expanded="false" aria-controls="${esc(id)}-connector-menu">+ 添加连接器</button>
               <div class="picker-menu" id="${esc(id)}-connector-menu" data-connector-menu hidden>
                 ${connectors.map(c => `<button type="button" class="picker-item${selected.has(c.id) ? " is-picked" : ""}" data-connector-pick="${esc(c.id)}" data-name="${esc(c.name)}" data-kind="${esc(c.kind)}"${selected.has(c.id) ? " disabled" : ""}>
                   <span class="truncate">${esc(c.name)}</span><span class="pill">${esc(c.kind)}</span>
-                </button>`).join("") || `<div class="picker-empty">没有可用采集 Skill</div>`}
+                </button>`).join("") || `<div class="picker-empty">没有可用连接器</div>`}
               </div>
             </div>
             <div class="connector-hidden" data-connector-hidden>
@@ -289,9 +289,9 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
             </div>
           </div>
           ${staleSelected.length
-            ? `<div class="note warn">这个频道还引用着 ${staleSelected.length} 个已停用或已移除的采集 Skill${staleNames.length ? `（${esc(staleNames.join("、"))}）` : ""}。它们当前不可用；请重新选择已批准的 Skill。旧连接器历史引用不会删除。</div>`
+            ? `<div class="note warn">这个频道还引用着 ${staleSelected.length} 个已停用或已移除的连接器${staleNames.length ? `（${esc(staleNames.join("、"))}）` : ""}。它们当前不可用；请重新选择已批准的连接器。旧连接器历史引用不会删除。</div>`
             : ""}
-          <span class="hint">点「添加采集 Skill」从下拉里挑选；点胶囊上的 × 移除。</span>
+          <span class="hint">点「添加连接器」从下拉里挑选；点胶囊上的 × 移除。</span>
         </div>
         <div class="field">
           <label>采集时间（${esc(timeZone)}）</label>
@@ -367,7 +367,7 @@ function reminderRow(reminder, index) {
   </div>`;
 }
 
-/** 已选采集 Skill胶囊。 */
+/** 已选连接器胶囊。 */
 function connectorChip(connector) {
   return `<span class="connector-tag" data-connector-chip="${esc(connector.id)}">${esc(connector.name)}<span class="pill">${esc(connector.kind)}</span><button type="button" class="tag-remove" data-remove-connector="${esc(connector.id)}" aria-label="移除 ${esc(connector.name)}">×</button></span>`;
 }
@@ -454,7 +454,7 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
   const dayNames = [["mon", "周一"], ["tue", "周二"], ["wed", "周三"], ["thu", "周四"], ["fri", "周五"], ["sat", "周六"], ["sun", "周日"]];
   const busy = runs.some(r => ["queued", "collecting", "writing"].includes(r.state));
   const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
-  // 与列表页同一口径：已停用的采集 Skill不能出现在编辑器里，否则选择一个已停用的来源会保存失败。
+  // 与列表页同一口径：已停用的连接器不能出现在编辑器里，否则选择一个已停用的来源会保存失败。
   const selectable = allConnectors.filter(row => row.available);
   const knownConnectorNames = Object.fromEntries(allConnectors.map(row => [row.id, row.name]));
 
@@ -517,7 +517,7 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
               <dt>状态</dt><dd>${enabledBadge(channel.enabled)}</dd>
               <dt>时间表</dt><dd>${esc(scheduleText)}</dd>
               <dt>时区</dt><dd>${esc(ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai")}</dd>
-              <dt>采集 Skill</dt><dd>${[...enabledIds].length ? [...enabledIds].map(id => {
+              <dt>连接器</dt><dd>${[...enabledIds].length ? [...enabledIds].map(id => {
                   const row = allConnectors.find(c => c.id === id);
                   if (!row) return `<span class="pill">${esc(id.slice(0, 8))}（未知）</span>`;
                   return !row.available
@@ -530,7 +530,7 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
             <div class="form-actions" style="margin-top:16px;justify-content:flex-start">
               <form method="post" action="/admin/channels/${esc(channel.id)}/run"><button class="btn accent sm" ${busy ? "disabled" : ""}>立即运行一期</button></form>
             </div>
-            ${channel.collection_paused_reason ? `<div class="note warn" style="margin-top:12px">采集已暂停：${esc(channel.collection_paused_reason)}。请绑定已批准的采集 Skill 后手动启用。历史来源和日报保留。</div>`:""}
+            ${channel.collection_paused_reason ? `<div class="note warn" style="margin-top:12px">采集已暂停：${esc(channel.collection_paused_reason)}。请绑定已批准的连接器后手动启用。历史来源和日报保留。</div>`:""}
             ${busy ? `<div class="note" style="margin-top:12px">运行进行中，频道暂时不可编辑。</div>` : ""}
           </div>
         </section>
@@ -663,7 +663,7 @@ export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null
             { label: "邮箱", cls: "mono", optional: true, cell: u => (u.email ? esc(u.email) : `<span class="meta">—</span>`) },
             { label: "档位", cell: u => {
                 const tier = u.tier || "free";
-                const cls = tier === "admin" ? "live" : (tier === "ultra" ? "ok" : "neutral");
+                const cls = tier === "admin" ? "live" : (tier === "pro" ? "ok" : "neutral");
                 return `<span class="badge ${cls}">${esc(tier)}</span>`;
               } },
             { label: "改档位", cls: "nowrap", cell: u => `<form method="post" action="/admin/users/${esc(u.id)}/tier" class="tier-form">
@@ -824,7 +824,7 @@ export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = nu
     ${secretMissing ? `<section class="card" style="margin-bottom:16px;border-color:#fecaca">
       <div class="card-head" style="background:var(--negative-soft);border-color:#fecaca"><h2>加密密钥未配置</h2></div>
       <div class="card-pad">
-        <div class="note">服务没有 <code>REACH_CREDENTIAL_KEY</code>，因此下面两张卡片的密码与 secret <b>无论填什么都会保存失败</b>；采集 Skill凭据同理。</div>
+        <div class="note">服务没有 <code>REACH_CREDENTIAL_KEY</code>，因此下面两张卡片的密码与 secret <b>无论填什么都会保存失败</b>；连接器凭据同理。</div>
         <div class="note" style="margin-top:10px">在 <code>/etc/reach-news/env</code> 里加一行，然后重启服务：<br><code class="mono">REACH_CREDENTIAL_KEY=$(openssl rand -hex 32)</code></div>
       </div>
     </section>` : ""}
@@ -968,7 +968,7 @@ export function agentsPage(ctx, { ok = "", bad = "" } = {}) {
           <div class="field">
             <label for="ap-${esc(item.role)}">提示词（当前生效）</label>
             <textarea class="inp mono-prompt" id="ap-${esc(item.role)}" name="prompt" rows="12" spellcheck="false">${esc(item.prompt)}</textarea>
-            <span class="hint">占位符：<code>{{channel}}</code> 频道名、<code>{{prompt}}</code> 频道方向、<code>{{tone}}</code> 口吻、<code>{{skill}}</code> 采集 Skill（仅采集 agent）。</span>
+            <span class="hint">占位符：<code>{{channel}}</code> 频道名、<code>{{prompt}}</code> 频道方向、<code>{{tone}}</code> 口吻、<code>{{skill}}</code> 连接器（仅采集 agent）。</span>
           </div>
           <div class="form-actions" style="justify-content:flex-start;gap:8px">
             <button class="btn primary">保存</button>
@@ -995,8 +995,9 @@ export function agentsPage(ctx, { ok = "", bad = "" } = {}) {
  *
  * 上传按项目既有约定放在弹窗里；列表页只留一个触发按钮，避免常驻表单挤占版面。
  */
-export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
-  const rows = listSkills(ctx.db);
+export function skillsPage(ctx, { ok = "", bad = "", detail = null, connectorsOnly = false } = {}) {
+  const rows = listSkills(ctx.db).filter(s=>!connectorsOnly||s.agents.includes("collector"));
+  const basePath=connectorsOnly?"/admin/connectors":"/admin/skills";
   const agentLabel = { channel: "主", collector: "采集", writer: "写作" };
 
   const detailFiles = detail ? ctx.all("SELECT path, size, content FROM skill_files WHERE skill_id=? ORDER BY path", detail.id) : [];
@@ -1018,7 +1019,7 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
     </div></section>`:"";
   const iconUrl=detail?collectorIconUrl(ctx.db,detail.id):null;
   const iconPanel=detail?.agents.includes('collector')?`<section class="card" style="margin-bottom:16px">
-    <div class="card-head"><h2>采集器图标 · SVG</h2></div>
+    <div class="card-head"><h2>连接器图标 · SVG</h2></div>
     <div class="card-pad"><div style="display:flex;align-items:center;gap:16px;margin-bottom:16px">
       ${iconUrl?`<img class="collector-icon" src="${esc(iconUrl)}" alt="${esc(detail.name)} 图标" width="48" height="48">`:`<span class="meta">未配置图标，客户端使用默认样式</span>`}
       <span class="hint">只作展示。更换图标不会改变 Skill 版本或脚本审批。</span></div>
@@ -1033,7 +1034,7 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
         <h2>${esc(detail.name)}</h2>
         <span class="row-actions">
           ${detail.enabled ? `<span class="badge ok">启用</span>` : `<span class="badge neutral">停用</span>`}
-          <a class="btn sm quiet" href="/admin/skills">关闭</a>
+          <a class="btn sm quiet" href="${basePath}">关闭</a>
         </span>
       </div>
       <div class="card-body">
@@ -1065,12 +1066,13 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
       </div>
     </section>` : "";
 
-  const needsAttention = rows.some(skill => !skill.agents.length || !skill.enabled);
+  const attention = skill=>!skill.agents.length||!skill.enabled||(connectorsOnly&&!collectorSkillStatus(ctx.db,skill.id).available);
+  const needsAttention = rows.some(attention);
 
   const listRows = rows.length
     ? `<div class="rows">${rows.map(skill => `<div class="row">
         <div class="t">
-          <a class="cell-link truncate" href="/admin/skills?view=${esc(skill.id)}" title="${esc(skill.name)}">${collectorIconUrl(ctx.db,skill.id)?`<img class="collector-icon" width="24" height="24" alt="" src="${esc(collectorIconUrl(ctx.db,skill.id))}"> `:""}${esc(skill.name)}</a>
+          <a class="cell-link truncate" href="${basePath}?view=${esc(skill.id)}" title="${esc(skill.name)}">${collectorIconUrl(ctx.db,skill.id)?`<img class="collector-icon" width="24" height="24" alt="" src="${esc(collectorIconUrl(ctx.db,skill.id))}"> `:""}${esc(skill.name)}</a>
           <small class="truncate" title="${esc(skill.description)}">${esc(skill.description)}</small>
         </div>
         <div class="row-actions">
@@ -1078,7 +1080,8 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
             ? skill.agents.map(a => `<span class="pill">${esc(agentLabel[a] || a)}</span>`).join("")
             : `<span class="badge neutral">未指定 agent</span>`}
           ${skill.enabled ? `<span class="badge ok">启用</span>` : `<span class="badge neutral">停用</span>`}
-          <a class="btn sm" href="/admin/skills?view=${esc(skill.id)}">查看详情</a>
+          ${connectorsOnly&&!collectorSkillStatus(ctx.db,skill.id).available?`<span class="badge warn">${esc(collectorSkillStatus(ctx.db,skill.id).message)}</span>`:""}
+          <a class="btn sm" href="${basePath}?view=${esc(skill.id)}">查看详情</a>
           <form method="post" action="/admin/skills/${esc(skill.id)}/toggle" style="display:inline">
             <button class="btn sm quiet">${skill.enabled ? "停用" : "启用"}</button>
           </form>
@@ -1089,8 +1092,8 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
         </div>
       </div>`).join("")}</div>`
     : `<div class="empty-inline">
-        <div class="empty-title">还没有技能</div>
-        <div class="empty-sub">把 SKILL.md 与附属文件打成一个 zip，点右上角「上传技能」导入。</div>
+        <div class="empty-title">${connectorsOnly?"还没有连接器":"还没有技能"}</div>
+        <div class="empty-sub">把 SKILL.md 与附属文件打成一个 zip，${connectorsOnly?"点右上角「上传连接器」导入，底层使用 Skill 包。":"点右上角「上传技能」导入。"}</div>
       </div>`;
 
   const body = `
@@ -1099,25 +1102,25 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
     ${iconPanel}
     ${approvalPanel}
     ${needsAttention ? `<div class="note" style="margin-bottom:12px">
-      有 ${rows.filter(r => !r.agents.length || !r.enabled).length} 个技能还没有生效：
-      点技能名进入详情，指定生效到哪个 agent 并启用后，它才会进入对应 agent 的上下文。
+      有 ${rows.filter(attention).length} 个${connectorsOnly?"连接器":"技能"}还没有生效：
+      ${connectorsOnly?"进入详情启用，并审查批准当前包版本的入口脚本后，才可在频道中选择。更新包后需要重新批准。":"点技能名进入详情，指定生效到哪个 agent 并启用后，它才会进入对应 agent 的上下文。"}
     </div>` : ""}
     <section class="card">
       <div class="card-head">
-        <h2>技能</h2>
+        <h2>${connectorsOnly?"连接器":"技能"}</h2>
         <span class="meta">${rows.length} 个</span>
       </div>
       <div class="${rows.length ? "card-body tight" : "card-body"}">${listRows}</div>
     </section>
 
-    ${uploadSkillModal()}`;
+    ${uploadSkillModal(connectorsOnly)}`;
 
   return pageShell(ctx, {
-    active: "skills",
-    title: "技能",
+    active: connectorsOnly?"connectors":"skills",
+    title: connectorsOnly?"连接器":"技能",
     eyebrow: "配置",
-    description: "技能是写给 agent 的指令：平时只加载名称与说明，需要时才取正文。",
-    actions: modalButton({ id: "modal-skill-upload", label: "上传技能" }),
+    description: connectorsOnly?"连接器由采集 Skill 实现，每个连接器派发一个独立子采集 Agent。图标、凭据与执行许可由此管理。":"技能是写给 agent 的指令：平时只加载名称与说明，需要时才取正文。",
+    actions: modalButton({ id: "modal-skill-upload", label: connectorsOnly?"上传连接器":"上传技能" }),
     body,
   });
 }
@@ -1128,11 +1131,11 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null } = {}) {
  * 原生 input[type=file] 保留但视觉隐藏——它负责真正的文件选择与表单提交，
  * 可见的虚线区域只是它的外观与拖拽落点。
  */
-function uploadSkillModal() {
+function uploadSkillModal(connectorsOnly=false) {
   return `<dialog class="modal" id="modal-skill-upload" aria-labelledby="modal-skill-upload-title">
-    <form method="post" action="/admin/skills/import" enctype="multipart/form-data" class="modal-form" data-upload-form>
+    <form method="post" action="/admin/skills/import${connectorsOnly?"?role=collector":""}" enctype="multipart/form-data" class="modal-form" data-upload-form>
       <div class="modal-head">
-        <h2 id="modal-skill-upload-title">上传技能</h2>
+        <h2 id="modal-skill-upload-title">${connectorsOnly?"上传连接器":"上传技能"}</h2>
         <button type="button" class="modal-close" data-modal-close aria-label="关闭">×</button>
       </div>
       <div class="modal-body">
@@ -1318,7 +1321,7 @@ export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
                     <span class="pill">${esc(i.connector_id.slice(0, 8))}</span>
                   </div>`)
                   .join("")}</div>`
-              : emptyBlock("这次运行没有采集到素材", "可能是采集 Skill没有返回内容。")
+              : emptyBlock("这次运行没有采集到素材", "可能是连接器没有返回内容。")
           }
         </section>
       </div>
@@ -1552,7 +1555,7 @@ export function briefDetailPage(ctx, { brief, ok = "", bad = "" } = {}) {
                     <h4>${target ? `<a href="${esc(target.url)}" target="_blank" rel="noreferrer">${esc(it.title || "未命名条目")}</a>` : esc(it.title || "未命名条目")}</h4>
                     <p>${esc(it.summary || "")}</p>
                   </div>`;
-                }).join("") || `<div class="sec-item"><p class="mono">这个采集 Skill本期没有条目</p></div>`}
+                }).join("") || `<div class="sec-item"><p class="mono">这个连接器本期没有条目</p></div>`}
               </div>`;
               }).join("") || emptyBlock("这一期没有结构化分节")}
             </div>

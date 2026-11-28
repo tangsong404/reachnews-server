@@ -46,7 +46,7 @@ export function collectorTools({db,runId,cap,workspace,recorder,traceId,signal,s
     }
   }});
   const tools=[
-    tool('read_skill','读取本任务唯一绑定的采集技能和附件',Type.Object({name:Type.Optional(Type.String()),file:Type.Optional(Type.String())}),async p=>{
+    tool('read_skill','读取本任务唯一绑定的连接器和附件',Type.Object({name:Type.Optional(Type.String()),file:Type.Optional(Type.String())}),async p=>{
       if(p.name&&p.name!==cap.name&&p.name!==cap.id)throw new Error('只能读取本任务绑定的技能');read=true;
       if(p.file){const file=cap.files.find(f=>f.path===p.file);if(!file)throw new Error('附件不存在');return {path:file.path,content:file.content.slice(0,40000),truncated:file.content.length>40000};}
       return {name:cap.name,version:cap.version,body:cap.body,scripts:cap.scripts,files:cap.files.map(f=>({path:f.path,size:Buffer.byteLength(f.content)})),workDirectory:'/work'};

@@ -282,13 +282,13 @@ test("admin pages render traces, sub-agent drill-down and read-only connectors",
     assert.ok(childHtml.includes(`/admin/runs/${runId}`), "子 agent 详情能回到主 agent");
 
     const connectorsRes = await get("/admin/connectors");
-    assert.equal(connectorsRes.status,303);
-    assert.match(connectorsRes.headers.get("location"),/^\/admin\/skills/);
-    const connectorsHtml = await (await get("/admin/skills")).text();
+    assert.equal(connectorsRes.status,200);
+    const connectorsHtml = await connectorsRes.text();
+    assert.match(connectorsHtml,/<h1>连接器<\/h1>/);
     assert.doesNotMatch(connectorsHtml, /新建连接器/, "不得提供新建入口");
     assert.doesNotMatch(connectorsHtml, /name="kind"/, "定义性字段不可编辑");
     assert.doesNotMatch(connectorsHtml, /name="url"/, "定义性字段不可编辑");
-    assert.match(connectorsHtml, /上传技能/, "来源改由用户提供Skill");
+    assert.match(connectorsHtml, /上传连接器/, "产品名连接器，底层仍用用户提供Skill");
 
     const briefHtml = await (await get(`/admin/briefs/${briefId}`)).text();
     // 日报详情拆成两块：精写正文 + 本期全部素材（按来源连接器分组，供核对）。

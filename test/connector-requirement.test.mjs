@@ -29,6 +29,16 @@ test('new collector enumeration is safe, old directory is empty',async()=>{
  for(const s of list.body.items){assert.equal(s.available,true);assert.equal(typeof s.description,'string');assert.equal(s.body,undefined);assert.equal(s.keys,undefined);assert.equal(s.scripts,undefined);}
  assert.deepEqual((await call('GET','/api/v1/connectors')).body.items,[]);
 });
+test('connector page retains product name and import/actions keep connector context',async()=>{
+ const page=await fetch(base+'/admin/connectors',{headers:{cookie}});assert.equal(page.status,200);const html=await page.text();assert.match(html,/<h1>连接器<\/h1>/);assert.match(html,/上传连接器/);assert.match(html,/配置/);
+ const markdown='---\nname: terminology-connector\ndescription: connector naming test\n---\nRun the approved script.';
+ const form=new FormData();form.set('zip',new Blob([skillZip({'terminology-connector/SKILL.md':markdown,'terminology-connector/scripts/fetch.py':'print(1)'})]),'connector.zip');
+ const upload=await fetch(base+'/admin/skills/import?role=collector',{method:'POST',redirect:'manual',headers:{cookie},body:form});assert.match(upload.headers.get('location'),/^\/admin\/connectors/);
+ const db=openDatabase(file);const s=db.prepare("SELECT * FROM skills WHERE name='terminology-connector'").get();assert.equal(s.agents,'collector');assert.equal(s.enabled,0);db.close();
+ const enabled=await admin(`/admin/skills/${s.id}/toggle`,{});assert.match(enabled.headers.get('location'),/^\/admin\/connectors/);
+ const after=await fetch(base+'/admin/connectors',{headers:{cookie}}).then(r=>r.text());assert.match(after,/版本尚未批准/);assert.match(after,/审查批准/);
+ const removed=await admin(`/admin/skills/${s.id}/delete`,{});assert.match(removed.headers.get('location'),/^\/admin\/connectors/);
+});
 test('legacy source mutations are explicit migration errors',async()=>{
  const old=await call('POST','/api/v1/channels',{name:'old',prompt:'p',connectorIds:[TEST_COLLECTORS[0].id]});
  assert.equal(old.status,400);assert.equal(old.body.error.code,'collector_migration_required');

@@ -5,16 +5,16 @@
  * 之前项目里吃过的亏：时间表校验只加在一个写入口，另一条路径照样把越界值落库。
  * 档位同理——如果「free 能建几个频道」散落在三处，改一处就会漏。
  *
- * 三档（没有 pro）：
+ * 三档（付费档统一为 pro）：
  * - admin：后台账号，什么都不限
  * - free：能订阅、能用 Ask、自建 1 条，没有日报配图
- * - ultra：能订阅、能用 Ask、自建 10 条，含日报配图（与将来的语音博客）
+ * - pro：能订阅、能用 Ask、自建 10 条，含日报配图（与将来的语音博客）
  */
 
-export const TIERS = Object.freeze(["admin", "free", "ultra"]);
+export const TIERS = Object.freeze(["admin", "free", "pro"]);
 
 /** 邀请码只能生成这两档；admin 不能通过邀请码获得。 */
-export const INVITE_TIERS = Object.freeze(["free", "ultra"]);
+export const INVITE_TIERS = Object.freeze(["free", "pro"]);
 
 export const DEFAULT_TIER = "free";
 
@@ -35,9 +35,9 @@ const PLANS = Object.freeze({
     briefImages: false,
     description: "可订阅与 Ask，自建 1 条频道或事件；无日报配图",
   },
-  ultra: {
-    id: "ultra",
-    label: "Ultra",
+  pro: {
+    id: "pro",
+    label: "Pro",
     channelLimit: 10,
     ask: true,
     briefImages: true,

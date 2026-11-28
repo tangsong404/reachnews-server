@@ -30,13 +30,13 @@ export function collectorPackage(db, skillId) {
 function approvalRow(db, id) { return db.prepare("SELECT * FROM collector_skill_approvals WHERE skill_id=?").get(id); }
 export function collectorSkillStatus(db, skillId) {
   const pkg = collectorPackage(db, skillId);
-  if (!pkg) return { id: skillId, iconUrl: null, available: false, reason: "skill_not_found", message: "采集技能不存在" };
+  if (!pkg) return { id: skillId, iconUrl: null, available: false, reason: "skill_not_found", message: "连接器不存在" };
   let reason = null;
   const approval = approvalRow(db, skillId);
   if (!pkg.enabled) reason = "skill_disabled";
   else if (!pkg.agents.includes("collector")) reason = "collector_role_required";
   else if (!approval || approval.package_hash !== pkg.version) reason = "skill_approval_required";
-  const messages = { skill_disabled: "采集技能已停用", collector_role_required: "技能未绑定采集角色", skill_approval_required: "技能版本尚未批准执行" };
+  const messages = { skill_disabled: "连接器已停用", collector_role_required: "技能未绑定采集角色", skill_approval_required: "技能版本尚未批准执行" };
   return { id: pkg.id, name: pkg.name, description: pkg.description, iconUrl: collectorIconUrl(db,pkg.id), version: pkg.version, available: !reason, reason, message: messages[reason] || "可用" };
 }
 export function listCollectorSkills(db, { includeUnavailable = false } = {}) {
@@ -48,7 +48,7 @@ export function validateCollectorSkillIds(db, ids, { required = true } = {}) {
   if (!Array.isArray(ids) || ids.some(id => typeof id !== "string")) throw fail("invalid_collector_skill", "collectorSkillIds 必须是技能 ID 数组");
   const distinct = [...new Set(ids)];
   for (const id of distinct) { const s = collectorSkillStatus(db, id); if (!s.available) throw fail("invalid_collector_skill", s.message); }
-  if (required && !distinct.length) throw fail("collector_skill_required", "请至少绑定一个已批准的采集 Skill");
+  if (required && !distinct.length) throw fail("collector_skill_required", "请至少绑定一个已批准的连接器");
   return distinct;
 }
 const FORBIDDEN_ENV = /^(?:PATH|HOME|SHELL|ENV|BASH_ENV|IFS|LANG|LC_.*|TZ|SHELLOPTS|BASHOPTS|PS[0-9]|GCONV_PATH|LOCPATH|OPENSSL_CONF|GLIBC_TUNABLES|LD_.*|DYLD_.*|PYTHON.*|NODE.*|BUN.*|DENO.*|.*PROXY|REACH_.*|LLM_.*|DB_PATH|PORT|PWD|TMP.*|SSL_CERT.*|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)$/i;

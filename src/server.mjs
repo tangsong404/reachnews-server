@@ -452,13 +452,15 @@ async function adminPost(req, res, path, query) {
   }
   // zip 上传是 multipart：必须在 formBody 消费请求体之前单独处理。
   if (path === "/admin/skills/import") {
+    const connectorImport=query.searchParams.get("role")==="collector";
+    const importPage=connectorImport?"/admin/connectors":"/admin/skills";
     let uploaded;
     try {
       uploaded = await multipartFile(req, "zip");
     } catch (error) {
-      return backWith(res, "/admin/skills", "error", `读取上传失败：${error.message}`);
+      return backWith(res, importPage, "error", `读取上传失败：${error.message}`);
     }
-    if (!uploaded) return backWith(res, "/admin/skills", "error", "没有收到 zip 文件");
+    if (!uploaded) return backWith(res, importPage, "error", "没有收到 zip 文件");
     try {
       const { skills, rejected } = extractSkillsFromZip(uploaded.buffer, { parseAndValidate: parseAndValidateSkill });
       let imported=0;
@@ -469,7 +471,7 @@ async function adminPost(req, res, path, query) {
       for(const skill of skills){
         const skillId = saveSkill(db, {
           name: skill.name, description: skill.description, body: skill.body,
-          frontmatter: skill.frontmatter, agents: [], enabled: false, source: "zip",
+          frontmatter: skill.frontmatter, agents: query.searchParams.get("role")==="collector"?["collector"]:[], enabled: false, source: "zip",
         });
         replaceSkillFiles(db,skillId,skill.files);
         imported += 1;
@@ -484,12 +486,12 @@ async function adminPost(req, res, path, query) {
       audit(user.id, "skill.import", "skill", null, { imported, rejected: rejected.length });
       if (!imported) {
         const why = rejected.map(item => `${item.dir}：${item.error}`).join("；");
-        return backWith(res, "/admin/skills", "error", `没有导入任何技能。${why}`);
+        return backWith(res, importPage, "error", `没有导入任何技能。${why}`);
       }
       const tail = rejected.length ? `；跳过 ${rejected.length} 个（${rejected.map(item => `${item.dir}：${item.error}`).join("；")}）` : "";
-      return backWith(res, "/admin/skills", "ok", `已导入 ${imported} 个技能（默认停用，请指定生效 agent 后启用）${tail}`);
+      return backWith(res, importPage, "ok", connectorImport?`已导入 ${imported} 个连接器（默认停用，请启用并审查批准脚本版本后绑定频道）${tail}`:`已导入 ${imported} 个技能（默认停用，请指定生效 agent 后启用）${tail}`);
     } catch (error) {
-      return backWith(res, "/admin/skills", "error", `导入被拒绝：${error.message}`);
+      return backWith(res, importPage, "error", `导入被拒绝：${error.message}`);
     }
   }
 
@@ -616,7 +618,7 @@ async function adminPost(req, res, path, query) {
     return backWith(res, `/admin/channels/${row.channel_id}`, "ok", "已触发重新生成，将产出新的一期");
   }
 
-  if(path.startsWith("/admin/connectors/"))return backWith(res,"/admin/skills","error","内置连接器已下线，请配置采集 Skill");
+  if(path.startsWith("/admin/connectors/"))return backWith(res,"/admin/skills","error","内置连接器已下线，请配置连接器");
 
   if (path === "/admin/providers") {
     if (!input.name) return backWithDraft(res, "/admin/providers", "error", "名称必填", user.id, "modal-provider", { name: "", baseUrl: input.baseUrl || "", kind: input.kind || "" });
@@ -721,7 +723,7 @@ async function adminPost(req, res, path, query) {
     if (!skill) return backWith(res, "/admin/skills", "error", "技能不存在");
     setSkillEnabled(db, skill.id, !skill.enabled);
     audit(user.id, skill.enabled ? "skill.disable" : "skill.enable", "skill", skill.id);
-    return backWith(res, "/admin/skills", "ok", skill.enabled ? `已停用「${skill.name}」` : `已启用「${skill.name}」`);
+    return backWith(res, skill.agents.includes("collector")?"/admin/connectors":"/admin/skills", "ok", skill.enabled ? `已停用「${skill.name}」` : `已启用「${skill.name}」`);
   }
 
   const skillDelete = path.match(/^\/admin\/skills\/([^/]+)\/delete$/);
@@ -731,7 +733,7 @@ async function adminPost(req, res, path, query) {
     deleteSkill(db, skill.id);
     removeSkillDir(skill.name);
     audit(user.id, "skill.delete", "skill", skill.id, { name: skill.name });
-    return backWith(res, "/admin/skills", "ok", `已删除技能「${skill.name}」及其附属文件`);
+    return backWith(res, skill.agents.includes("collector")?"/admin/connectors":"/admin/skills", "ok", `已删除${skill.agents.includes("collector")?"连接器":"技能"}「${skill.name}」及其附属文件`);
   }
 
   // 生成邀请码：码值只在这次响应里出现，列表随后只有前缀。
@@ -896,7 +898,10 @@ async function adminGet(req, res, path, query) {
   }
   if (path === "/admin/briefs") return wrap(briefsPage(ctx, { ok, bad }));
   if (path === "/admin/runs") return wrap(runsPage(ctx, { query: Object.fromEntries(query.searchParams) }));
-  if(path==="/admin/connectors")return redirect(res,"/admin/skills?ok="+encodeURIComponent("内置连接器已下线，请上传并批准采集 Skill"));
+  if(path==="/admin/connectors"){
+    const viewId=query.searchParams.get('view');const detail=viewId?getSkill(db,viewId):null;
+    return wrap(skillsPage(ctx,{ok,bad,detail:detail?.agents.includes('collector')?detail:null,connectorsOnly:true}));
+  }
   if (path === "/admin/providers") {
     const draft = takeFormDraft(query.searchParams.get("draft"));
     ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
@@ -924,7 +929,7 @@ async function adminGet(req, res, path, query) {
   if (path === "/admin/skills") {
     const viewId = query.searchParams.get("view");
     const detail = viewId ? getSkill(db, viewId) : null;
-    return wrap(skillsPage(ctx, { ok, bad, detail }));
+    return wrap(skillsPage(ctx, { ok, bad, detail, connectorsOnly: Boolean(detail?.agents.includes('collector')) }));
   }
 
   const channelMatch = path.match(/^\/admin\/channels\/([^/]+)$/);
@@ -975,7 +980,7 @@ async function route(req, res) {
   const iconAsset=path.match(/^\/api\/v1\/collector-skills\/([^/]+)\/icon\.svg$/);
   if(iconAsset&&['GET','HEAD'].includes(method)){
     const icon=readCollectorIcon(db,iconAsset[1]);
-    if(!icon)return error(res,404,'collector_icon_not_found','采集器未配置图标');
+    if(!icon)return error(res,404,'collector_icon_not_found','连接器未配置图标');
     const etag='"'+icon.version+'"';
     const headers={'content-type':'image/svg+xml; charset=utf-8','x-content-type-options':'nosniff','content-security-policy':"default-src 'none'; style-src 'none'; script-src 'none'; sandbox",'cache-control':'public, max-age=0, must-revalidate','etag':etag};
     if(req.headers['if-none-match']===etag){res.writeHead(304,headers);return res.end();}
@@ -1040,7 +1045,7 @@ async function route(req, res) {
       }
       if(method==="GET"&&path==="/admin/api/collector-skills")return json(res,200,pageFrom(req,listCollectorSkills(db,{includeUnavailable:true})));
       if(method==="GET"&&path==="/admin/api/connectors")return json(res,200,pageFrom(req,[]));
-      if(path.startsWith("/admin/api/connectors"))return error(res,410,"collectors_removed","内置连接器已下线，请使用采集 Skill");
+      if(path.startsWith("/admin/api/connectors"))return error(res,410,"collectors_removed","内置连接器已下线，请使用连接器");
       // 预设已下线：订阅是关系而不是频道类型。公开状态用 PATCH /admin/api/channels/:id 的 published 字段。
       if (path === "/admin/api/presets") return error(res, 404, "presets_removed", "预设已移除；请用频道列表的 published 字段管理公开状态");
       if (method === "GET" && path === "/admin/api/providers") return json(res, 200, pageFrom(req, listRows("SELECT * FROM model_providers ORDER BY created_at DESC").map(safeProvider)));

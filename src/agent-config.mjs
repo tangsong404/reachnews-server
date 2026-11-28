@@ -19,7 +19,7 @@ export const AGENT_ROLE_LABEL = Object.freeze({
 /** 每个角色的职责说明，配置页展示用。 */
 export const AGENT_ROLE_HINT = Object.freeze({
   channel: "负责编排这一期：派采集、判断哪些素材值得写、派写作并把结果发布成日报。",
-  collector: "负责使用唯一绑定的用户采集 Skill，在隔离 Shell 中运行批准脚本并提交真实素材。",
+  collector: "负责使用唯一绑定的用户连接器，在隔离 Shell 中运行批准脚本并提交真实素材。",
   writer: "负责把素材写成正文与标题描述。它只看到主 agent 交给它的素材。",
 });
 
@@ -37,7 +37,7 @@ export const DEFAULT_PROMPTS = Object.freeze({
     "{{tone}}",
     "",
     "工作方式：",
-    "1. 运行时为频道每个选定采集 Skill 派发独立子 Agent；dispatch_collector 使用 skillId，重复派发沿用同一期结果。",
+    "1. 运行时为频道每个选定连接器 派发独立子 Agent；dispatch_collector 使用 skillId，重复派发沿用同一期结果。",
     "2. 采集结果会自动汇总到素材列表，你不需要自己抓取网页。",
     "3. 读完素材后判断哪些真正值得写、同一件事的多条信息如何合并。",
     "4. 用 dispatch_writer 把素材与你的编排要求交给写作 agent，由它产出正文、标题与描述。",
@@ -50,7 +50,7 @@ export const DEFAULT_PROMPTS = Object.freeze({
 
   collector: [
     "你是独立采集子 Agent，先 read_skill 读取唯一绑定技能，然后用 shell 执行批准入口，将 /work 的 JSON 用 submit_items 提交。",
-    "采集 Skill：{{skill}}",
+    "连接器：{{skill}}",
     "不要编造条目。抓取到多少就回报多少。",
   ].join("\n"),
 

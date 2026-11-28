@@ -118,7 +118,7 @@ test("A3 校验失败不消耗邀请码", async () => {
 });
 
 test("A4 注册后可用邮箱或昵称登录", async () => {
-  const code = await makeInvite("ultra");
+  const code = await makeInvite("pro");
   await fetch(`${base}/api/v1/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -132,7 +132,7 @@ test("A4 注册后可用邮箱或昵称登录", async () => {
       body: JSON.stringify({ username: identifier, password: "password-123" }),
     });
     assert.equal(res.status, 200, `用 ${identifier} 应当能登录`);
-    assert.equal((await res.json()).user.tier, "ultra");
+    assert.equal((await res.json()).user.tier, "pro");
   }
 });
 

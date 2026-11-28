@@ -86,7 +86,7 @@ test("schedule storage format is unchanged by the new input", () => {
   db.close();
 });
 
-/* --------------------------------------------- A4 采集 Skill胶囊 */
+/* --------------------------------------------- A4 连接器胶囊 */
 
 test("connector picker is chips plus a dropdown, no multi-select", () => {
   const { db, user } = fixture();
@@ -209,11 +209,11 @@ test("settlement tolerates a run already finished elsewhere", () => {
   db.close();
 });
 
-/* ---------------------------------------- 失效采集 Skill引用不能挡住保存 */
+/* ---------------------------------------- 失效连接器引用不能挡住保存 */
 
-test("编辑器不提交界面上看不见的采集 Skill（旧实例残留）", () => {
+test("编辑器不提交界面上看不见的连接器（旧实例残留）", () => {
   const { db, user } = fixture();
-  // 模拟升级前的老频道：还挂着已被标记为 removed 的旧采集 Skill。
+  // 模拟升级前的老频道：还挂着已被标记为 removed 的旧连接器。
   db.prepare("INSERT INTO connectors(id,name,kind,config_json,enabled,removed,source,created_at) VALUES(?,?,?,?,1,1,'unknown',?)")
     .run("legacy-connector", "旧实例", "hn", "{}", new Date().toISOString());
   const channelId = createChannel(db, user.id, {
@@ -229,11 +229,11 @@ test("编辑器不提交界面上看不见的采集 Skill（旧实例残留）",
   const html = channelEditorModal({ id: "m", users: [{ id: user.id, name: "admin" }], connectors, channel });
 
   // 关键：失效引用既不能出现在隐藏字段里（会让保存被拒），也不能只出现在胶囊里（用户以为它还在）。
-  assert.doesNotMatch(html, /value="legacy-connector"/, "失效采集 Skill不得出现在隐藏字段");
-  assert.doesNotMatch(html, /data-connector-chip="legacy-connector"/, "失效采集 Skill不得渲染成胶囊");
-  assert.match(html, new RegExp(`value="${TEST_COLLECTORS[0].id}"`), "可用采集 Skill必须保留");
-  // 用户要被告知发生了什么，否则只会看到「未选择采集 Skill」。
-  assert.match(html, /已停用或已移除的采集 Skill/, "失效引用要被明确提示");
+  assert.doesNotMatch(html, /value="legacy-connector"/, "失效连接器不得出现在隐藏字段");
+  assert.doesNotMatch(html, /data-connector-chip="legacy-connector"/, "失效连接器不得渲染成胶囊");
+  assert.match(html, new RegExp(`value="${TEST_COLLECTORS[0].id}"`), "可用连接器必须保留");
+  // 用户要被告知发生了什么，否则只会看到「未选择连接器」。
+  assert.match(html, /已停用或已移除的连接器/, "失效引用要被明确提示");
 });
 
 test("只有失效引用时编辑器显示未选择并有提示", () => {
@@ -243,13 +243,13 @@ test("只有失效引用时编辑器显示未选择并有提示", () => {
   const channelId=createChannel(db,user.id,{name:"停用频道",prompt:"p",enabled:false});
   db.prepare("UPDATE channels SET collector_skill_ids_json=? WHERE id=?").run(JSON.stringify(["disabled-connector"]),channelId);
   const channel = db.prepare("SELECT * FROM channels WHERE id=?").get(channelId);
-  // 页面只把「可用」采集 Skill交给编辑器，这里沿用同一口径。
+  // 页面只把「可用」连接器交给编辑器，这里沿用同一口径。
   const connectors = db.prepare("SELECT id,name,kind FROM connectors WHERE removed=0 AND enabled=1 ORDER BY name").all();
 
   const html = channelEditorModal({ id: "m", users: [{ id: user.id, name: "admin" }], connectors, channel });
-  assert.doesNotMatch(html, /value="disabled-connector"/, "已停用采集 Skill不得出现在隐藏字段");
+  assert.doesNotMatch(html, /value="disabled-connector"/, "已停用连接器不得出现在隐藏字段");
   assert.match(html, /data-empty/, "没有可用选择时显示空状态");
-  assert.match(html, /已停用或已移除的采集 Skill/, "要告诉用户原因");
+  assert.match(html, /已停用或已移除的连接器/, "要告诉用户原因");
 });
 
 /* ------------------------------------------- 日报软删除 */
