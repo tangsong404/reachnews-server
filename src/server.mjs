@@ -1085,7 +1085,8 @@ async function route(req, res) {
       let account = null;
       if (purpose === "reset-password" || purpose === "change-password") {
         account = findAccountByIdentifier(db, email);
-        if (!account || account.deleted_at) return json(res, 200, generic);
+        // Email ownership must never be inferred from an email-shaped nickname.
+        if (!account || account.deleted_at || normalizeEmail(account.email) !== email) return json(res, 200, generic);
       }
 
       if (!mailConfigured(db)) {
@@ -1128,7 +1129,7 @@ async function route(req, res) {
 
       const account = findAccountByIdentifier(db, email);
       // 邮箱不存在时也走验证码校验，用统一错误码，避免区分"账号不存在"。
-      if (!account || account.deleted_at) return error(res, 400, "code_mismatch", "验证码不正确，请重新获取");
+      if (!account || account.deleted_at || normalizeEmail(account.email) !== email) return error(res, 400, "code_mismatch", "验证码不正确，请重新获取");
 
       const checked = verifyCode(db, { email, purpose: "reset-password", code });
       if (!checked.ok) return error(res, 400, checked.code, checked.message);
