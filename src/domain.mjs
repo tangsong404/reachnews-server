@@ -146,7 +146,7 @@ export function hashPassword(password) {
 /** 为用户设置或重置密码；只在库中写入哈希。 */
 export function setPassword(db, userId, password) {
   const hash = hashPassword(password);
-  const result = db.prepare("UPDATE users SET password_hash=? WHERE id=?").run(hash, userId);
+  const result = db.prepare("UPDATE users SET password_hash=? WHERE id=? AND deleted_at IS NULL").run(hash, userId);
   if (result.changes === 0) throw new Error("用户不存在");
   return true;
 }
@@ -198,7 +198,7 @@ export function changePassword(db, userId, { currentPassword, newPassword, newPa
   if (!confirm) return { ok: false, status: 400, code: "password_confirm_required", message: "请再次输入新密码" };
   if (newValue !== confirm) return { ok: false, status: 400, code: "password_mismatch", message: "两次输入的密码不一致" };
 
-  const row = db.prepare("SELECT id, password_hash FROM users WHERE id=?").get(userId);
+  const row = db.prepare("SELECT id, password_hash FROM users WHERE id=? AND deleted_at IS NULL").get(userId);
   if (!row) return { ok: false, status: 404, code: "not_found", message: "用户不存在" };
   if (!row.password_hash) return { ok: false, status: 400, code: "password_not_set", message: "该账号尚未设置密码" };
 

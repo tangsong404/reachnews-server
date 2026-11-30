@@ -652,7 +652,8 @@ async function adminPost(req, res, path, query) {
     const name = (input.name || "").trim();
     const password = input.password || "";
     if (password.length < PASSWORD_MIN_LENGTH) return backWithDraft(res, "/admin/users", "error", `密码至少 ${PASSWORD_MIN_LENGTH} 位`, user.id, "modal-reset-password", { name });
-    const target = db.prepare("SELECT id FROM users WHERE name=? ORDER BY created_at LIMIT 1").get(name);
+    // Deleted names can be reused: never reset the earlier deleted identity.
+    const target = db.prepare("SELECT id FROM users WHERE name=? AND deleted_at IS NULL ORDER BY created_at LIMIT 1").get(name);
     if (!target) return backWithDraft(res, "/admin/users", "error", "用户不存在", user.id, "modal-reset-password", { name });
     setPassword(db, target.id, password);
     // 重置密码后失效该用户全部旧会话。
