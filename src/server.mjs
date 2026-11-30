@@ -206,6 +206,11 @@ function pageFrom(req, rows) { const u = new URL(req.url, "http://localhost"); r
  * 传了 viewerId 时补上订阅关系：客户端要能区分「我创建的和「我订阅的」，
  * 并把订阅者自选的颜色渲染出来。
  */
+function channelCreator(row) {
+  if (!row?.published) return null;
+  const creator = db.prepare("SELECT id,name,avatar_path FROM users WHERE id=? AND deleted_at IS NULL").get(row.user_id);
+  return creator ? { id: creator.id, name: creator.name, avatarUrl: creator.avatar_path ? avatarUrlFor(creator.id) : null } : null;
+}
 function channel(row, viewerId = null) {
   if (!row) return null;
   const schedule = parseJson(row.schedule_json, {}); const connectorIds = parseJson(row.connector_ids_json, []);
@@ -218,6 +223,9 @@ function channel(row, viewerId = null) {
   const skillIds=parseJson(row.collector_skill_ids_json,[]);
   const skills=skillIds.map(id=>collectorSkillStatus(db,id));
   const dto = { collectorSkillIds:skillIds,collectorSkills:skills,collectionStatus:{available:skills.length>0&&skills.every(s=>s.available),pausedReason:row.collection_paused_reason||null},id: row.id, name: row.name, prompt: row.prompt, tone: row.tone, schedule, enabled: Boolean(row.enabled), published: Boolean(row.published), connectorIds, connectors, lastBriefAt: last?.created_at || null, kind: row.kind, createdAt: row.created_at, updatedAt: row.updated_at };
+  // Public attribution is deliberately smaller than the authenticated profile.
+  // Private channels and deleted creators never disclose an identity here.
+  dto.creator = channelCreator(row);
   if (viewerId) {
     const mine = row.user_id === viewerId;
     const subscription = mine ? null : db.prepare("SELECT id, color, created_at FROM channel_subscriptions WHERE user_id=? AND channel_id=?").get(viewerId, row.id);
@@ -1609,9 +1617,9 @@ async function route(req, res) {
           [user.id, user.id, since]
         ).map(row => ({ id: row.id, channelId: row.channel_id, title: row.title, createdAt: row.created_at }));
         const channels = listRows(
-          `SELECT c.id,c.name,c.enabled,c.published,c.updated_at FROM channels c WHERE ${VISIBLE_CHANNELS_SQL} AND c.updated_at>? ORDER BY c.updated_at`,
+          `SELECT c.id,c.user_id,c.name,c.enabled,c.published,c.updated_at FROM channels c WHERE ${VISIBLE_CHANNELS_SQL} AND c.updated_at>? ORDER BY c.updated_at`,
           [user.id, user.id, since]
-        ).map(row => ({ id: row.id, name: row.name, enabled: Boolean(row.enabled), published: Boolean(row.published), updatedAt: row.updated_at }));
+        ).map(row => ({ id: row.id, name: row.name, enabled: Boolean(row.enabled), published: Boolean(row.published), creator: channelCreator(row), updatedAt: row.updated_at }));
         return json(res, 200, { briefs, channels });
       }
       return error(res, 404, "not_found", "Endpoint not found");
