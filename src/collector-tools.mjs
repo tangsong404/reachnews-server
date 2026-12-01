@@ -49,13 +49,13 @@ export function collectorTools({db,runId,cap,workspace,recorder,traceId,signal,s
     tool('read_skill','读取本任务唯一绑定的连接器和附件',Type.Object({name:Type.Optional(Type.String()),file:Type.Optional(Type.String())}),async p=>{
       if(p.name&&p.name!==cap.name&&p.name!==cap.id)throw new Error('只能读取本任务绑定的技能');read=true;
       if(p.file){const file=cap.files.find(f=>f.path===p.file);if(!file)throw new Error('附件不存在');return {path:file.path,content:file.content.slice(0,40000),truncated:file.content.length>40000};}
-      return {name:cap.name,version:cap.version,body:cap.body,scripts:cap.scripts,environmentKeys:[...cap.keys],files:cap.files.map(f=>({path:f.path,size:Buffer.byteLength(f.content)})),workDirectory:'/work'};
+      return {name:cap.name,version:cap.version,body:cap.body,scripts:cap.scripts,entrypointCommand:'sh',environmentKeys:[...cap.keys],files:cap.files.map(f=>({path:f.path,size:Buffer.byteLength(f.content)})),workDirectory:'/work'};
     }),
-    tool('shell','在当前采集目录运行批准的脚本或安全查看命令。命令与参数分开；不支持任意 Bash 语法。',Type.Object({command:Type.String(),args:Type.Array(Type.String())}),async p=>{
+    tool('shell','用 command=sh、args=[已批准的 scripts/*.sh, 数据参数] 执行采集，或使用安全查看命令。禁止 sh -c、任意命令文本或其他语言入口。',Type.Object({command:Type.String(),args:Type.Array(Type.String())}),async p=>{
       if(!read)throw new Error('请先读取绑定 Skill 正文');if(++shellCalls>20)throw new Error('本任务 Shell 调用次数已达上限');
       const r=await runCollectorShell(cap,workspace,{...p,env:secrets,signal,egressOptions});
       assertCollectorCapability(db,cap);
-      if(r.ok&&['python3','node'].includes(p.command))shellSucceeded=true;
+      if(r.ok&&p.command==='sh')shellSucceeded=true;
       else if(!r.ok)failures.push(redact(r.error||r.stderr||`退出码 ${r.exitCode}`));
       return r;
     }),

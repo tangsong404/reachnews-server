@@ -16,9 +16,16 @@ test('central credential reaches approved script, never model tools, traces or p
   const root = mkdtempSync(join(tmpdir(), 'environment-exec-'));
   const db = openDatabase(join(root, 'db.sqlite')); seedCollectorSkills(db);
   const id = TEST_COLLECTORS[0].id;
-  const script = `import os,json\ntoken=os.environ['NEWS_TOKEN']\nassert 'LLM_API_KEY' not in os.environ\nassert 'REACH_CREDENTIAL_KEY' not in os.environ\nprint(token)\nopen('result.json','w').write(json.dumps([{'title':'credential fixture','url':'https://example.com/test','content':'content '+token}]))\n`;
-  replaceSkillFiles(db, id, [{ path: 'scripts/fetch.py', content: script }]);
-  approveCollectorSkill(db, id, { version: collectorPackage(db, id).version, scripts: ['scripts/fetch.py'], keys: ['NEWS_TOKEN'] });
+  const script = `set -eu
+[ "\${LLM_API_KEY+x}" != x ]
+[ "\${REACH_CREDENTIAL_KEY+x}" != x ]
+[ ! -e /usr/bin/python3 ]
+[ ! -e /usr/bin/node ]
+printf '%s\\n' "$NEWS_TOKEN"
+printf '[{"title":"credential fixture","url":"https://example.com/test","content":"content %s"}]\\n' "$NEWS_TOKEN" > result.json
+`;
+  replaceSkillFiles(db, id, [{ path: 'scripts/fetch.sh', content: script }]);
+  approveCollectorSkill(db, id, { version: collectorPackage(db, id).version, scripts: ['scripts/fetch.sh'], keys: ['NEWS_TOKEN'] });
   const value = 'private-environment-fixture-987654';
   saveEnvironmentVariable(db, { key: 'NEWS_TOKEN', value, secret: 'fixture-key' });
   setEnvironmentGrants(db, 'NEWS_TOKEN', [id]);
@@ -32,8 +39,9 @@ test('central credential reaches approved script, never model tools, traces or p
     const scope = collectorTools({ db, runId, cap, workspace, recorder, traceId, saved, secret: 'fixture-key' });
     const read = await scope.tools[0].execute('read', {});
     assert.equal(read.isError, false);
+    assert.equal(JSON.parse(read.content[0].text).entrypointCommand, 'sh');
     assert.match(JSON.stringify(read), /NEWS_TOKEN/); assert.doesNotMatch(JSON.stringify(read), /private-environment/);
-    const shell = await scope.tools[1].execute('shell', { command: 'python3', args: ['scripts/fetch.py'] });
+    const shell = await scope.tools[1].execute('shell', { command: 'sh', args: ['scripts/fetch.sh'] });
     assert.equal(shell.isError, false, JSON.stringify(shell));
     assert.match(JSON.stringify(shell), /REDACTED/); assert.doesNotMatch(JSON.stringify(shell), /private-environment/);
     const submit = await scope.tools[2].execute('submit', { path: 'result.json' });
@@ -45,7 +53,7 @@ test('central credential reaches approved script, never model tools, traces or p
     assert.doesNotMatch(JSON.stringify(db.prepare('SELECT * FROM agent_tool_calls').all()), /private-environment/);
     // Revocation blocks even a previously constructed tool scope before another command runs.
     setEnvironmentGrants(db, 'NEWS_TOKEN', []);
-    await assert.rejects(() => scope.tools[1].execute('revoked', { command: 'python3', args: ['scripts/fetch.py'] }));
+    await assert.rejects(() => scope.tools[1].execute('revoked', { command: 'sh', args: ['scripts/fetch.sh'] }));
   } finally {
     if (oldRoot === undefined) delete process.env.ITEM_ROOT; else process.env.ITEM_ROOT = oldRoot;
     destroyCollectorWorkspace(workspace); db.close();

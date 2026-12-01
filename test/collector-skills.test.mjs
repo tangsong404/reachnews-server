@@ -8,11 +8,11 @@ import { saveSkill, setSkillAgents } from '../src/skills.mjs';
 import { collectorPackage, collectorPermission, approveCollectorSkill, collectorSkillStatus, collectorCapability, assertCollectorCapability, replaceSkillFiles, validateCollectorSkillIds, credentialKeys, saveCollectorCredential, collectorCredentials, collectorCredentialDisplay, retireBuiltinCollectors } from '../src/collector-skills.mjs';
 function fixture() {
   const db = openDatabase(join(mkdtempSync(join(tmpdir(),'collector-cap-')),'db.sqlite'));
-  const id = saveSkill(db, { name:'test-collector', description:'test-only fixture', body:'Use scripts/fetch.py', agents:['collector'] });
-  replaceSkillFiles(db,id,[{path:'scripts/fetch.py',content:'print("test fixture")'}]);
+  const id = saveSkill(db, { name:'test-collector', description:'test-only fixture', body:'Use scripts/fetch.sh', agents:['collector'] });
+  replaceSkillFiles(db,id,[{path:'scripts/fetch.sh',content:'printf \"%s\\n\" \"test fixture\"'}]);
   return {db,id};
 }
-function approve(db,id,keys=[]) { return approveCollectorSkill(db,id,{ version:collectorPackage(db,id).version,scripts:['scripts/fetch.py'],keys }); }
+function approve(db,id,keys=[]) { return approveCollectorSkill(db,id,{ version:collectorPackage(db,id).version,scripts:['scripts/fetch.sh'],keys }); }
 test('collector qualification requires enabled role and host-owned content approval',()=>{
  const {db,id}=fixture();
  assert.equal(collectorSkillStatus(db,id).reason,'skill_approval_required');
@@ -26,27 +26,54 @@ test('collector qualification requires enabled role and host-owned content appro
 });
 test('package replacement removes stale files and revokes old approval',()=>{
  const {db,id}=fixture(); approve(db,id); const cap=collectorCapability(db,id);
- replaceSkillFiles(db,id,[{path:'scripts/new.py',content:'print(2)'}]);
- assert.deepEqual(collectorPackage(db,id).files.map(f=>f.path),['scripts/new.py']);
+ replaceSkillFiles(db,id,[{path:'scripts/new.sh',content:'printf \"%s\\n\" 2'}]);
+ assert.deepEqual(collectorPackage(db,id).files.map(f=>f.path),['scripts/new.sh']);
  assert.equal(collectorPermission(db,id).approved,false);
  assert.throws(()=>assertCollectorCapability(db,cap),{code:'skill_approval_required'});
- assert.throws(()=>approveCollectorSkill(db,id,{version:cap.version,scripts:['scripts/new.py']}),{code:'skill_version_changed'});
+ assert.throws(()=>approveCollectorSkill(db,id,{version:cap.version,scripts:['scripts/new.sh']}),{code:'skill_version_changed'});
  db.close();
 });
-test('hash covers auxiliary modules and instructions, not just entrypoint',()=>{
- const {db,id}=fixture();approve(db,id); const cap=collectorCapability(db,id);
- db.prepare('UPDATE skills SET body=? WHERE id=?').run('Changed instructions',id);
+test('hash covers auxiliary shell scripts and instructions, not just entrypoint',()=>{
+ const {db,id}=fixture();
+ replaceSkillFiles(db,id,[...collectorPackage(db,id).files,{path:'scripts/helper.sh',content:'printf "%s\\n" "helper version 1"'}]);
+ approve(db,id);const cap=collectorCapability(db,id);
+ db.prepare('UPDATE skill_files SET content=? WHERE skill_id=? AND path=?').run('printf "%s\\n" "helper version 2"',id,'scripts/helper.sh');
  assert.notEqual(collectorPackage(db,id).version,cap.version);
  assert.throws(()=>assertCollectorCapability(db,cap),{code:'skill_approval_required'});
+ approve(db,id);const updated=collectorCapability(db,id);
+ db.prepare('UPDATE skills SET body=? WHERE id=?').run('Changed instructions',id);
+ assert.notEqual(collectorPackage(db,id).version,updated.version);
+ assert.throws(()=>assertCollectorCapability(db,updated),{code:'skill_approval_required'});
  db.close();
 });
 test('entrypoint approval cannot select absent, escaping, or arbitrary interpreter files',()=>{
- const {db,id}=fixture();const version=collectorPackage(db,id).version;
- for(const script of ['../host.py','/etc/passwd','scripts/missing.py','scripts/../fetch.py','scripts/fetch.py\u0000']) {
-   assert.throws(()=>approveCollectorSkill(db,id,{version,scripts:[script]}));
+ const {db,id}=fixture();
+ const legacy=['scripts/fetch.py','scripts/fetch.mjs','scripts/fetch.js','scripts/fetch.go'];
+ replaceSkillFiles(db,id,[...collectorPackage(db,id).files,...legacy.map(path=>({path,content:'legacy entrypoint must not execute'})),{path:'fetch.sh',content:'printf 1'}]);
+ const version=collectorPackage(db,id).version;
+ for(const script of ['../host.sh','/etc/passwd','scripts/missing.sh','scripts/../fetch.sh','scripts/fetch.sh\u0000','fetch.sh',...legacy]) {
+   assert.throws(()=>approveCollectorSkill(db,id,{version,scripts:[script]}),undefined,script);
  }
- assert.throws(()=>replaceSkillFiles(db,id,[{path:'scripts/a.py',content:'a'},{path:'scripts/a.py',content:'b'}]),{code:'invalid_skill_package'});
+ assert.equal(collectorPermission(db,id).approved,false);
+ approve(db,id);assert.deepEqual(collectorPermission(db,id).scripts,['scripts/fetch.sh']);
+ assert.throws(()=>replaceSkillFiles(db,id,[{path:'scripts/a.sh',content:'a'},{path:'scripts/a.sh',content:'b'}]),{code:'invalid_skill_package'});
  db.close();
+});
+test('stored legacy or missing entrypoint approvals cannot execute or auto-migrate',()=>{
+ const legacy=['scripts/fetch.py','scripts/fetch.mjs','scripts/fetch.js','scripts/fetch.go'];
+ for(const scripts of [...legacy.map(path=>[path]),['scripts/missing.sh'],['scripts/fetch.sh','scripts/fetch.py']]){
+  const {db,id}=fixture();
+  replaceSkillFiles(db,id,[...collectorPackage(db,id).files,...legacy.map(path=>({path,content:'legacy entrypoint must not execute'}))]);
+  const version=collectorPackage(db,id).version,scriptsJson=JSON.stringify(scripts);
+  db.prepare('INSERT INTO collector_skill_approvals(skill_id,package_hash,scripts_json,keys_json,approved_at) VALUES(?,?,?,?,?)').run(id,version,scriptsJson,'[]','legacy-approval');
+  const before=db.prepare('SELECT * FROM collector_skill_approvals WHERE skill_id=?').get(id);
+  assert.equal(collectorPermission(db,id).approved,false);
+  assert.equal(collectorSkillStatus(db,id).available,false);
+  assert.equal(collectorSkillStatus(db,id).reason,'shell_entrypoint_required');
+  assert.throws(()=>collectorCapability(db,id),{code:'shell_entrypoint_required'});
+  assert.deepEqual(db.prepare('SELECT * FROM collector_skill_approvals WHERE skill_id=?').get(id),before);
+  db.close();
+ }
 });
 test('per-skill secrets encrypted and only explicitly permitted keys are injected',()=>{
  const {db,id}=fixture();approve(db,id,['API_TOKEN']);const cap=collectorCapability(db,id);

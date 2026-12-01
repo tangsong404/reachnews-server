@@ -30,8 +30,10 @@ test('collector tools scope read and require actual successful execution before 
   const scope=collectorTools({db,runId,cap,workspace,recorder,traceId,saved});
   assert.equal((await scope.tools[0].execute('a',{name:TEST_COLLECTORS[1].name})).isError,true);
   assert.equal((await scope.tools[2].execute('b',{path:'result.json'})).isError,true);
-  await scope.tools[0].execute('c',{});
-  const shell=await scope.tools[1].execute('d',{command:'python3',args:['scripts/fetch.py']});assert.equal(shell.isError,false);
+  const read=await scope.tools[0].execute('c',{});
+  const manifest=JSON.parse(read.content[0].text);
+  assert.equal(manifest.entrypointCommand,'sh');assert.deepEqual(manifest.scripts,['scripts/fetch.sh']);
+  const shell=await scope.tools[1].execute('d',{command:'sh',args:['scripts/fetch.sh']});assert.equal(shell.isError,false);
   await scope.tools[2].execute('e',{path:'result.json'});assert.equal(scope.complete().status,'empty');
  }finally{destroyCollectorWorkspace(workspace);db.close();}
 });
@@ -52,10 +54,10 @@ async function runAgentScenario(mode='happy'){
    else if(!names.includes('shell')){
     if(mode==='update-queued'&&label==='primary'){
       const id=TEST_COLLECTORS[1].id;
-      replaceSkillFiles(db,id,[{path:'scripts/fetch.py',content:'raise RuntimeError("new version must not execute in old Run")'}]);
-      approveCollectorSkill(db,id,{version:collectorPackage(db,id).version,scripts:['scripts/fetch.py']});
+      replaceSkillFiles(db,id,[{path:'scripts/fetch.sh',content:'printf \"%s\\n\" \"new version must not execute in old Run\" >&2; exit 1'}]);
+      approveCollectorSkill(db,id,{version:collectorPackage(db,id).version,scripts:['scripts/fetch.sh']});
     }
-    scripts.set(label,(scripts.get(label)||0)+1);call('shell',{command:'python3',args:['scripts/fetch.py']});
+    scripts.set(label,(scripts.get(label)||0)+1);call('shell',{command:'sh',args:['scripts/fetch.sh']});
    }
    else if(!names.includes('submit_items'))call('submit_items',{path:'result.json'});
    else content='采集完成';
@@ -85,8 +87,8 @@ async function runAgentScenario(mode='happy'){
  process.env.LLM_BASE_URL=`http://127.0.0.1:${server.address().port}/v1`;process.env.LLM_API_KEY='test';process.env.LLM_MODEL='test-model';process.env.LLM_PROTOCOL='openai';process.env.ITEM_ROOT=join(root,'items');
  try{
   for(const [index,skill]of TEST_COLLECTORS.slice(0,2).entries()){
-   replaceSkillFiles(db,skill.id,[{path:'scripts/fetch.py',content:`import json\nopen('result.json','w').write(json.dumps([{'title':'fixture ${index}','url':'https://example.com/${index}','content':'Raw fixture evidence ${index}'}]))\n`}]);
-   approveCollectorSkill(db,skill.id,{version:collectorPackage(db,skill.id).version,scripts:['scripts/fetch.py']});
+   replaceSkillFiles(db,skill.id,[{path:'scripts/fetch.sh',content:`printf '%s\\n' '[{"title":"fixture ${index}","url":"https://example.com/${index}","content":"Raw fixture evidence ${index}"}]' > result.json\n`}]);
+   approveCollectorSkill(db,skill.id,{version:collectorPackage(db,skill.id).version,scripts:['scripts/fetch.sh']});
   }
   const user=createUser(db,{name:'owner'}),channelId=createChannel(db,user.id,{name:'测试采集链',prompt:'测试fixture',collectorSkillIds:TEST_COLLECTORS.slice(0,2).map(s=>s.id)});
   const runId=createRun(db,channelId);transitionRun(db,runId,'collecting');

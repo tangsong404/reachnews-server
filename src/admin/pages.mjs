@@ -1,6 +1,6 @@
 import MarkdownIt from "markdown-it";
 import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtTime, shortId, initials, dataTable, modal, modalButton } from "./layout.mjs";
-import { listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, collectorCredentialDisplay } from "../collector-skills.mjs";
+import { listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, collectorCredentialDisplay, isCollectorEntrypoint } from "../collector-skills.mjs";
 import { listInvites, inviteStats } from "../invites.mjs";
 import { CHANNEL_KINDS, CHANNEL_KIND_LABEL } from "../domain.mjs";
 import { loadTraces, traceById } from "../trace.mjs";
@@ -1010,7 +1010,7 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null, connectorsOn
       <form method="post" action="/admin/skills/${esc(detail.id)}/approve" class="form" style="margin-top:16px">
         <input type="hidden" name="version" value="${esc(pkg.version)}">
         <div class="field"><label>内容版本</label><div class="mono" style="overflow-wrap:anywhere">${esc(pkg.version)}</div></div>
-        <div class="field"><label>允许执行的入口脚本</label>${pkg.files.filter(f=>/^scripts\/.+\.(py|mjs|js)$/.test(f.path)).map(f=>`<label><input type="checkbox" name="scripts" value="${esc(f.path)}"${permission.approved&&permission.scripts.includes(f.path)?" checked":""}> ${esc(f.path)}</label>`).join("")||`<span class="meta">无 Python/Node 入口脚本，不能批准采集执行。</span>`}</div>
+        <div class="field"><label>允许执行的入口脚本</label>${pkg.files.filter(f=>isCollectorEntrypoint(f.path)).map(f=>`<label><input type="checkbox" name="scripts" value="${esc(f.path)}"${permission.approved&&permission.scripts.includes(f.path)?" checked":""}> ${esc(f.path)}</label>`).join("")||`<span class="meta">无 scripts/ 下的 .sh 入口脚本，不能批准采集执行；Python、Node、Go 入口不再支持。</span>`}</div>
         <div class="field"><label>允许注入的凭据键（空格或逗号分隔）</label><input class="inp" name="keys" value="${esc(permission.keys.join(", "))}" placeholder="API_TOKEN COOKIE"><span class="hint">仅声明许可键；在「环境变量」页集中保存并授权，或在下方填写连接器专用凭据。不继承服务器环境。</span></div>
         <button class="btn primary">批准当前版本与所选脚本</button>
       </form>

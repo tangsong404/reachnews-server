@@ -17,8 +17,8 @@ function fixture(t) {
   const db = openDatabase(file);
   t.after(() => db.close());
   const create = (name, keys = [key], approved = true) => {
-    const id = saveSkill(db, { name, description: 'isolated test collector', body: 'Run scripts/fetch.mjs', agents: ['collector'] });
-    replaceSkillFiles(db, id, [{ path: 'scripts/fetch.mjs', content: 'console.log("fixture")' }]);
+    const id = saveSkill(db, { name, description: 'isolated test collector', body: 'Run scripts/fetch.sh', agents: ['collector'] });
+    replaceSkillFiles(db, id, [{ path: 'scripts/fetch.sh', content: 'printf \"%s\\n\" \"fixture\"' }]);
     if (approved) approve(db, id, keys);
     return id;
   };
@@ -26,7 +26,7 @@ function fixture(t) {
   return { db, file, id, create };
 }
 function approve(db, id, keys = [key]) {
-  return approveCollectorSkill(db, id, { version: collectorPackage(db, id).version, scripts: ['scripts/fetch.mjs'], keys });
+  return approveCollectorSkill(db, id, { version: collectorPackage(db, id).version, scripts: ['scripts/fetch.sh'], keys });
 }
 function save(db, value = 'central-private-value-TAIL') {
   return saveEnvironmentVariable(db, { key, value, secret, userId: 'admin' });
@@ -106,7 +106,7 @@ test('reviewed package snapshots reject stale or missing hashes without changing
   const other = create('other-collector');
   const reviewed = Object.fromEntries(listEnvironmentGrantCandidates(db, key).map(candidate => [candidate.id, candidate.packageHash]));
   const originalGrants = db.prepare('SELECT * FROM collector_environment_grants ORDER BY skill_id,key').all();
-  replaceSkillFiles(db, other, [{ path: 'scripts/fetch.mjs', content: 'console.log("newly-approved-version")' }]);
+  replaceSkillFiles(db, other, [{ path: 'scripts/fetch.sh', content: 'printf \"%s\\n\" \"newly-approved-version\"' }]);
   approve(db, other);
   for (const expectedVersions of [reviewed, {}, null, [], 'invalid', { [id]: reviewed[id], [other]: null }]) {
     assert.throws(() => setEnvironmentGrants(db, key, [id, other], { expectedVersions }), { code: 'skill_version_changed' });
@@ -173,7 +173,7 @@ test('capability snapshots invalidate queued work on new, changed and revoked bi
 test('new package approval does not upgrade old grant hash, requiring explicit reauthorization', t => {
   const { db, id } = fixture(t); bind(db, id);
   const before = collectorCapability(db, id);
-  replaceSkillFiles(db, id, [{ path: 'scripts/fetch.mjs', content: 'console.log("updated")' }]);
+  replaceSkillFiles(db, id, [{ path: 'scripts/fetch.sh', content: 'printf \"%s\\n\" \"updated\"' }]);
   assert.equal(collectorPermission(db, id).approved, false);
   assert.equal(listEnvironmentVariables(db)[0].grants[0].approved, false);
   assert.deepEqual(listEnvironmentGrantCandidates(db, key), []);

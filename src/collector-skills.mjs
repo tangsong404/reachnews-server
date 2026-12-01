@@ -27,6 +27,13 @@ export function collectorPackage(db, skillId) {
   const version = createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
   return { ...manifest, id: row.id, version, enabled: Boolean(row.enabled), agents: row.agents.split(",").filter(Boolean) };
 }
+export function isCollectorEntrypoint(path) {
+  try { safePackagePath(path); return /^scripts\/.+\.sh$/.test(path); } catch { return false; }
+}
+function approvedShellEntries(pkg, approval) {
+  const scripts = json(approval?.scripts_json, null);
+  return Array.isArray(scripts) && scripts.length > 0 && scripts.every(path => isCollectorEntrypoint(path) && pkg.files.some(file => file.path === path));
+}
 function approvalRow(db, id) { return db.prepare("SELECT * FROM collector_skill_approvals WHERE skill_id=?").get(id); }
 export function collectorSkillStatus(db, skillId) {
   const pkg = collectorPackage(db, skillId);
@@ -36,7 +43,8 @@ export function collectorSkillStatus(db, skillId) {
   if (!pkg.enabled) reason = "skill_disabled";
   else if (!pkg.agents.includes("collector")) reason = "collector_role_required";
   else if (!approval || approval.package_hash !== pkg.version) reason = "skill_approval_required";
-  const messages = { skill_disabled: "连接器已停用", collector_role_required: "技能未绑定采集角色", skill_approval_required: "技能版本尚未批准执行" };
+  else if (!approvedShellEntries(pkg, approval)) reason = "shell_entrypoint_required";
+  const messages = { skill_disabled: "连接器已停用", collector_role_required: "技能未绑定采集角色", skill_approval_required: "技能版本尚未批准执行", shell_entrypoint_required: "采集入口已统一为 .sh，请更新包并重新批准" };
   return { id: pkg.id, name: pkg.name, description: pkg.description, iconUrl: collectorIconUrl(db,pkg.id), version: pkg.version, available: !reason, reason, message: messages[reason] || "可用" };
 }
 export function listCollectorSkills(db, { includeUnavailable = false } = {}) {
@@ -63,7 +71,7 @@ export function approveCollectorSkill(db, skillId, { version, scripts = [], keys
   if (!Array.isArray(scripts) || !scripts.length) throw fail("script_required", "请至少批准一个入口脚本");
   const approved = [...new Set(scripts)].map(p => {
     safePackagePath(p);
-    if (!/^scripts\/.+\.(?:py|mjs|js)$/.test(p) || !pkg.files.some(f => f.path === p)) throw fail("invalid_script", "只能批准包内 scripts/ 下的 Python/Node 入口");
+    if (!isCollectorEntrypoint(p) || !pkg.files.some(f => f.path === p)) throw fail("invalid_script", "只能批准包内 scripts/ 下的 .sh 入口");
     return p;
   });
   const allowedKeys = credentialKeys(keys);
@@ -79,7 +87,7 @@ export function revokeCollectorSkill(db, skillId) {
 export function collectorPermission(db, skillId) {
   const pkg = collectorPackage(db, skillId);
   const row = approvalRow(db, skillId);
-  return { version: pkg?.version || null, approved: Boolean(pkg && row?.package_hash === pkg.version),
+  return { version: pkg?.version || null, approved: Boolean(pkg && row?.package_hash === pkg.version && approvedShellEntries(pkg, row)),
     scripts: row ? json(row.scripts_json, []) : [], keys: row ? json(row.keys_json, []) : [], approvedAt: row?.approved_at || null };
 }
 export function collectorCapability(db, skillId) {

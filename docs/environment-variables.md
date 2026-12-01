@@ -15,16 +15,17 @@
 
 Skill 文档只写变量名和使用方式，**不要写真实凭证**。批准脚本通过环境读取，例如：
 
-```python
-import os
-api_token = os.environ["NEWS_API_TOKEN"]
-# 在脚本内部向可信 API 发送认证信息；不要打印 api_token。
+当前开发候选已按用户要求统一为 `.sh` 入口（**尚未部署，生产仍为 `3990a2c`**），例如包内 `scripts/fetch.sh`：
+
+```sh
+#!/bin/sh
+set -eu
+: "${NEWS_API_TOKEN:?缺少 NEWS_API_TOKEN}"
+# 只在已审查脚本内部使用变量调用可信 API，不打印变量、不 set -x。
+# curl --fail --silent --show-error -H "Authorization: Bearer $NEWS_API_TOKEN" https://可信API地址
 ```
 
-```javascript
-const apiToken = process.env.NEWS_API_TOKEN;
-// 在批准脚本内部使用，不作为模型工具参数或输出。
-```
+模型调用固定为 `{"command":"sh","args":["scripts/fetch.sh"]}`，脚本实际写出素材 JSON 再提交。旧 Python/Node/Go 入口必须更新成 `.sh` 包并重新审批/授权；不是自动替换文件扩展名。
 
 `read_skill` 仅返回已声明的 `environmentKeys`，不返回变量值。连接器只获得自身声明且获授权的集中变量，或原有专用凭据；不会继承应用服务器的环境。
 

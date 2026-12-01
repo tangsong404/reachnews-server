@@ -7,6 +7,7 @@ import { openDatabase } from "../src/db.mjs";
 import { createUser } from "../src/domain.mjs";
 import { saveSkill, getSkill, listSkills, setSkillAgents, setSkillEnabled, skillIndexFor } from "../src/skills.mjs";
 import { buildContext, skillsPage, renderBody, splitGluedHeading } from "../src/admin/pages.mjs";
+import { replaceSkillFiles, collectorPackage, approveCollectorSkill } from "../src/collector-skills.mjs";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "spuo-"));
@@ -127,6 +128,38 @@ test("A7 detail lists attachments when present", () => {
   const html = skillsPage(ctx, { detail: getSkill(db, skillId) });
   assert.match(html, /references\/notes\.md/, "附属文件可见");
   assert.match(html, /附属文件 1 个/, "有文件计数");
+  db.close();
+});
+
+test("collector approval lists only packaged scripts/*.sh, while legacy attachments remain reviewable", () => {
+  const { db, ctx } = fixture();
+  const skillId = saveSkill(db, { ...SKILL, agents: ["collector"] });
+  const paths = ["scripts/fetch.sh", "scripts/nested/helper.sh", "fetch.sh", "references/example.sh", "scripts/fetch.py", "scripts/fetch.mjs", "scripts/fetch.js", "scripts/fetch.go"];
+  replaceSkillFiles(db, skillId, paths.map(path => ({ path, content: "fixture attachment" })));
+  approveCollectorSkill(db, skillId, { version: collectorPackage(db, skillId).version, scripts: ["scripts/fetch.sh"] });
+  const choices = html => [...html.matchAll(/<input\b[^>]*name="scripts"[^>]*>/g)].map(match => match[0]);
+  const html = skillsPage(ctx, { detail: getSkill(db, skillId), connectorsOnly: true });
+  assert.deepEqual(choices(html).map(input => /value="([^"]+)"/.exec(input)[1]), ["scripts/fetch.sh", "scripts/nested/helper.sh"]);
+  assert.match(choices(html)[0], / checked/);
+  assert.doesNotMatch(choices(html)[1], / checked/);
+  for (const path of paths) assert.ok(html.includes(path), path + " remains reviewable in attachments");
+  // Legacy approval metadata must not silently select replacement shell scripts.
+  db.prepare("UPDATE collector_skill_approvals SET scripts_json=? WHERE skill_id=?").run('["scripts/fetch.py"]', skillId);
+  const legacyHtml = skillsPage(ctx, { detail: getSkill(db, skillId), connectorsOnly: true });
+  assert.match(legacyHtml, /需审查批准/);
+  assert.doesNotMatch(legacyHtml, /本版本已批准/);
+  for (const input of choices(legacyHtml)) assert.doesNotMatch(input, / checked/);
+  db.close();
+});
+
+test("collector without a shell entrypoint shows an explicit migration explanation and no choices", () => {
+  const { db, ctx } = fixture();
+  const skillId = saveSkill(db, { ...SKILL, agents: ["collector"] });
+  replaceSkillFiles(db, skillId, ["scripts/fetch.py", "scripts/fetch.mjs", "scripts/fetch.go"].map(path => ({ path, content: "legacy attachment" })));
+  const html = skillsPage(ctx, { detail: getSkill(db, skillId), connectorsOnly: true });
+  assert.doesNotMatch(html, /<input\b[^>]*name="scripts"/);
+  assert.match(html, /无 scripts\/ 下的 \.sh 入口脚本/);
+  assert.match(html, /Python、Node、Go 入口不再支持/);
   db.close();
 });
 

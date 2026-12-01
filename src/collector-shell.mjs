@@ -15,13 +15,13 @@ function safeWorkPath(p){
 }
 export function collectorCommand(cap, command, args=[]) {
   if(typeof command!=='string' || !Array.isArray(args) || args.length>100 || args.some(x=>typeof x!=='string'||x.length>8192||/[\x00-\x1f\x7f]/.test(x)))throw problem('Shell 参数格式无效');
-  if(command==='python3'||command==='node'){
+  if(command==='sh'){
     const [script,...data]=args;
-    if(!script || !cap.scripts.includes(script))throw problem('只允许运行本技能已批准的脚本入口');
+    if(!script || !script.startsWith('scripts/') || !script.endsWith('.sh') || !Array.isArray(cap.scripts) || !cap.scripts.includes(script) || !Array.isArray(cap.files) || !cap.files.some(file=>file.path===script))throw problem('只允许运行本技能包内已批准的 scripts/*.sh 入口');
     safePackagePath(script);
-    if(command==='python3'&&!script.endsWith('.py') || command==='node'&&!/\.(mjs|js)$/.test(script))throw problem('脚本与解释器不匹配');
-    // Remaining argv is script data, not interpreter options; interpreter position is fixed.
-    return command==='python3'?['/usr/bin/python3','-I','-S','-B','/python-launcher.py','/skill/'+script,...data]:['/usr/bin/node','--max-old-space-size=256','--use-env-proxy','/skill/'+script,...data];
+    // Everything after this fixed package path is argv data, never shell source
+    // or interpreter options. Approved package code itself is the trust boundary.
+    return ['/usr/bin/bash','--noprofile','--norc','--posix','/skill/'+script,...data];
   }
   if(!utilities.has(command))throw problem('命令不在采集 Shell 白名单中');
   if(command==='pwd'&&args.length)throw problem('pwd 不接受参数');
@@ -39,15 +39,16 @@ function getRuntimeMounts(){
   if(runtimeMounts)return runtimeMounts;
   const mounts=new Map();
   const add=(src,dest=src)=>{const real=realpathSync(src);mounts.set(dest,real);};
-  const executables=[['/usr/bin/bash','/usr/bin/bash'],['/usr/bin/socat','/usr/bin/socat'],['/usr/bin/python3','/usr/bin/python3'],[process.execPath,'/usr/bin/node'],...utilities.values()].map(x=>Array.isArray(x)?x:[x,x]);
+  // Bind individual binaries and their loader dependencies, never a host tree.
+  // These additional tools are for trusted package scripts, not direct model entry.
+  const scriptTools=['socat','curl','sleep','mkdir','sed','awk','grep','sort','uniq','cut','tr','date'];
+  const executables=[['/usr/bin/bash','/usr/bin/bash'],['/usr/bin/bash','/bin/sh'],['/usr/bin/bash','/usr/bin/sh'],...scriptTools.map(name=>['/usr/bin/'+name,'/usr/bin/'+name]),...[...utilities.values()].map(path=>[path,path])];
   for(const [path,dest] of executables){
     add(path,dest);
     const output=execFileSync('/usr/bin/ldd',[realpathSync(path)],{encoding:'utf8',env:{PATH:'/usr/bin:/bin',LANG:'C'},timeout:5000});
     for(const match of output.matchAll(/(?:=>\s*)?(\/[^\s()]+)/g))add(match[1]);
   }
-  const stdlib=execFileSync('/usr/bin/python3',['-I','-S','-c','import sysconfig; print(sysconfig.get_path("stdlib"))'],{encoding:'utf8',env:{PATH:'/usr/bin:/bin'},timeout:5000}).trim();
-  add(stdlib); // interpreter stdlib only, not site-packages or the application checkout
-  for(const path of ['/etc/ssl/certs/ca-bundle.crt','/etc/pki/tls/certs/ca-bundle.crt']){
+  for(const path of ['/etc/ssl/certs/ca-bundle.crt','/etc/pki/tls/certs/ca-bundle.crt','/etc/ssl/certs/ca-certificates.crt']){
     try{add(path,'/etc/ssl/cert.pem');break;}catch{}
   }
   runtimeMounts=mounts;return mounts;
@@ -64,10 +65,8 @@ export function createCollectorWorkspace(cap,{root=process.env.COLLECTOR_WORK_RO
   const launcher=join(taskRoot,'launcher.sh');
   // This fixed host-owned launcher is NOT model-controlled shell text. Socket bridge
   // is inside the isolated netns; target policy is enforced outside by our proxy.
-  writeFileSync(launcher,`#!/usr/bin/bash\n/usr/bin/socat TCP4-LISTEN:8888,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/egress/proxy.sock &\nbridge=$!\ntrap 'kill "$bridge" 2>/dev/null' EXIT\n"$@"\nstatus=$?\nexit "$status"\n`,{mode:0o400});
-  const pythonLauncher=join(taskRoot,'python-launcher.py');
-  writeFileSync(pythonLauncher,`import sys,runpy,resource\nresource.setrlimit(resource.RLIMIT_AS,(536870912,536870912))\nentry=sys.argv[1]\nsys.argv=sys.argv[1:]\nsys.path[:0]=['/skill',entry.rsplit('/',1)[0]]\nrunpy.run_path(entry,run_name='__main__')\n`,{mode:0o400});
-  return {taskRoot,work,skill,bridge,launcher,pythonLauncher,closed:false};
+  writeFileSync(launcher,`#!/usr/bin/bash\n/usr/bin/socat TCP4-LISTEN:8888,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/egress/proxy.sock &\nbridge=$!\ntrap 'kill "$bridge" 2>/dev/null' EXIT\n# Do not race an immediate curl against the background listener startup.\nattempt=0\nuntil (exec 3<>/dev/tcp/127.0.0.1/8888) 2>/dev/null; do\n  if ! kill -0 "$bridge" 2>/dev/null || [ "$attempt" -ge 100 ]; then\n    printf 'collector egress bridge failed to start\\n' >&2\n    exit 1\n  fi\n  attempt=$((attempt+1))\n  /usr/bin/sleep 0.01\ndone\n"$@"\nstatus=$?\nexit "$status"\n`,{mode:0o400});
+  return {taskRoot,work,skill,bridge,launcher,closed:false};
 }
 export function readCollectorOutput(workspace,path,{maxBytes=2*1024*1024}={}){
   safeWorkPath(path);
@@ -101,13 +100,9 @@ export async function runCollectorShell(cap,workspace,{command,args=[],env={},si
   const proxy=await startCollectorEgress(socketPath,egressOptions);
   const bargs=['--unshare-all','--new-session','--die-with-parent','--cap-drop','ALL','--uid','1000','--gid','1000','--proc','/proc','--dev','/dev','--tmpfs','/tmp','--dir','/home','--dir','/home/collector'];
   for(const [dest,src] of mounts)bargs.push('--ro-bind',src,dest);
-  // Python distributions place third-party packages under stdlib. Hide them;
-  // approved collectors get stdlib, never ambient host packages or their secrets.
-  const pythonRoot=[...mounts.keys()].find(p=>/\/python\d+\.\d+$/.test(p));
-  if(pythonRoot)bargs.push('--tmpfs',pythonRoot+'/site-packages','--remount-ro',pythonRoot+'/site-packages');
-  bargs.push('--ro-bind',workspace.skill,'/skill','--bind',workspace.work,'/work','--ro-bind',workspace.bridge,'/egress','--ro-bind',workspace.launcher,'/launcher.sh','--ro-bind',workspace.pythonLauncher,'/python-launcher.py','--chdir','/work',
+  bargs.push('--ro-bind',workspace.skill,'/skill','--bind',workspace.work,'/work','--ro-bind',workspace.bridge,'/egress','--ro-bind',workspace.launcher,'/launcher.sh','--chdir','/work',
     '/usr/bin/bash','--noprofile','--norc','/launcher.sh',...argv);
-  const fixedEnv={PATH:'/usr/bin',HOME:'/home/collector',LANG:'C.UTF-8',TZ:'UTC',TMPDIR:'/tmp',HTTP_PROXY:'http://127.0.0.1:8888',HTTPS_PROXY:'http://127.0.0.1:8888',http_proxy:'http://127.0.0.1:8888',https_proxy:'http://127.0.0.1:8888',SSL_CERT_FILE:'/etc/ssl/cert.pem',NODE_USE_ENV_PROXY:'1'};
+  const fixedEnv={PATH:'/usr/bin',HOME:'/home/collector',LANG:'C.UTF-8',TZ:'UTC',TMPDIR:'/tmp',HTTP_PROXY:'http://127.0.0.1:8888',HTTPS_PROXY:'http://127.0.0.1:8888',http_proxy:'http://127.0.0.1:8888',https_proxy:'http://127.0.0.1:8888',SSL_CERT_FILE:'/etc/ssl/cert.pem',CURL_CA_BUNDLE:'/etc/ssl/cert.pem'};
   for(const [key,value]of Object.entries(env)){
     if(!cap.keys.includes(key))throw problem('尝试注入未许可的凭据');fixedEnv[key]=value;
   }

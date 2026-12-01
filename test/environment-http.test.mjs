@@ -23,7 +23,7 @@ test('environment admin CRUD, explicit grants, authorization and secret-free res
   db.prepare('INSERT INTO admin_sessions(id,user_id,token_hash,scope,expires_at,created_at) VALUES(?,?,?,?,?,?)')
     .run('legacy-free-session', free.id, hashToken('legacy-free-cookie'), 'admin', '2099-01-01T00:00:00Z', new Date().toISOString());
   const id = TEST_COLLECTORS[0].id;
-  approveCollectorSkill(db, id, { version: collectorPackage(db, id).version, scripts: ['scripts/fetch.py'], keys: ['NEWS_TOKEN'] });
+  approveCollectorSkill(db, id, { version: collectorPackage(db, id).version, scripts: ['scripts/fetch.sh'], keys: ['NEWS_TOKEN'] });
   db.close();
   const child = spawn(process.execPath, ['src/server.mjs'], { env: { ...process.env, DB_PATH: file, PORT: '0', REACH_CREDENTIAL_KEY: 'fixture-encryption-key', ITEM_ROOT: join(root, 'items'), SKILL_ROOT: join(root, 'skills') }, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = ''; let diagnostics = ''; let timer;

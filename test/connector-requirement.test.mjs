@@ -32,7 +32,7 @@ test('new collector enumeration is safe, old directory is empty',async()=>{
 test('connector page retains product name and import/actions keep connector context',async()=>{
  const page=await fetch(base+'/admin/connectors',{headers:{cookie}});assert.equal(page.status,200);const html=await page.text();assert.match(html,/<h1>连接器<\/h1>/);assert.match(html,/上传连接器/);assert.match(html,/配置/);
  const markdown='---\nname: terminology-connector\ndescription: connector naming test\n---\nRun the approved script.';
- const form=new FormData();form.set('zip',new Blob([skillZip({'terminology-connector/SKILL.md':markdown,'terminology-connector/scripts/fetch.py':'print(1)'})]),'connector.zip');
+ const form=new FormData();form.set('zip',new Blob([skillZip({'terminology-connector/SKILL.md':markdown,'terminology-connector/scripts/fetch.sh':'printf 1'})]),'connector.zip');
  const upload=await fetch(base+'/admin/skills/import?role=collector',{method:'POST',redirect:'manual',headers:{cookie},body:form});assert.match(upload.headers.get('location'),/^\/admin\/connectors/);
  const db=openDatabase(file);const s=db.prepare("SELECT * FROM skills WHERE name='terminology-connector'").get();assert.equal(s.agents,'collector');assert.equal(s.enabled,0);db.close();
  const enabled=await admin(`/admin/skills/${s.id}/toggle`,{});assert.match(enabled.headers.get('location'),/^\/admin\/connectors/);
@@ -78,7 +78,7 @@ test('Skill approval revocation pauses channels without deleting selection/histo
 });
 test('admin approval and credential form do not echo secret values',async()=>{
  const skill=TEST_COLLECTORS[0];const db=openDatabase(file);const {collectorPackage}=await import('../src/collector-skills.mjs');const version=collectorPackage(db,skill.id).version;db.close();
- assert.equal((await admin(`/admin/skills/${skill.id}/approve`,{version,scripts:'scripts/fetch.py',keys:'API_TOKEN'})).status,303);
+ assert.equal((await admin(`/admin/skills/${skill.id}/approve`,{version,scripts:'scripts/fetch.sh',keys:'API_TOKEN'})).status,303);
  assert.equal((await admin(`/admin/skills/${skill.id}/credentials`,{key:'API_TOKEN',value:'private-test-secret-credential'})).status,303);
  const html=await fetch(base+`/admin/skills?view=${skill.id}`,{headers:{cookie}}).then(r=>r.text());assert.match(html,/已配置/);assert.doesNotMatch(html,/private-test-secret-credential/);
  const audit=await fetch(base+'/admin/api/audit',{headers:{cookie}}).then(r=>r.text());assert.doesNotMatch(audit,/private-test-secret-credential/);

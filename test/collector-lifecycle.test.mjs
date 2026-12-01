@@ -12,7 +12,7 @@ import {createRecorder} from '../src/trace.mjs';
 function fixture(){const root=mkdtempSync(join(tmpdir(),'collector-life-')),db=openDatabase(join(root,'db.sqlite'));seedCollectorSkills(db);const user=createUser(db,{name:'owner'});const id=TEST_COLLECTORS[0].id;return{db,user,id};}
 test('a pinned capability cannot hot-swap into newly approved content',()=>{
  const {db,id}=fixture(),old=collectorCapability(db,id);
- replaceSkillFiles(db,id,[{path:'scripts/fetch.py',content:'print("new version")'}]);approveCollectorSkill(db,id,{version:collectorPackage(db,id).version,scripts:['scripts/fetch.py']});
+ replaceSkillFiles(db,id,[{path:'scripts/fetch.sh',content:'printf \"%s\\n\" \"new version\"'}]);approveCollectorSkill(db,id,{version:collectorPackage(db,id).version,scripts:['scripts/fetch.sh']});
  assert.notEqual(old.version,collectorCapability(db,id).version);assert.throws(()=>assertCollectorCapability(db,old),{code:'skill_permission_changed'});db.close();
 });
 test('disable, role removal and deletion pause selected channels and cannot auto-resume them',()=>{
@@ -34,14 +34,14 @@ test('pending config cannot enable no-source channel via nonboolean truthiness',
 });
 test('failed script followed by empty submission is failure, partial data retains diagnostic',async()=>{
  for(const hasItems of [false,true]){
-  const{db,user,id}=fixture();replaceSkillFiles(db,id,[{path:'scripts/fail.py',content:'raise RuntimeError("failed source")'},{path:'scripts/fetch.py',content:`import json\nopen('result.json','w').write(json.dumps(${hasItems?"[{'title':'real fixture','url':'https://example.com/','content':'test evidence'}]":"[]"}))\n`}]);
-  approveCollectorSkill(db,id,{version:collectorPackage(db,id).version,scripts:['scripts/fail.py','scripts/fetch.py']});
+  const{db,user,id}=fixture();replaceSkillFiles(db,id,[{path:'scripts/fail.sh',content:'printf \"%s\\n\" \"failed source\" >&2; exit 1'},{path:'scripts/fetch.sh',content:`printf '%s\\n' '${JSON.stringify(hasItems?[{title:'real fixture',url:'https://example.com/',content:'test evidence'}]:[])}' > result.json\n`}]);
+  approveCollectorSkill(db,id,{version:collectorPackage(db,id).version,scripts:['scripts/fail.sh','scripts/fetch.sh']});
   const ch=createChannel(db,user.id,{name:'partial',collectorSkillIds:[id]}),runId=createRun(db,ch),cap=collectorCapability(db,id),workspace=createCollectorWorkspace(cap),recorder=createRecorder(db,runId),traceId=recorder.startTrace({role:'collector',label:'test'}),saved=[];
   try{
    const scope=collectorTools({db,runId,cap,workspace,recorder,traceId,saved});await scope.tools[0].execute('read',{});
-   assert.equal((await scope.tools[1].execute('fail',{command:'python3',args:['scripts/fail.py']})).isError,true);
-   assert.equal((await scope.tools[1].execute('ok',{command:'python3',args:['scripts/fetch.py']})).isError,false);
-   assert.equal((await scope.tools[1].execute('denied',{command:'python3',args:['-c','print(1)']})).isError,true);
+   assert.equal((await scope.tools[1].execute('fail',{command:'sh',args:['scripts/fail.sh']})).isError,true);
+   assert.equal((await scope.tools[1].execute('ok',{command:'sh',args:['scripts/fetch.sh']})).isError,false);
+   assert.equal((await scope.tools[1].execute('denied',{command:'sh',args:['-c','printf 1']})).isError,true);
    await scope.tools[2].execute('save',{path:'result.json'});const result=scope.complete();assert.equal(result.status,hasItems?'partial_failure':'failure');assert.equal(result.failures.length,2);
   }finally{destroyCollectorWorkspace(workspace);db.close();}
  }

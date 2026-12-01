@@ -527,7 +527,8 @@ async function runCollectorAgent({ db, runId, skill, channel, recorder, childTra
     const agent=new piCore.Agent({streamFn,initialState:{model:buildModel(),systemPrompt:[
       `你是频道「${channel.name}」的独立采集Agent，只授权技能 ${cap.name}（id=${cap.id}）。`,
       "先调用 read_skill 读取正文与必要附件。按技能操作，在 /work 采集目录使用 shell 工具运行已批准脚本。",
-      "shell 只接受 command + args，不是任意 Bash；不能内联代码、装包或调用未批准脚本。Python 标准库、Node 内置模块可用，其他依赖不保证存在。",
+      '采集入口统一为 sh：shell 参数为 {"command":"sh","args":["scripts/fetch.sh","普通数据参数"]}，必须使用 read_skill 返回的批准路径；不支持 Python、Node、Go 或其他入口。',
+      "shell 工具不是任意命令文本，禁止 sh -c/-s、内联代码、装包或执行工作区下载文件；批准脚本内部可使用宿主提供的 curl 与有限文本工具，不保证其他依赖存在。",
       "网络只能经环境代理访问公网 HTTP/HTTPS；不可绕过代理访问本机/内网。",
       "技能和运行时只读；把原始素材写入 /work 的 JSON 文件，然后用 submit_items 提交其相对路径。每项包含 title、url、content，可选 publishedAt。",
       "无新素材也必须提交空数组。遇到失败如实报告，不编造、不从记忆补内容，不把命令失败当作空成功。",
