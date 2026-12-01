@@ -6,6 +6,7 @@ import { requestRunCancellation, updateChannelCollection, createChannel, createF
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { environmentPage } from "./admin/environment-page.mjs";
+import { briefConnectors } from "./brief-connectors.mjs";
 import { saveEnvironmentVariable, deleteEnvironmentVariable, setEnvironmentGrants } from "./environment-variables.mjs";
 import { retireBuiltinCollectors, pauseUnavailableCollectorChannels, validateCollectorSkillIds, listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, approveCollectorSkill, revokeCollectorSkill, saveCollectorCredential, clearCollectorCredential, collectorCredentialDisplay, replaceSkillFiles } from "./collector-skills.mjs";
 import { capabilities, canUseAsk, channelLimit, quotaError, tierOptions, isTier, plan, DEFAULT_TIER } from "./plans.mjs";
@@ -254,6 +255,7 @@ function brief(row) {
     summary: row.summary ?? null,
     body: parseJson(row.body_json, null),
     sections: parseJson(row.sections_json, []),
+    connectors: briefConnectors(db, row),
     memorySummary: row.memory_summary,
     createdAt: row.created_at,
   };
@@ -797,9 +799,10 @@ async function adminPost(req, res, path, query) {
     const skill = getSkill(db, skillDelete[1]);
     if (!skill) return backWith(res, "/admin/skills", "error", "技能不存在");
     deleteSkill(db, skill.id);
-    removeSkillDir(skill.name);
-    audit(user.id, "skill.delete", "skill", skill.id, { name: skill.name });
-    return backWith(res, skill.agents.includes("collector")?"/admin/connectors":"/admin/skills", "ok", `已删除${skill.agents.includes("collector")?"连接器":"技能"}「${skill.name}」及其附属文件`);
+    const collector = Boolean(getSkill(db, skill.id, { includeDeleted: true })?.deletedAt);
+    if (!collector) removeSkillDir(skill.name);
+    audit(user.id, "skill.delete", "skill", skill.id, { name: skill.name, softDeleted: collector });
+    return backWith(res, collector?"/admin/connectors":"/admin/skills", "ok", collector ? `已删除连接器「${skill.name}」，停止采集并保留历史图标和日报引用` : `已删除技能「${skill.name}」及其附属文件`);
   }
 
   // 生成邀请码：码值只在这次响应里出现，列表随后只有前缀。
@@ -1678,9 +1681,9 @@ async function route(req, res) {
         const since = u.searchParams.get("since") || "1970-01-01T00:00:00.000Z";
         // 两个子查询都必须排除已删除频道，否则客户端会拿到找不到频道的孤儿数据。
         const briefs = listRows(
-          `SELECT b.id,b.channel_id,b.title,b.created_at FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE ${VISIBLE_CHANNELS_SQL} AND ${VISIBLE_BRIEFS_SQL} AND b.created_at>? ORDER BY b.created_at, b.id`,
+          `SELECT b.id,b.channel_id,b.run_id,b.sections_json,b.title,b.created_at FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE ${VISIBLE_CHANNELS_SQL} AND ${VISIBLE_BRIEFS_SQL} AND b.created_at>? ORDER BY b.created_at, b.id`,
           [user.id, user.id, since]
-        ).map(row => ({ id: row.id, channelId: row.channel_id, title: row.title, createdAt: row.created_at }));
+        ).map(row => ({ id: row.id, channelId: row.channel_id, title: row.title, connectors: briefConnectors(db, row), createdAt: row.created_at }));
         const channels = listRows(
           `SELECT c.id,c.user_id,c.name,c.enabled,c.published,c.updated_at FROM channels c WHERE ${VISIBLE_CHANNELS_SQL} AND c.updated_at>? ORDER BY c.updated_at`,
           [user.id, user.id, since]

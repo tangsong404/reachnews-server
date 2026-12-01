@@ -25,7 +25,7 @@ export function collectorPackage(db, skillId) {
   }
   const manifest = { name: row.name, description: row.description, body: row.body, frontmatter: json(row.frontmatter_json, {}), files };
   const version = createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
-  return { ...manifest, id: row.id, version, enabled: Boolean(row.enabled), agents: row.agents.split(",").filter(Boolean) };
+  return { ...manifest, id: row.id, version, enabled: Boolean(row.enabled), agents: row.agents.split(",").filter(Boolean), deletedAt: row.deleted_at || null };
 }
 export function isCollectorEntrypoint(path) {
   try { safePackagePath(path); return /^scripts\/.+\.sh$/.test(path); } catch { return false; }
@@ -40,15 +40,16 @@ export function collectorSkillStatus(db, skillId) {
   if (!pkg) return { id: skillId, iconUrl: null, available: false, reason: "skill_not_found", message: "连接器不存在" };
   let reason = null;
   const approval = approvalRow(db, skillId);
-  if (!pkg.enabled) reason = "skill_disabled";
+  if (pkg.deletedAt) reason = "skill_deleted";
+  else if (!pkg.enabled) reason = "skill_disabled";
   else if (!pkg.agents.includes("collector")) reason = "collector_role_required";
   else if (!approval || approval.package_hash !== pkg.version) reason = "skill_approval_required";
   else if (!approvedShellEntries(pkg, approval)) reason = "shell_entrypoint_required";
-  const messages = { skill_disabled: "连接器已停用", collector_role_required: "技能未绑定采集角色", skill_approval_required: "技能版本尚未批准执行", shell_entrypoint_required: "采集入口已统一为 .sh，请更新包并重新批准" };
+  const messages = { skill_deleted: "连接器已删除，历史图标仍可引用", skill_disabled: "连接器已停用", collector_role_required: "技能未绑定采集角色", skill_approval_required: "技能版本尚未批准执行", shell_entrypoint_required: "采集入口已统一为 .sh，请更新包并重新批准" };
   return { id: pkg.id, name: pkg.name, description: pkg.description, iconUrl: collectorIconUrl(db,pkg.id), version: pkg.version, available: !reason, reason, message: messages[reason] || "可用" };
 }
 export function listCollectorSkills(db, { includeUnavailable = false } = {}) {
-  return db.prepare("SELECT id,agents FROM skills ORDER BY name").all()
+  return db.prepare("SELECT id,agents FROM skills WHERE deleted_at IS NULL ORDER BY name").all()
     .filter(s => s.agents.split(",").includes("collector"))
     .map(s => collectorSkillStatus(db, s.id)).filter(s => includeUnavailable || s.available);
 }
@@ -66,6 +67,7 @@ export function credentialKeys(keys) {
 }
 export function approveCollectorSkill(db, skillId, { version, scripts = [], keys = [], userId = null } = {}) {
   const pkg = collectorPackage(db, skillId);
+  if (pkg?.deletedAt) throw fail("skill_deleted", "连接器已删除，不能批准执行");
   if (!pkg || !pkg.agents.includes("collector")) throw fail("collector_role_required", "请先将技能绑定到采集角色");
   if (version !== pkg.version) throw fail("skill_version_changed", "技能版本已变化，请刷新后重新审查");
   if (!Array.isArray(scripts) || !scripts.length) throw fail("script_required", "请至少批准一个入口脚本");
@@ -75,9 +77,11 @@ export function approveCollectorSkill(db, skillId, { version, scripts = [], keys
     return p;
   });
   const allowedKeys = credentialKeys(keys);
-  db.prepare(`INSERT INTO collector_skill_approvals(skill_id,package_hash,scripts_json,keys_json,approved_by,approved_at)
-    VALUES(?,?,?,?,?,?) ON CONFLICT(skill_id) DO UPDATE SET package_hash=excluded.package_hash,scripts_json=excluded.scripts_json,keys_json=excluded.keys_json,approved_by=excluded.approved_by,approved_at=excluded.approved_at`)
-    .run(skillId, version, JSON.stringify(approved), JSON.stringify(allowedKeys), userId, timestamp());
+  const result = db.prepare(`INSERT INTO collector_skill_approvals(skill_id,package_hash,scripts_json,keys_json,approved_by,approved_at)
+    SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM skills WHERE id=? AND deleted_at IS NULL)
+    ON CONFLICT(skill_id) DO UPDATE SET package_hash=excluded.package_hash,scripts_json=excluded.scripts_json,keys_json=excluded.keys_json,approved_by=excluded.approved_by,approved_at=excluded.approved_at`)
+    .run(skillId, version, JSON.stringify(approved), JSON.stringify(allowedKeys), userId, timestamp(), skillId);
+  if (!result.changes) throw fail("skill_deleted", "连接器已删除，不能批准执行");
   return collectorSkillStatus(db, skillId);
 }
 export function revokeCollectorSkill(db, skillId) {
@@ -87,7 +91,7 @@ export function revokeCollectorSkill(db, skillId) {
 export function collectorPermission(db, skillId) {
   const pkg = collectorPackage(db, skillId);
   const row = approvalRow(db, skillId);
-  return { version: pkg?.version || null, approved: Boolean(pkg && row?.package_hash === pkg.version && approvedShellEntries(pkg, row)),
+  return { version: pkg?.version || null, approved: Boolean(pkg && !pkg.deletedAt && pkg.agents.includes("collector") && row?.package_hash === pkg.version && approvedShellEntries(pkg, row)),
     scripts: row ? json(row.scripts_json, []) : [], keys: row ? json(row.keys_json, []) : [], approvedAt: row?.approved_at || null };
 }
 export function collectorCapability(db, skillId) {
@@ -114,9 +118,15 @@ export function saveCollectorCredential(db, skillId, key, value, { secret, userI
   // Recheck the exclusive binding inside the write, including across separate DB connections.
   const result = db.prepare(`INSERT INTO collector_skill_credentials(skill_id,key,encrypted_value,updated_at,updated_by)
     SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM collector_environment_grants WHERE skill_id=? AND key=?)
+    AND EXISTS (SELECT 1 FROM skills s JOIN collector_skill_approvals a ON a.skill_id=s.id
+      WHERE s.id=? AND s.deleted_at IS NULL AND (','||s.agents||',') LIKE '%,collector,%'
+      AND a.package_hash=? AND a.scripts_json=? AND a.keys_json=?)
     ON CONFLICT(skill_id,key) DO UPDATE SET encrypted_value=excluded.encrypted_value,updated_at=excluded.updated_at,updated_by=excluded.updated_by`)
-    .run(skillId, key, encrypted, timestamp(), userId, skillId, key);
-  if (!result.changes) throw fail("environment_credential_bound", "该凭据已绑定集中环境变量，请先解除集中授权再保存本地凭据");
+    .run(skillId, key, encrypted, timestamp(), userId, skillId, key, skillId, permission.version, JSON.stringify(permission.scripts), JSON.stringify(permission.keys));
+  if (!result.changes) {
+    if (db.prepare("SELECT 1 FROM collector_environment_grants WHERE skill_id=? AND key=?").get(skillId, key)) throw fail("environment_credential_bound", "该凭据已绑定集中环境变量，请先解除集中授权再保存本地凭据");
+    throw fail("credential_not_permitted", "连接器已删除或审批已失效，请重新审查");
+  }
 }
 export function clearCollectorCredential(db, id, key) { credentialKeys([key]); db.prepare("DELETE FROM collector_skill_credentials WHERE skill_id=? AND key=?").run(id, key); }
 export function collectorCredentials(db, cap, { secret } = {}) {
@@ -187,10 +197,24 @@ export function replaceSkillFiles(db, skillId, files) {
     paths.add(f.path); const size = Buffer.byteLength(f.content, "utf8"); bytes += size;
     if (size > 2 * 1024 * 1024 || bytes > 10 * 1024 * 1024 || paths.size > 200) throw fail("invalid_skill_package", "技能附件超过大小限制");
   }
-  db.prepare("DELETE FROM skill_files WHERE skill_id=?").run(skillId);
-  const insert = db.prepare("INSERT INTO skill_files(id,skill_id,path,content,size,created_at) VALUES(?,?,?,?,?,?)");
-  for (const f of files) insert.run(randomUUID(), skillId, f.path, f.content, Buffer.byteLength(f.content), timestamp());
-  db.prepare("DELETE FROM collector_skill_approvals WHERE skill_id=?").run(skillId);
+  // A savepoint composes with the ZIP import transaction and also protects direct callers.
+  // Acquire the write lock before the lifecycle check so deletion cannot race replacement.
+  db.exec("SAVEPOINT replace_skill_files");
+  try {
+    const live = db.prepare("UPDATE skills SET id=id WHERE id=? AND deleted_at IS NULL").run(skillId);
+    if (!live.changes) {
+      const row = db.prepare("SELECT deleted_at FROM skills WHERE id=?").get(skillId);
+      throw fail(row?.deleted_at ? "skill_deleted" : "skill_not_found", "连接器已删除或不存在，不能替换历史源码");
+    }
+    db.prepare("DELETE FROM skill_files WHERE skill_id=?").run(skillId);
+    const insert = db.prepare("INSERT INTO skill_files(id,skill_id,path,content,size,created_at) VALUES(?,?,?,?,?,?)");
+    for (const f of files) insert.run(randomUUID(), skillId, f.path, f.content, Buffer.byteLength(f.content), timestamp());
+    db.prepare("DELETE FROM collector_skill_approvals WHERE skill_id=?").run(skillId);
+    db.exec("RELEASE replace_skill_files");
+  } catch (error) {
+    db.exec("ROLLBACK TO replace_skill_files; RELEASE replace_skill_files");
+    throw error;
+  }
 }
 export function sourceSnapshot(item, db) {
   const metadata = typeof item.metadata_json === "string" ? json(item.metadata_json, {}) : (item.metadata || {});

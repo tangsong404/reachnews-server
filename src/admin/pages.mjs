@@ -23,7 +23,7 @@ export function buildContext(db, extras = {}) {
     briefs: get("SELECT count(*) c FROM briefs WHERE deleted_at IS NULL").c,
     subscriptions: get("SELECT count(*) c FROM channel_subscriptions").c,
     runs: get("SELECT count(*) c FROM runs").c,
-    skills: get("SELECT count(*) c FROM skills").c,
+    skills: get("SELECT count(*) c FROM skills WHERE deleted_at IS NULL").c,
     providers: get("SELECT count(*) c FROM model_providers").c,
     users: get("SELECT count(*) c FROM users").c,
     pending: get("SELECT count(*) c FROM pending_changes WHERE status='pending'").c,
@@ -1087,7 +1087,7 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null, connectorsOn
             <button class="btn sm quiet">${skill.enabled ? "停用" : "启用"}</button>
           </form>
           <form method="post" action="/admin/skills/${esc(skill.id)}/delete" style="display:inline"
-                onsubmit="return confirm('删除技能 ${esc(skill.name)}？附属文件会一并移除，且不可恢复。')">
+                onsubmit="return confirm('${skill.agents.includes('collector')?'删除此连接器将停止采集，历史图标和日报引用保留。确定删除？':'删除此技能及附属文件，且不可恢复。确定删除？'}')">
             <button class="btn sm danger">删除</button>
           </form>
         </div>

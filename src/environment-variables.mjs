@@ -75,7 +75,7 @@ export function setEnvironmentGrants(db, key, skillIds, { userId = null, expecte
 /** Current, enabled approved collectors that declare this key; stale grants remain visibly selected until reauthorized. */
 export function listEnvironmentGrantCandidates(db, key) {
   key = validateKey(key);
-  return db.prepare("SELECT id,name FROM skills ORDER BY name,id").all()
+  return db.prepare("SELECT id,name FROM skills WHERE deleted_at IS NULL ORDER BY name,id").all()
     .filter(skill => {
       const permission = collectorPermission(db, skill.id);
       return collectorSkillStatus(db, skill.id).available && permission.approved && permission.keys.includes(key);

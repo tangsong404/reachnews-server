@@ -68,18 +68,25 @@ export function sanitizeCollectorSvg(input){
  return output.join('');
 }
 export function collectorIconUrl(db,skillId){
- const icon=db.prepare("SELECT i.version FROM collector_skill_icons i JOIN skills s ON s.id=i.skill_id WHERE s.id=? AND (','||s.agents||',') LIKE '%,collector,%'").get(skillId);
+ const icon=db.prepare("SELECT i.version FROM collector_skill_icons i JOIN skills s ON s.id=i.skill_id WHERE s.id=?").get(skillId);
  return icon?`/api/v1/collector-skills/${encodeURIComponent(skillId)}/icon.svg?v=${icon.version}`:null;
 }
 export function saveCollectorIcon(db,skillId,input,{userId=null}={}){
- const row=db.prepare('SELECT agents FROM skills WHERE id=?').get(skillId);
+ const row=db.prepare('SELECT agents,deleted_at FROM skills WHERE id=?').get(skillId);
  if(!row)throw Object.assign(invalid('技能不存在'),{status:404,code:'skill_not_found'});
+ if(row.deleted_at)throw Object.assign(invalid('连接器已删除，不能修改历史图标'),{code:'skill_deleted'});
  if(!row.agents.split(',').includes('collector'))throw invalid('请先将技能绑定到采集角色');
  const svg=sanitizeCollectorSvg(input),version=createHash('sha256').update(svg).digest('hex');
- db.prepare(`INSERT INTO collector_skill_icons(skill_id,svg,version,updated_at,updated_by) VALUES(?,?,?,?,?) ON CONFLICT(skill_id) DO UPDATE SET svg=excluded.svg,version=excluded.version,updated_at=excluded.updated_at,updated_by=excluded.updated_by`).run(skillId,svg,version,new Date().toISOString(),userId);
+ const result=db.prepare(`INSERT INTO collector_skill_icons(skill_id,svg,version,updated_at,updated_by) SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM skills WHERE id=? AND deleted_at IS NULL AND (','||agents||',') LIKE '%,collector,%') ON CONFLICT(skill_id) DO UPDATE SET svg=excluded.svg,version=excluded.version,updated_at=excluded.updated_at,updated_by=excluded.updated_by`).run(skillId,svg,version,new Date().toISOString(),userId,skillId);
+ if(!result.changes)throw Object.assign(invalid('连接器已删除或采集角色已变更，不能修改图标'),{code:'skill_unavailable'});
  return {iconUrl:collectorIconUrl(db,skillId)};
 }
-export function clearCollectorIcon(db,skillId){db.prepare('DELETE FROM collector_skill_icons WHERE skill_id=?').run(skillId);return {iconUrl:null};}
+export function clearCollectorIcon(db,skillId){
+ const row=db.prepare('SELECT agents,deleted_at FROM skills WHERE id=?').get(skillId);
+ if(row?.deleted_at)throw Object.assign(invalid('连接器已删除，不能清除历史图标'),{code:'skill_deleted'});
+ if(row&&!row.agents.split(',').includes('collector'))throw invalid('请先将技能绑定到采集角色');
+ db.prepare("DELETE FROM collector_skill_icons WHERE skill_id=? AND EXISTS (SELECT 1 FROM skills WHERE id=? AND deleted_at IS NULL AND (','||agents||',') LIKE '%,collector,%')").run(skillId,skillId);return {iconUrl:null};
+}
 export function readCollectorIcon(db,skillId){
- return db.prepare("SELECT i.svg,i.version FROM collector_skill_icons i JOIN skills s ON s.id=i.skill_id WHERE s.id=? AND (','||s.agents||',') LIKE '%,collector,%'").get(skillId)||null;
+ return db.prepare("SELECT i.svg,i.version FROM collector_skill_icons i JOIN skills s ON s.id=i.skill_id WHERE s.id=?").get(skillId)||null;
 }

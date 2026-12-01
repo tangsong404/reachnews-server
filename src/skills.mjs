@@ -154,15 +154,15 @@ export function normalizeAgents(value) {
   return [...new Set(list.map(v => String(v).trim()).filter(v => allowed.has(v)))];
 }
 
-export function listSkills(db, { includeDisabled = true } = {}) {
-  const sql = includeDisabled
-    ? "SELECT * FROM skills ORDER BY created_at DESC"
-    : "SELECT * FROM skills WHERE enabled=1 ORDER BY created_at DESC";
+export function listSkills(db, { includeDisabled = true, includeDeleted = false } = {}) {
+  const conditions = [!includeDeleted && "deleted_at IS NULL", !includeDisabled && "enabled=1"].filter(Boolean);
+  const sql = `SELECT * FROM skills${conditions.length ? ` WHERE ${conditions.join(" AND ")}` : ""} ORDER BY created_at DESC`;
   return db.prepare(sql).all().map(rowToSkill);
 }
 
-export function getSkill(db, idOrName) {
-  const row = db.prepare("SELECT * FROM skills WHERE id=? OR name=?").get(idOrName, idOrName);
+/** Historical access is explicit; archived collectors are never normal executable skills. */
+export function getSkill(db, idOrName, { includeDeleted = false } = {}) {
+  const row = db.prepare(`SELECT * FROM skills WHERE (id=? OR name=?)${includeDeleted ? "" : " AND deleted_at IS NULL"}`).get(idOrName, idOrName);
   return row ? rowToSkill(row) : null;
 }
 
@@ -178,6 +178,7 @@ function rowToSkill(row) {
     source: row.source,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    deletedAt: row.deleted_at || null,
   };
 }
 
@@ -188,11 +189,13 @@ function safeJson(value, fallback) {
 /** 新建或按 name 更新一个技能；agents 缺省为空（不生效到任何 agent）。 */
 export function saveSkill(db, { name, description, body, frontmatter = {}, agents = [], enabled = true, source = "inline" }) {
   const t = now();
-  const existing = db.prepare("SELECT id FROM skills WHERE name=?").get(name);
+  const existing = db.prepare("SELECT id,deleted_at FROM skills WHERE name=?").get(name);
+  if (existing?.deleted_at) throw Object.assign(new Error("同名连接器已归档；请使用新名称导入，不能覆盖或恢复历史连接器"), { code: "skill_name_archived", status: 409 });
   const agentList = normalizeAgents(agents).join(",");
   if (existing) {
-    db.prepare("UPDATE skills SET description=?, body=?, frontmatter_json=?, agents=?, enabled=?, updated_at=? WHERE id=?")
+    const result = db.prepare("UPDATE skills SET description=?, body=?, frontmatter_json=?, agents=?, enabled=?, updated_at=? WHERE id=? AND deleted_at IS NULL")
       .run(description, body, JSON.stringify(frontmatter || {}), agentList, enabled ? 1 : 0, t, existing.id);
+    if (!result.changes) throw archivedSkillError();
     db.prepare("DELETE FROM collector_skill_approvals WHERE skill_id=?").run(existing.id);
     pauseUnavailableCollectorChannels(db);
     return existing.id;
@@ -203,26 +206,48 @@ export function saveSkill(db, { name, description, body, frontmatter = {}, agent
   return skillId;
 }
 
+const archivedSkillError = () => Object.assign(new Error("连接器已删除，不能修改或重新启用"), { code: "skill_deleted", status: 400 });
+function rejectArchivedSkill(db, skillId) {
+  if (db.prepare("SELECT deleted_at FROM skills WHERE id=?").get(skillId)?.deleted_at) throw archivedSkillError();
+}
+
 export function setSkillAgents(db, skillId, agents) {
-  db.prepare("UPDATE skills SET agents=?, updated_at=? WHERE id=?").run(normalizeAgents(agents).join(","), now(), skillId);
+  rejectArchivedSkill(db, skillId);
+  const result = db.prepare("UPDATE skills SET agents=?, updated_at=? WHERE id=? AND deleted_at IS NULL").run(normalizeAgents(agents).join(","), now(), skillId);
+  if (!result.changes) rejectArchivedSkill(db, skillId);
   pauseUnavailableCollectorChannels(db);
 }
 
 export function setSkillEnabled(db, skillId, enabled) {
-  db.prepare("UPDATE skills SET enabled=?, updated_at=? WHERE id=?").run(enabled ? 1 : 0, now(), skillId);
+  rejectArchivedSkill(db, skillId);
+  const result = db.prepare("UPDATE skills SET enabled=?, updated_at=? WHERE id=? AND deleted_at IS NULL").run(enabled ? 1 : 0, now(), skillId);
+  if (!result.changes) rejectArchivedSkill(db, skillId);
   pauseUnavailableCollectorChannels(db);
 }
 
-/** 删除技能与其附属文件。 */
+/** Collectors retain historical identity, source and icons; other skills keep legacy hard deletion. */
 export function deleteSkill(db, skillId) {
   db.exec("BEGIN IMMEDIATE");
   try {
-    db.prepare("DELETE FROM collector_skill_icons WHERE skill_id=?").run(skillId);
+    const skill = db.prepare("SELECT agents,deleted_at FROM skills WHERE id=?").get(skillId);
+    if (!skill || skill.deleted_at) { db.exec("COMMIT"); return false; }
+    // Role removal must not turn historical collectors back into hard-deletable skills.
+    const collector = String(skill.agents || "").split(",").includes("collector")
+      || Boolean(db.prepare("SELECT 1 FROM collector_skill_icons WHERE skill_id=?").get(skillId))
+      || Boolean(db.prepare("SELECT 1 FROM items WHERE connector_id=? LIMIT 1").get(skillId))
+      || Boolean(db.prepare("SELECT 1 FROM collector_skill_approvals WHERE skill_id=?").get(skillId));
+    if (!collector) db.prepare("DELETE FROM collector_skill_icons WHERE skill_id=?").run(skillId);
     db.prepare("DELETE FROM collector_skill_credentials WHERE skill_id=?").run(skillId);
     db.prepare("DELETE FROM collector_environment_grants WHERE skill_id=?").run(skillId);
     db.prepare("DELETE FROM collector_skill_approvals WHERE skill_id=?").run(skillId);
-    db.prepare("DELETE FROM skill_files WHERE skill_id=?").run(skillId);
-    const removed = db.prepare("DELETE FROM skills WHERE id=?").run(skillId).changes;
+    let removed;
+    if (collector) {
+      const t = now();
+      removed = db.prepare("UPDATE skills SET enabled=0,deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL").run(t, t, skillId).changes;
+    } else {
+      db.prepare("DELETE FROM skill_files WHERE skill_id=?").run(skillId);
+      removed = db.prepare("DELETE FROM skills WHERE id=?").run(skillId).changes;
+    }
     pauseUnavailableCollectorChannels(db);
     db.exec("COMMIT");
     return removed > 0;
@@ -241,7 +266,7 @@ export function deleteSkill(db, skillId) {
 export function skillIndexFor(db, role) {
   let rows;
   try {
-    rows = db.prepare("SELECT name, description, agents FROM skills WHERE enabled=1 ORDER BY name").all();
+    rows = db.prepare("SELECT name, description, agents FROM skills WHERE enabled=1 AND deleted_at IS NULL ORDER BY name").all();
   } catch {
     return [];
   }

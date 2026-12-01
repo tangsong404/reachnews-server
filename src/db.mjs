@@ -91,6 +91,10 @@ function migrate(db) {
     for (const column of ["cancel_requested_at", "cancel_requested_by", "cancel_reason"]) {
       if (!runColumns.has(column)) db.exec(`ALTER TABLE runs ADD COLUMN ${column} TEXT`);
     }
+    // Preserve collector identity and static assets without allowing execution after deletion.
+    // Inspect under the same lock as ALTER: API/admin/scheduler may start together.
+    const skillColumns = new Set(db.prepare("PRAGMA table_info(skills)").all().map(c => c.name));
+    if (!skillColumns.has("deleted_at")) db.exec("ALTER TABLE skills ADD COLUMN deleted_at TEXT");
     db.exec("COMMIT");
   } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
   // 连接器由代码声明：removed 标记代码已移除的定义，source 只记录来源。
