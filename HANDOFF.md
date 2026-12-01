@@ -6,11 +6,12 @@
 
 关键事项：
 
-- 生产固定发布为`901613d`，不是仅文档更新后的主工作区HEAD；systemd绝对ExecStart通过名为login-hotfix.conf的drop-in指定。三个服务以dsh运行。采集入口仍仅批准.sh；有Go源码模块的包可启用管理员准备的离线Go内部依赖，不开放Go工具入口，见[Go环境修复与上线结果](<docs/go-collector-runtime.md>)。旧8f53404/3990a2c保留。
+- 生产固定发布为`5812a1b`，不是仅文档更新后的主工作区HEAD；systemd绝对ExecStart通过名为login-hotfix.conf的drop-in指定。三个服务以dsh运行。采集入口仍仅批准.sh；有Go源码模块的包可启用管理员准备的离线Go内部依赖，不开放Go工具入口，见[Go环境修复与上线结果](<docs/go-collector-runtime.md>)。旧8f53404/3990a2c保留。
 - 连接器是产品名，Skill是实现；会员只有admin/free/pro。
 - 用户12月1日重新选择并授权部署集中「环境变量」页，现已上线；按当前获批包版本显式授权，原连接器专用凭据兼容保留。后台统一限制admin档位，不让free/pro获得或使用后台会话；手机登录不受影响。
 - 运行记录/详情已有正式「终止运行」，采集工作目录允许read_file/write_file，stdout捕获与rednote-note正文入库闭环已补齐；取消跨服务持久化，取消后不得发布，自动失败最多3次重试。详见[终止与素材闭环修复发布](<docs/run-cancellation-and-collector-files.md>)。
-- 最新主修复全量434/434、Writer复用固定release专项19/19通过。同一运行dispatch_writer默认复用成功稿/正在执行的Promise，只有rewrite=true+revisionReason才重写；返回完整正文及readyToPublish，见[Writer重复执行修复](<docs/writer-reuse-fix.md>)。
+- 日报已新增connectors:[{id,name,iconUrl,deleted}]，按本期引用素材归属；连接器软删保留历史图标、撤销执行授权。同名归档不可覆盖导入。全量445/445、固定release专项15/15通过，见[日报连接器API与发布](<docs/api-changes-brief-connectors.md>)。
+- Writer复用固定release专项19/19通过。同一运行dispatch_writer默认复用成功稿/正在执行的Promise，只有rewrite=true+revisionReason才重写；返回完整正文及readyToPublish，见[Writer重复执行修复](<docs/writer-reuse-fix.md>)。
 - rednote-research完整19附件hash6436e965…与原query.sh/XHS_COOKIE范围保持；用户14:34手动运行已真实发布1篇日报（11素材），曾重复启动两Writer，原因及修复已核对。此前隔离1正文写作也通过；不自动重跑用户日报或再次请求Cookie状态。
 - 登录查找与后台重置密码曾分别命中已删除旧同名账号，两条路径已修复；**用户已确认登录问题解决**，不再是待确认事项，没有代用户改密码。
 - 历史reach-news-login-hotfix工作树已按用户要求不备份删除，已合并分支fix/live-account-login仍保留；客户端reachnews-brief未动。

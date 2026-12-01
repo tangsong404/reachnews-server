@@ -152,7 +152,7 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 
 ### 日报
 
-2026-12-01 日报连接器图标增量（开发验证、尚未部署）：日报新增 `connectors:[{id,name,iconUrl,deleted}]`，按本期实际素材来源去重；连接器软删除保留历史图标。列表、详情及 cursor 摘要一致，完整字段/删除边界见 [API增量说明](<docs/api-changes-brief-connectors.md>)。
+2026-12-01 日报连接器图标增量（已部署5812a1b）：日报新增 `connectors:[{id,name,iconUrl,deleted}]`，按本期实际素材来源去重；连接器软删除保留历史图标。列表、详情及 cursor 摘要一致，完整字段/删除边界见 [API增量说明](<docs/api-changes-brief-connectors.md>)。
 
 | 方法 | 路径 | 实测 |
 |---|---|---|
