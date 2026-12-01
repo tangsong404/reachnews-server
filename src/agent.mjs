@@ -6,6 +6,7 @@ import { runSkillCommand } from "./skill-exec.mjs";
 import { collectorCapability, assertCollectorCapability, sourceSnapshot } from "./collector-skills.mjs";
 import { createCollectorWorkspace, destroyCollectorWorkspace } from "./collector-shell.mjs";
 import { collectorTools } from "./collector-tools.mjs";
+import { createWriterDispatch } from "./writer-dispatch.mjs";
 
 let piCore = null;
 let piAi = null;
@@ -107,6 +108,7 @@ export async function runChannelAgent({ db, runId, channel, connectors, recorder
     recorder.finishTrace(mainTraceId, { status: failed ? 'failed' : 'succeeded', error:failed?last.errorMessage:undefined });
     // A valid completed Writer result is already based on real saved Items. Do not
     // throw it away and pay for a second writer request if the parent stream ends.
+    if(collected.writerRevisionFailed)throw Object.assign(new Error('写作修订失败且未确认复用上一稿，停止发布'),{code:'writer_revision_unconfirmed'});
     const brief=collected.brief || collected.writerBrief || null;
     if(brief&&!brief.memorySummary)brief.memorySummary=`已处理 ${collected.length} 条素材`;
     return { collected, brief };
@@ -201,7 +203,7 @@ function buildSystemPrompt(channel, skills, db) {
     tone: channel.tone ? `口吻要求：${channel.tone}` : "",
   });
   const skillText = renderSkillIndex(skills || []);
-  return [base, "采集已改为频道选定Skill的独立子Agent，dispatch_collector参数为skillId，忽略旧的connectorId/fetch_source指示。", skillText ? `\n${skillText}` : ""].filter(Boolean).join("\n");
+  return [base, "采集已改为频道选定Skill的独立子Agent，dispatch_collector参数为skillId，忽略旧的connectorId/fetch_source指示。", "dispatch_writer成功后完整正文已由宿主保存，返回readyToPublish时直接publish_brief即可；不要因摘要或展示内容不完整而再次派发/自行重写。重复dispatch_writer默认复用。只有确需改稿时才设rewrite=true并提供具体revisionReason，发布后不可重写。", skillText ? `\n${skillText}` : ""].filter(Boolean).join("\n");
 }
 function buildUserPrompt(channel, connectors) {
   return [
@@ -323,6 +325,11 @@ function makeRunSkillScriptTool({ db, recorder, traceId, role }) {
 
 function buildChannelTools({ db, runId, channel, connectors, items, recorder, mainTraceId, collected, signal, withCollectorSlot, modelGate }) {
   const collectors = new Map();
+  const writerDispatch = createWriterDispatch(({ instructions, revisionReason }) => runWriterAgent({
+    db, runId, channel, items, recorder, parentTraceId: mainTraceId,
+    instructions: revisionReason ? `${instructions}\n明确修订要求：${revisionReason}` : instructions,
+    signal, modelGate,
+  }));
   return [
     {
       name: "dispatch_collector", label: "派发连接器 子 Agent",
@@ -411,6 +418,8 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
         const stepId = recorder.startStep({ traceId: mainTraceId, kind: "tool", title: "发布日报" });
         const startedAt = new Date().toISOString();
         const startedMs = Date.now();
+        if(writerDispatch.pending)throw new Error('写作仍在进行，请等待dispatch_writer完成后再发布');
+        if(collected.writerRevisionFailed)throw new Error('修订失败，尚未确认使用上一稿；先以非rewrite的dispatch_writer复核上一稿再发布');
         // 写作由独立的写作 agent 完成（dispatch_writer 已把结果放进 writerBrief）。
         // 主 agent 只负责发布：标题与正文优先取写作结果，自己不再写正文。
         const fromWriter = collected.writerBrief || null;
@@ -454,32 +463,37 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
     {
       name: "dispatch_writer",
       label: "派发写作 agent",
-      description: "把本期素材与你的编排要求交给写作 agent，由它产出标题、描述与正文。返回标题、描述与正文段数。",
+      description: "写作并保存本期完整成稿，返回正文及readyToPublish。重复调用默认复用，不会再次启动Writer；直接publish_brief即可使用已保存正文。只有确需改稿才设rewrite=true并给revisionReason；发布后不可重写。",
       parameters: Type.Object({
-        instructions: Type.String({ description: "给写作 agent 的编排要求：这期想突出什么、怎么组织、哪些不值得写" }),
+        instructions: Type.String({ description: "给写作 agent 的编排要求：这期想突出什么、怎么组织、哪些不值得写；重复调用仅改此字段不会触发重写" }),
+        rewrite: Type.Optional(Type.Boolean({ description: "仅明确需要修改成功成稿时设true；读取正文无需重写" })),
+        revisionReason: Type.Optional(Type.String({ description: "rewrite=true时必须说明具体要修改什么" })),
       }),
       execute: async (toolCallId, params) => {
         const stepId = recorder.startStep({ traceId: mainTraceId, kind: "tool", title: "派发写作" });
         const startedAt = new Date().toISOString();
         const startedMs = Date.now();
         try {
-          const outcome = await runWriterAgent({
-            db, runId, channel, items, recorder, parentTraceId: mainTraceId,
-            instructions: params.instructions, signal, modelGate,
-          });
+          if(signal?.aborted)throw signal.reason||new Error('运行已取消');
+          if(params.rewrite && collected.brief)throw new Error('本期已确认发布，不能再重写成稿');
+          const { outcome, reused, revision } = await writerDispatch.dispatch(params);
+          if(signal?.aborted)throw signal.reason||new Error('运行已取消');
           collected.writerBrief = outcome;
+          collected.writerRevisionFailed = false;
           recorder.recordToolCall({
             stepId, traceId: mainTraceId, toolName: "dispatch_writer",
-            args: { instructionsLength: String(params.instructions || "").length },
-            resultText: `写作完成：标题「${outcome.title}」，正文 ${outcome.body?.paragraphs?.length ?? 0} 段`,
+            args: { instructionsLength: String(params.instructions || "").length, rewrite: !!params.rewrite, revisionReason: params.rewrite ? params.revisionReason : undefined },
+            resultText: `${reused ? '复用已保存成稿' : '写作完成并保存'}：标题「${outcome.title}」，正文 ${outcome.body?.paragraphs?.length ?? 0} 段，版本 ${revision}，可直接 publish_brief；无需再次派发获取正文`,
             isError: false, startedAt, durationMs: Date.now() - startedMs,
           });
-          recorder.finishStep(stepId, { status: "succeeded", detail: { title: outcome.title } });
+          recorder.finishStep(stepId, { status: "succeeded", detail: { title: outcome.title, reused, revision } });
           return {
-            content: [{ type: "text", text: JSON.stringify({ title: outcome.title, summary: outcome.summary, paragraphs: outcome.body?.paragraphs?.length ?? 0 }) }],
-            details: { title: outcome.title },
+            content: [{ type: "text", text: JSON.stringify({ title: outcome.title, summary: outcome.summary, body: outcome.body, paragraphs: outcome.body?.paragraphs?.length ?? 0, reused, revision, bodyStored: true, readyToPublish: true, nextAction: 'publish_brief', message: '完整成稿已保存；publish_brief会自动使用本稿，无需再次写作或由主Agent重写。' }) }],
+            details: { title: outcome.title, reused, revision, readyToPublish: true },
           };
         } catch (error) {
+          if(signal?.aborted)throw error;
+          if(params.rewrite && collected.writerBrief && !collected.brief && typeof params.revisionReason==='string' && params.revisionReason.trim())collected.writerRevisionFailed = true;
           collected.writerFailures = (collected.writerFailures || 0) + 1;
           recorder.recordToolCall({
             stepId, traceId: mainTraceId, toolName: "dispatch_writer", args: {},
@@ -488,9 +502,11 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
           recorder.finishStep(stepId, { status: "failed", detail: { error: error.message, failures: collected.writerFailures } });
           // 连续失败两次后明确劝退，避免主 agent 反复重试烧时间——
           // 它仍可自己写，但轨迹里能看出这是兜底而不是正常路径。
-          const hint = collected.writerFailures >= 2
-            ? "。不要再派发写作 agent；请自己完成正文与标题描述后调用 publish_brief 发布"
-            : "。可以调整要求后重试一次";
+          const hint = collected.writerBrief
+            ? "。修订未成功，上一份完整成稿仍保留；请明确说明将使用上一稿，调用 dispatch_writer（不设rewrite）复核后再发布"
+            : collected.writerFailures >= 2
+              ? "。不要再派发写作 agent；请自己完成正文与标题描述后调用 publish_brief 发布"
+              : "。可以调整要求后重试一次";
           return { content: [{ type: "text", text: `写作失败：${error.message}${hint}` }], details: { error: error.message, failures: collected.writerFailures } };
         }
       },

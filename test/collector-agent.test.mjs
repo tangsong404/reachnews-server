@@ -40,13 +40,23 @@ test('collector tools scope read and require actual successful execution before 
 
 async function runAgentScenario(mode='happy'){
  const root=mkdtempSync(join(tmpdir(),'collector-agents-')),db=openDatabase(join(root,'db.sqlite'));seedCollectorSkills(db);
- const scripts=new Map();let seq=0,writerRequests=0,writerAborted=false;const controller=new AbortController();
+ const scripts=new Map(),toolRequests=new Map(),toolResponses=new Map();let seq=0,writerRequests=0,writerAborted=false;const controller=new AbortController();
+ const writerModes=['repeat-writer','repeat-completed-writer','rewrite-writer','rewrite-without-reason','rewrite-blank-reason','rewrite-before-draft','rewrite-after-publish','rewrite-failed-continue','rewrite-failed-no-continue'];
+ const writerMode=writerModes.includes(mode);
+ const failedRewrite=mode.startsWith('rewrite-failed-');
+ const continueOldDraft=mode==='rewrite-failed-continue';
+ const writerTitle=revision=>`两个测试来源的可核验进展 · 第${revision}稿`;
+ const writerHeading=revision=>`## 两个来源分别采集 · 第${revision}稿`;
  const server=createServer(async(req,res)=>{
   let text='';for await(const b of req)text+=b;const body=JSON.parse(text);const messages=body.messages||[];
   const system=String(messages.find(m=>m.role==='system')?.content||'');
   const prior=messages.filter(m=>m.role==='tool').length;
   const tools=[];let content='';
-  const call=(name,args)=>tools.push({id:'tool_'+(++seq),type:'function',function:{name,arguments:JSON.stringify(args)}});
+  const call=(name,args)=>{const id='tool_'+(++seq);toolRequests.set(id,{name,args});tools.push({id,type:'function',function:{name,arguments:JSON.stringify(args)}});};
+  for(const message of messages.filter(m=>m.role==='tool')){
+   const request=toolRequests.get(message.tool_call_id);
+   if(request)toolResponses.set(message.tool_call_id,{...request,content:message.content});
+  }
   if(system.includes('独立采集Agent')){
    const label=system.includes('test-secondary')?'secondary':'primary';
    const names=messages.filter(m=>m.role==='assistant').flatMap(m=>m.tool_calls||[]).map(t=>t.function.name);
@@ -63,9 +73,21 @@ async function runAgentScenario(mode='happy'){
    else content='采集完成';
   }else if(system.includes('主 agent')){
    if(['parent-interrupted','cancel-after-writer'].includes(mode)&&messages.some(m=>m.role==='assistant'&&(m.tool_calls||[]).some(t=>t.function.name==='dispatch_writer'))){if(mode==='cancel-after-writer')controller.abort(new Error('cancel-after-writer'));res.destroy();return;}
+   const dispatched=messages.filter(m=>m.role==='assistant').flatMap(m=>m.tool_calls||[]);
+   const writerCalls=dispatched.filter(t=>t.function.name==='dispatch_writer').length;
+   const published=dispatched.some(t=>t.function.name==='publish_brief');
    if(!prior){call('dispatch_collector',{skillId:TEST_COLLECTORS[0].id,instructions:'repeat must reuse'});call('dispatch_collector',{skillId:TEST_COLLECTORS[0].id,instructions:'repeat twice'});}
-   else if(!messages.some(m=>m.role==='assistant'&&(m.tool_calls||[]).some(t=>t.function.name==='dispatch_writer')))call('dispatch_writer',{instructions:'write true items'});
-   else if(!messages.some(m=>m.role==='assistant'&&(m.tool_calls||[]).some(t=>t.function.name==='publish_brief')))call('publish_brief',{title:'两个测试来源的可核验进展',memorySummary:'test evidence',groups:[]});
+   else if(!writerCalls){
+    call('dispatch_writer',{instructions:'write true items',...(mode==='rewrite-before-draft'?{rewrite:true,revisionReason:'首次写作前不可修订'}:{})});
+    if(mode==='repeat-writer')call('dispatch_writer',{instructions:'different instructions must still reuse'});
+   }
+   else if(mode==='rewrite-before-draft'&&writerCalls===1)call('dispatch_writer',{instructions:'first actual draft'});
+   else if((['repeat-completed-writer','rewrite-writer','rewrite-without-reason','rewrite-blank-reason'].includes(mode)||failedRewrite)&&writerCalls===1){
+    call('dispatch_writer',{instructions:'different instructions for the second request',...(mode==='repeat-completed-writer'?{}:{rewrite:true}),...(mode==='rewrite-writer'||failedRewrite?{revisionReason:'补充第二稿的结构，突出两个来源的交叉证据'}:{}),...(mode==='rewrite-blank-reason'?{revisionReason:'   '}:{})});
+   }
+   else if(continueOldDraft&&writerCalls===2)call('dispatch_writer',{instructions:'修订失败，明确继续使用已保存的第一稿；仅复核，不重写'});
+   else if(!published)call('publish_brief',{title:'主 Agent 标题不应覆盖 Writer',memorySummary:'test evidence',groups:[]});
+   else if(mode==='rewrite-after-publish'&&writerCalls===1)call('dispatch_writer',{instructions:'too late to rewrite',rewrite:true,revisionReason:'发布后请求修订必须拒绝'});
    else content='完成';
   }else{
    writerRequests++;
@@ -74,7 +96,8 @@ async function runAgentScenario(mode='happy'){
      else {res.on('close',()=>{writerAborted=true;});setTimeout(()=>controller.abort(new Error('cancel-writer-retry')),50);return;}
    }
    const items=db.prepare('SELECT * FROM items').all();
-   if(mode!=='writer-cancel')content=JSON.stringify({title:'两个测试来源的可核验进展',summary:'两个测试技能均产生真实文件素材。',body:{paragraphs:[{segments:[{type:'text',text:'## 两个来源分别采集'}]},{segments:items.map(i=>({type:'link',text:i.title,url:i.url}))}]}});
+   if(failedRewrite&&writerRequests>1)content='rewrite deliberately returned invalid JSON';
+   else if(mode!=='writer-cancel')content=JSON.stringify({title:writerMode?writerTitle(writerRequests):'两个测试来源的可核验进展',summary:'两个测试技能均产生真实文件素材。',body:{paragraphs:[{segments:[{type:'text',text:writerMode?writerHeading(writerRequests):'## 两个来源分别采集'}]},{segments:items.map(i=>({type:'link',text:i.title,url:i.url}))}]}});
   }
   if(body.stream){
     res.writeHead(200,{'content-type':'text/event-stream'});
@@ -105,6 +128,16 @@ async function runAgentScenario(mode='happy'){
      assert.equal(db.prepare('SELECT count(*) c FROM briefs WHERE run_id=?').get(runId).c,0);
      return;
    }
+  if(mode==='rewrite-failed-no-continue'){
+   assert.equal(result.state,'failed',JSON.stringify(result));assert.equal(writerRequests,3,'one initial request and two failed rewrite attempts');
+   assert.equal(db.prepare('SELECT count(*) c FROM briefs WHERE run_id=?').get(runId).c,0,'a failed revision cannot silently publish the old draft');
+   const writerTraces=db.prepare("SELECT status FROM agent_traces WHERE run_id=? AND role='writer'").all(runId);
+   assert.equal(writerTraces.filter(t=>t.status==='succeeded').length,1);assert.equal(writerTraces.filter(t=>t.status==='failed').length,1);
+   const response=[...toolResponses.values()].find(r=>r.name==='publish_brief');
+   assert.ok(response,'main Agent attempted publishing without explicitly continuing the old draft');
+   assert.match(typeof response.content==='string'?response.content:JSON.stringify(response.content),/修订失败|复核|上一稿/);
+   return;
+  }
   assert.equal(result.state,'published',JSON.stringify(result));
    if(mode==='update-queued'){
     const child=db.prepare("SELECT status FROM agent_traces WHERE run_id=? AND role='collector'").all(runId);
@@ -115,11 +148,43 @@ async function runAgentScenario(mode='happy'){
    }
   const items=db.prepare('SELECT * FROM items WHERE run_id=?').all(runId);assert.equal(items.length,2);
   assert.equal(scripts.get('primary'),1);assert.equal(scripts.get('secondary'),1);
-  const traces=db.prepare('SELECT * FROM agent_traces WHERE run_id=?').all(runId);assert.equal(traces.filter(t=>t.role==='collector').length,2);assert.equal(traces.filter(t=>t.role==='writer').length,1);
+  const traces=db.prepare('SELECT * FROM agent_traces WHERE run_id=?').all(runId);assert.equal(traces.filter(t=>t.role==='collector').length,2);assert.equal(traces.filter(t=>t.role==='writer').length,mode==='rewrite-writer'||failedRewrite?2:1);
   const calls=db.prepare('SELECT tool_name FROM agent_tool_calls WHERE run_id=?').all(runId).map(c=>c.tool_name);
   assert.equal(calls.filter(n=>n==='shell').length,2);assert.equal(calls.filter(n=>n==='submit_items').length,2);assert.ok(!calls.includes('fetch_source'));
   for(const item of items){assert.match(readFileSync(item.content_path,'utf8'),/Raw fixture evidence/);assert.equal(JSON.parse(item.metadata_json).collectorSkill.id,item.connector_id);}
   const brief=db.prepare('SELECT * FROM briefs WHERE run_id=?').get(runId);assert.equal(JSON.parse(brief.sections_json).length,2);assert.ok(brief.body_json);
+  if(writerMode){
+   const responses=[...toolResponses.values()].filter(r=>r.name==='dispatch_writer');
+   assert.equal(responses.length,continueOldDraft?3:2,'every dispatch must return, including the duplicate or explicit old-draft confirmation');
+   const responseText=response=>typeof response.content==='string'?response.content:response.content.filter(part=>part.type==='text').map(part=>part.text).join('');
+   const successfulBodies=new Map();
+   const success=(index,{revision=1,reused=false}={})=>{
+    const response=JSON.parse(responseText(responses[index]));
+    assert.equal(response.reused,reused);assert.equal(response.revision,revision);
+    assert.equal(response.bodyStored,true);assert.equal(response.readyToPublish,true);assert.equal(response.nextAction,'publish_brief');
+    assert.equal(response.title,writerTitle(revision));assert.ok(response.body?.paragraphs?.length,'successful dispatch returns the actual stored body');
+    assert.match(JSON.stringify(response.body),new RegExp(`第${revision}稿`));successfulBodies.set(revision,response.body);
+    return response;
+   };
+   const rejected=index=>assert.match(responseText(responses[index]),/失败|拒绝|不能|不允许|必须|reason|revisionReason|rewrite|draft|publish|成稿|修订|发布/i);
+   if(mode==='rewrite-before-draft'){rejected(0);success(1);}
+   else{
+    const first=success(0);
+    if(mode==='repeat-writer'||mode==='repeat-completed-writer'){
+     const second=success(1,{reused:true});assert.deepEqual(second.body,first.body);
+    }else if(mode==='rewrite-writer')success(1,{revision:2});
+    else{
+     rejected(1);
+     if(continueOldDraft){const resumed=success(2,{reused:true});assert.deepEqual(resumed.body,first.body,'failed rewrite retains the exact previous successful draft');}
+    }
+   }
+   const revision=mode==='rewrite-writer'?2:1;
+   assert.equal(writerRequests,failedRewrite?3:revision,'only an explicitly authorized revision starts another Writer; failed output retries within that Writer');
+   if(failedRewrite){assert.equal(traces.filter(t=>t.role==='writer'&&t.status==='succeeded').length,1);assert.equal(traces.filter(t=>t.role==='writer'&&t.status==='failed').length,1);}
+   assert.equal(brief.title,writerTitle(revision));assert.match(brief.body_json,new RegExp(`第${revision}稿`));
+   assert.deepEqual(JSON.parse(brief.body_json),successfulBodies.get(revision),'publish preserves the exact Writer response body');
+   assert.equal(db.prepare('SELECT count(*) c FROM briefs WHERE run_id=?').get(runId).c,1);
+  }
  }finally{
   for(const [key,value]of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;
   server.closeAllConnections();await new Promise(resolve=>server.close(resolve));db.close();
@@ -127,6 +192,15 @@ async function runAgentScenario(mode='happy'){
 }
 
 test('actual Pi Agents execute each selected Skill exactly once, then writer publishes true items',()=>runAgentScenario());
+test('two writer dispatches in one assistant turn reuse one draft despite different instructions',()=>runAgentScenario('repeat-writer'));
+test('a later default writer dispatch reuses the completed draft despite different instructions',()=>runAgentScenario('repeat-completed-writer'));
+test('explicit writer rewrite with a reason publishes revision two title and body',()=>runAgentScenario('rewrite-writer'));
+test('writer rewrite without a reason does not start another Writer',()=>runAgentScenario('rewrite-without-reason'));
+test('writer rewrite with a blank reason does not start another Writer',()=>runAgentScenario('rewrite-blank-reason'));
+test('writer rewrite requires a successful draft before starting Writer',()=>runAgentScenario('rewrite-before-draft'));
+test('writer rewrite after publish_brief cannot replace the published draft',()=>runAgentScenario('rewrite-after-publish'));
+test('failed writer rewrite retains the old draft for explicit default-dispatch confirmation before publishing',()=>runAgentScenario('rewrite-failed-continue'));
+test('failed writer rewrite cannot publish the old draft without explicit confirmation',()=>runAgentScenario('rewrite-failed-no-continue'));
 test('cancel during the second writer prompt aborts the model request and cannot publish',()=>runAgentScenario('writer-cancel'));
 test('queued collector refuses a newer reapproved package rather than hot-swapping',()=>runAgentScenario('update-queued'));
 test('completed writer result survives a later parent stream interruption',()=>runAgentScenario('parent-interrupted'));
