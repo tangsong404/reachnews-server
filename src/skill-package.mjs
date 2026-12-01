@@ -20,8 +20,11 @@ export const MAX_FILES = 200;
 /** 只接受这些文本类扩展名作为附属文件。 */
 export const TEXT_EXTENSIONS = Object.freeze([
   ".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv", ".tsv",
-  ".js", ".mjs", ".cjs", ".ts", ".py", ".sh", ".html", ".css", ".xml", ".toml", ".ini",
+  ".js", ".mjs", ".cjs", ".ts", ".py", ".sh", ".go", ".html", ".css", ".xml", ".toml", ".ini",
 ]);
+/** Go 的模块/工作区文件按精确文件名接受，不放宽所有 .mod/.sum 文件。 */
+const TEXT_BASENAMES = new Set(["go.mod", "go.sum", "go.work", "go.work.sum"]);
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** 打包时应忽略的目录/文件（与官方 package_skill.py 一致）。 */
 const EXCLUDE_DIRS = new Set(["__pycache__", "node_modules"]);
@@ -141,7 +144,18 @@ export function shouldExclude(relativePath) {
 
 function isTextFile(path) {
   const lower = path.toLowerCase();
-  return TEXT_EXTENSIONS.some(ext => lower.endsWith(ext));
+  return TEXT_BASENAMES.has(path.split("/").at(-1)) || TEXT_EXTENSIONS.some(ext => lower.endsWith(ext));
+}
+
+/** 文本必须可无损解码；二进制即使伪装成源码扩展名也不能存为源码。 */
+function readEntryText(buf, entry) {
+  const data = readEntryData(buf, entry);
+  if (data.includes(0)) throw new Error(`条目 ${entry.name} 含 NUL，不接受为文本`);
+  try {
+    return UTF8_DECODER.decode(data);
+  } catch {
+    throw new Error(`条目 ${entry.name} 不是有效的 UTF-8 文本`);
+  }
 }
 
 /**
@@ -221,7 +235,7 @@ export function extractSkillsFromZip(buffer, { parseAndValidate }) {
     }
     let markdown;
     try {
-      markdown = readEntryData(buf, skillMd.entry).toString("utf8");
+      markdown = readEntryText(buf, skillMd.entry);
     } catch (error) {
       rejected.push({ dir: dir || "(根目录)", error: error.message });
       continue;
@@ -243,7 +257,7 @@ export function extractSkillsFromZip(buffer, { parseAndValidate }) {
         continue;
       }
       try {
-        const content = readEntryData(buf, file.entry).toString("utf8");
+        const content = readEntryText(buf, file.entry);
         attachments.push({ path: file.relative, content, size: file.entry.uncompressedSize });
       } catch (error) {
         attachments.push({ path: file.relative, error: error.message });

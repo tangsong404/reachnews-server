@@ -13,6 +13,9 @@ import {
   deleteSkill, skillIndexFor, renderSkillIndex, setSkillAgents, setSkillEnabled, normalizeAgents,
 } from "../src/skills.mjs";
 import { extractSkillsFromZip, isSafeEntryName, readZipEntries, shouldExclude } from "../src/skill-package.mjs";
+import {
+  collectorPackage, replaceSkillFiles, approveCollectorSkill, collectorCapability, assertCollectorCapability,
+} from "../src/collector-skills.mjs";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "asti-"));
@@ -358,6 +361,121 @@ test("A19 attachment files are kept, non-text ones are skipped, scripts are stor
   // 脚本只是存下来，没有任何执行路径
   const script = skills[0].files.find(file => file.path === "scripts/helper.py");
   assert.match(script.content, /print/);
+});
+
+const GO_ATTACHMENTS = {
+  "scripts/query.sh": "#!/bin/sh\ncd scripts && go run ./cmd/query \"$@\"\n",
+  "scripts/go.mod": "module example.com/rednote\n\ngo 1.23\n",
+  "scripts/go.sum": "example.com/dependency v1.0.0 h1:test\n",
+  "scripts/go.work": "go 1.23\nuse .\n",
+  "scripts/go.work.sum": "example.com/workspace v1.0.0 h1:test\n",
+  "scripts/cmd/query/main.go": 'package main\nimport _ "example.com/rednote/internal/xhs/mns"\nfunc main() {}\n',
+  "scripts/internal/xhs/mns/keystream_embed.go": 'package mns\nimport _ "embed"\n//go:embed mns_keystreams.json\nvar keys []byte\n//go:embed mns_0101_keystream.json\nvar legacyKeys []byte\n',
+  "scripts/internal/xhs/mns/mns_keystreams.json": '{"keys":["中文"]}\n',
+  "scripts/internal/xhs/mns/mns_0101_keystream.json": '{"legacy":true}\n',
+  "scripts/internal/xhs/profile/reference_profile.json": '{"profile":"reference"}\n',
+};
+
+function goPackageFiles() {
+  return { "fact-check/SKILL.md": VALID_SKILL, ...Object.fromEntries(
+    Object.entries(GO_ATTACHMENTS).map(([path, content]) => [`fact-check/${path}`, content]),
+  ) };
+}
+
+test("ZIP preserves Go sources, exact module/workspace basenames and go:embed JSON byte-for-byte", () => {
+  for (const method of [0, 8]) {
+    const { skills, rejected } = extractSkillsFromZip(makeZip(goPackageFiles(), { method }), { parseAndValidate: parseAndValidateSkill });
+    assert.deepEqual(rejected, []);
+    assert.equal(skills.length, 1);
+    assert.deepEqual(skills[0].skipped, []);
+    assert.deepEqual(Object.fromEntries(skills[0].files.map(file => [file.path, file.content])), GO_ATTACHMENTS);
+    for (const file of skills[0].files) assert.equal(file.size, Buffer.byteLength(GO_ATTACHMENTS[file.path]));
+  }
+});
+
+test("ZIP Go support does not allow arbitrary module, checksum or binary types", () => {
+  const unsupported = ["other.mod", "other.sum", "other.work", "other.work.sum", "GO.MOD", "go.mod.bak", "libgo.so", "query.exe", "query.ps1", "logo.png"];
+  const files = goPackageFiles();
+  for (const path of unsupported) files[`fact-check/assets/${path}`] = Buffer.from([0xff, 0, 0xfe]);
+  const { skills } = extractSkillsFromZip(makeZip(files), { parseAndValidate: parseAndValidateSkill });
+  assert.equal(skills[0].files.length, Object.keys(GO_ATTACHMENTS).length);
+  assert.equal(skills[0].skipped.length, unsupported.length);
+  for (const path of unsupported) assert.ok(skills[0].skipped.includes(`assets/${path}：不是受支持的文本类型，已跳过`));
+});
+
+test("ZIP rejects invalid UTF-8 and NUL as text instead of storing replacement characters or binary", () => {
+  for (const method of [0, 8]) {
+    for (const [data, reason] of [[Buffer.from([0xc3, 0x28]), /UTF-8/], [Buffer.from("source\0code"), /NUL/]]) {
+      const files = goPackageFiles();
+      const invalidPaths = ["scripts/bad.go", "scripts/nested/go.mod", "scripts/nested/go.sum", "scripts/nested/go.work", "scripts/nested/go.work.sum", "references/bad.json", "scripts/bad.sh"];
+      for (const path of invalidPaths) files[`fact-check/${path}`] = data;
+      const { skills, rejected } = extractSkillsFromZip(makeZip(files, { method }), { parseAndValidate: parseAndValidateSkill });
+      assert.deepEqual(rejected, []);
+      assert.equal(skills[0].files.length, Object.keys(GO_ATTACHMENTS).length);
+      for (const path of invalidPaths) assert.match(skills[0].skipped.find(item => item.startsWith(`${path}：`)), reason);
+      assert.ok(skills[0].files.every(file => !file.content.includes("\ufffd") && !file.content.includes("\0")));
+    }
+    for (const data of [Buffer.concat([Buffer.from(VALID_SKILL), Buffer.from([0xff])]), Buffer.from(`${VALID_SKILL}\0`)]) {
+      const { skills, rejected } = extractSkillsFromZip(makeZip({ "fact-check/SKILL.md": data }, { method }), { parseAndValidate: parseAndValidateSkill });
+      assert.deepEqual(skills, []);
+      assert.equal(rejected.length, 1);
+      assert.match(rejected[0].error, /UTF-8|NUL/);
+    }
+    // A genuine replacement character is valid UTF-8, not evidence of a failed decoder.
+    const { skills } = extractSkillsFromZip(makeZip({ "fact-check/SKILL.md": VALID_SKILL, "fact-check/notes.txt": "\ufeff中文 \ufffd" }, { method }), { parseAndValidate: parseAndValidateSkill });
+    assert.equal(skills[0].files[0].content, "\ufeff中文 \ufffd");
+  }
+});
+
+test("ZIP Go attachments retain whole-package path, symlink, size and count rejection", () => {
+  const extract = files => extractSkillsFromZip(makeZip(files), { parseAndValidate: parseAndValidateSkill });
+  for (const path of ["fact-check/scripts/../../escape.go", "/tmp/escape.go", "fact-check/scripts/..\\escape.go", "fact-check/scripts/bad\0.go"]) {
+    assert.throws(() => extract({ ...goPackageFiles(), [path]: "package main\n" }), /不安全路径/);
+  }
+  const symlink = makeZip(goPackageFiles());
+  let central = symlink.readUInt32LE(symlink.length - 6);
+  for (let i = 0; i < symlink.readUInt16LE(symlink.length - 12); i++) {
+    const nameLength = symlink.readUInt16LE(central + 28);
+    const name = symlink.subarray(central + 46, central + 46 + nameLength).toString("utf8");
+    if (name.endsWith("/go.mod")) symlink.writeUInt32LE((0o120777 << 16) >>> 0, central + 38);
+    central += 46 + nameLength + symlink.readUInt16LE(central + 30) + symlink.readUInt16LE(central + 32);
+  }
+  assert.throws(() => extractSkillsFromZip(symlink, { parseAndValidate: parseAndValidateSkill }), /符号链接/);
+  assert.throws(() => extract({ ...goPackageFiles(), "fact-check/large.go": "x".repeat(2 * 1024 * 1024 + 1) }), /单文件上限/);
+  const total = { "fact-check/SKILL.md": VALID_SKILL };
+  for (let i = 0; i < 6; i++) total[`fact-check/part${i}.go`] = "x".repeat(2 * 1024 * 1024);
+  assert.throws(() => extract(total), /总大小超过上限/);
+  const many = { "fact-check/SKILL.md": VALID_SKILL };
+  for (let i = 0; i < 200; i++) many[`fact-check/part${i}.go`] = "package main\n";
+  assert.throws(() => extract(many), /文件数超过上限/);
+});
+
+test("ZIP imported Go source, module metadata and embedded JSON participate in approval hashes", () => {
+  const { db } = fixture();
+  try {
+    const extract = files => extractSkillsFromZip(makeZip(files), { parseAndValidate: parseAndValidateSkill }).skills[0];
+    const original = extract(goPackageFiles());
+    const id = saveSkill(db, { ...original, agents: ["collector"] });
+    for (const path of Object.keys(GO_ATTACHMENTS).filter(path => !path.endsWith(".sh"))) {
+      replaceSkillFiles(db, id, original.files);
+      const version = collectorPackage(db, id).version;
+      approveCollectorSkill(db, id, { version, scripts: ["scripts/query.sh"] });
+      const capability = collectorCapability(db, id);
+      const changedFiles = goPackageFiles();
+      changedFiles[`fact-check/${path}`] += "\n";
+      const changed = extract(changedFiles);
+      // Even a stale approval left in place cannot authorize changed attachment content.
+      db.prepare("UPDATE skill_files SET content=? WHERE skill_id=? AND path=?")
+        .run(changed.files.find(file => file.path === path).content, id, path);
+      assert.notEqual(collectorPackage(db, id).version, version, path);
+      assert.throws(() => assertCollectorCapability(db, capability), { code: "skill_approval_required" }, path);
+      replaceSkillFiles(db, id, changed.files);
+      assert.equal(db.prepare("SELECT * FROM collector_skill_approvals WHERE skill_id=?").get(id), undefined);
+      assert.throws(() => approveCollectorSkill(db, id, { version, scripts: ["scripts/query.sh"] }), { code: "skill_version_changed" }, path);
+    }
+  } finally {
+    db.close();
+  }
 });
 
 test("package exclusion rules match the official packager", () => {

@@ -26,8 +26,8 @@
 - `/skill`：本任务批准包的只读快照，不因后台更新被热替换。
 - `/work`：本任务的可写采集目录，工具默认工作目录。
 - `/tmp`：当前 Shell namespace 私有临时目录，不与其他任务共享。
-- 采集运行时只挂载 Shell、curl、专用代理桥和有限文本/文件工具及其共享库/CA，不挂载 Python、Node、Go、包管理器或宿主 node_modules。应用服务本身仍由 Node 运行，与采集沙箱不是同一运行时。
-- 批准脚本内部可用 `curl`、`sleep`、`mkdir`、`sed`、`awk`、`grep`、`sort`、`uniq`、`cut`、`tr`、`date` 及上述只读工具，Shell 自带 printf/read/test 等内建；未安装 jq，不依赖运行时动态安装。curl 的 CA 固定到只读证书，HTTP(S) 仍须通过受控代理。模型不能把这些内部工具任意作为新顶层入口调用。
+- 普通Shell包只挂载 Shell、curl、专用代理桥和有限工具/库/CA，不挂载 Python、Node、包管理器或宿主 node_modules。存在 Go 模块与源码的包可按管理员固定安装启用**离线只读 Go 内部依赖**，模型入口仍仅.sh，见[Go依赖修复](<go-collector-runtime.md>)。应用服务自身的Node运行时不进入采集沙箱。
+- 批准脚本内部可用 `curl`、`sleep`、`mkdir`、`sed`、`awk`、`grep`、`sort`、`uniq`、`cut`、`tr`、`date`、`dirname`、`basename`、`cp` 及上述只读工具，Shell 自带 printf/read/test 等内建；未安装 jq，不依赖运行时动态安装。curl 的 CA 固定到只读证书，HTTP(S) 仍须通过受控代理。模型不能把这些内部工具任意作为新顶层入口调用。
 - `read_skill` 返回 `entrypointCommand: "sh"`、批准脚本路径及 `environmentKeys` 名称，不返回凭证明文。
 - 缺失依赖会返回脚本 stderr/非零退出码，不回退宿主或自动装包。
 

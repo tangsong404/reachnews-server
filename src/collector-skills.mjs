@@ -59,7 +59,7 @@ export function validateCollectorSkillIds(db, ids, { required = true } = {}) {
   if (required && !distinct.length) throw fail("collector_skill_required", "请至少绑定一个已批准的连接器");
   return distinct;
 }
-const FORBIDDEN_ENV = /^(?:PATH|HOME|SHELL|ENV|BASH_ENV|IFS|LANG|LC_.*|TZ|SHELLOPTS|BASHOPTS|PS[0-9]|GCONV_PATH|LOCPATH|OPENSSL_CONF|GLIBC_TUNABLES|LD_.*|DYLD_.*|PYTHON.*|NODE.*|BUN.*|DENO.*|.*PROXY|REACH_.*|LLM_.*|DB_PATH|PORT|PWD|TMP.*|SSL_CERT.*|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)$/i;
+const FORBIDDEN_ENV = /^(?:PATH|HOME|SHELL|ENV|BASH_ENV|IFS|LANG|LC_.*|TZ|SHELLOPTS|BASHOPTS|PS[0-9]|GCONV_PATH|LOCPATH|OPENSSL_CONF|GLIBC_TUNABLES|LD_.*|DYLD_.*|PYTHON.*|NODE.*|BUN.*|DENO.*|GO.*|CGO.*|.*PROXY|REACH_.*|LLM_.*|DB_PATH|PORT|PWD|TMP.*|SSL_CERT.*|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)$/i;
 export function credentialKeys(keys) {
   if (!Array.isArray(keys) || keys.length > 30 || keys.some(k => typeof k !== "string" || !/^[A-Z][A-Z0-9_]{1,79}$/.test(k) || FORBIDDEN_ENV.test(k))) throw fail("invalid_credential_key", "凭据键须为大写环境变量名，且不能覆盖运行时或生产配置");
   return [...new Set(keys)].sort();

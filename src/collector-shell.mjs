@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, realpathSync, lstatSy
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve, relative } from 'node:path';
 import { startCollectorEgress } from './collector-egress.mjs';
-import { safePackagePath } from './collector-skills.mjs';
+import { safePackagePath, credentialKeys } from './collector-skills.mjs';
 
 export const COLLECTOR_TOOL_TIMEOUT_MS=60000;
 export const COLLECTOR_OUTPUT_LIMIT=200000;
@@ -41,7 +41,7 @@ function getRuntimeMounts(){
   const add=(src,dest=src)=>{const real=realpathSync(src);mounts.set(dest,real);};
   // Bind individual binaries and their loader dependencies, never a host tree.
   // These additional tools are for trusted package scripts, not direct model entry.
-  const scriptTools=['socat','curl','sleep','mkdir','sed','awk','grep','sort','uniq','cut','tr','date'];
+  const scriptTools=['socat','curl','sleep','mkdir','cp','sed','awk','grep','sort','uniq','cut','tr','date','dirname','basename'];
   const executables=[['/usr/bin/bash','/usr/bin/bash'],['/usr/bin/bash','/bin/sh'],['/usr/bin/bash','/usr/bin/sh'],...scriptTools.map(name=>['/usr/bin/'+name,'/usr/bin/'+name]),...[...utilities.values()].map(path=>[path,path])];
   for(const [path,dest] of executables){
     add(path,dest);
@@ -52,6 +52,48 @@ function getRuntimeMounts(){
     try{add(path,'/etc/ssl/cert.pem');break;}catch{}
   }
   runtimeMounts=mounts;return mounts;
+}
+const GO_ENV=Object.freeze({GOROOT:'/runtime/go',GOPATH:'/tmp/go-path',GOMODCACHE:'/runtime/go-modules',GOCACHE:'/tmp/go-cache',GOTOOLCHAIN:'local',GOENV:'off',GOWORK:'off',GOPROXY:'off',GOSUMDB:'off',CGO_ENABLED:'0',GOFLAGS:'-p=1 -mod=readonly -buildvcs=false',GOMAXPROCS:'2',GOMEMLIMIT:'384MiB'});
+export function collectorGoRuntime(cap,{goRoot=process.env.COLLECTOR_GO_ROOT||'/opt/reach-news/runtimes/go1.27.4',moduleRoot=process.env.COLLECTOR_GO_MODULE_ROOT||'/opt/reach-news/runtimes/go-modules',buildCacheRoot=process.env.COLLECTOR_GO_BUILD_CACHE_ROOT||'/opt/reach-news/runtimes/go-build-cache'}={}){
+  const paths=(cap.files||[]).map(file=>safePackagePath(file.path));
+  const moduleDirs=new Set(paths.filter(path=>path==='go.mod'||path.endsWith('/go.mod')).map(dirname));
+  if(!paths.some(path=>path.endsWith('.go')&&[...moduleDirs].some(dir=>dir==='.'||path.startsWith(dir+'/'))))return null;
+  // Configuration names dedicated installs, not a parent tree, home or an alias.
+  // Deployment verifies installation provenance; reject mutable roots/ancestors
+  // and escaping symlinks rather than exposing arbitrary host files read-only.
+  const directory=path=>{
+    if(typeof path!=='string'||!path.startsWith('/')||/[\x00-\x1f\x7f]/.test(path)||resolve(path)!==path||realpathSync(path)!==path||path.split('/').filter(Boolean).length<3)throw new Error();
+    let cursor=path;
+    while(true){const stat=lstatSync(cursor);if(!stat.isDirectory()||stat.uid!==0||(stat.mode&0o022))throw new Error();if(cursor==='/')break;cursor=dirname(cursor);}
+    return path;
+  };
+  const tree=root=>{
+    const pending=[root];
+    while(pending.length){const parent=pending.pop();for(const entry of readdirSync(parent,{withFileTypes:true})){
+      const path=join(parent,entry.name),stat=lstatSync(path);
+      if(stat.uid!==0||(stat.mode&0o022))throw new Error();
+      if(stat.isSymbolicLink()){
+        const target=realpathSync(path),inside=relative(root,target);
+        if(inside==='..'||inside.startsWith('../')||inside.startsWith('/'))throw new Error();
+        const actual=lstatSync(target);if(actual.uid!==0||(actual.mode&0o022)||(!actual.isDirectory()&&!actual.isFile()))throw new Error();
+      }else if(stat.isDirectory())pending.push(path);else if(!stat.isFile())throw new Error();
+    }}
+  };
+  try{
+    const roots=[goRoot,moduleRoot,buildCacheRoot];
+    for(const root of roots)directory(root);
+    for(let i=0;i<roots.length;i++)for(let j=i+1;j<roots.length;j++){
+      const a=relative(roots[i],roots[j]),b=relative(roots[j],roots[i]);
+      if(!(a==='..'||a.startsWith('../'))||!(b==='..'||b.startsWith('../')))throw new Error();
+    }
+    // Only a complete, static Go distribution is supported (no host ldd tree).
+    for(const path of ['bin/go','pkg/tool/linux_amd64/compile','pkg/tool/linux_amd64/link']){
+      const file=join(goRoot,path),stat=lstatSync(file);if(!stat.isFile()||!(stat.mode&0o111))throw new Error();
+    }
+    if(!lstatSync(join(goRoot,'src')).isDirectory())throw new Error();
+    for(const root of roots)tree(root);
+    return {mounts:new Map([['/runtime/go',goRoot],['/runtime/go-modules',moduleRoot],['/runtime/go-build-cache',buildCacheRoot],['/usr/bin/go',join(goRoot,'bin/go')]]),env:GO_ENV};
+  }catch{throw problem('Go 受控运行时、模块缓存或构建缓存缺失、不完整或不安全，请联系管理员核对安装');}
 }
 export function createCollectorWorkspace(cap,{root=process.env.COLLECTOR_WORK_ROOT||tmpdir()}={}){
   const taskRoot=mkdtempSync(join(resolve(root),'reach-collector-'));
@@ -65,7 +107,7 @@ export function createCollectorWorkspace(cap,{root=process.env.COLLECTOR_WORK_RO
   const launcher=join(taskRoot,'launcher.sh');
   // This fixed host-owned launcher is NOT model-controlled shell text. Socket bridge
   // is inside the isolated netns; target policy is enforced outside by our proxy.
-  writeFileSync(launcher,`#!/usr/bin/bash\n/usr/bin/socat TCP4-LISTEN:8888,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/egress/proxy.sock &\nbridge=$!\ntrap 'kill "$bridge" 2>/dev/null' EXIT\n# Do not race an immediate curl against the background listener startup.\nattempt=0\nuntil (exec 3<>/dev/tcp/127.0.0.1/8888) 2>/dev/null; do\n  if ! kill -0 "$bridge" 2>/dev/null || [ "$attempt" -ge 100 ]; then\n    printf 'collector egress bridge failed to start\\n' >&2\n    exit 1\n  fi\n  attempt=$((attempt+1))\n  /usr/bin/sleep 0.01\ndone\n"$@"\nstatus=$?\nexit "$status"\n`,{mode:0o400});
+  writeFileSync(launcher,`#!/usr/bin/bash\n/usr/bin/socat TCP4-LISTEN:8888,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/egress/proxy.sock &\nbridge=$!\ntrap 'kill "$bridge" 2>/dev/null' EXIT\n# Do not race an immediate curl against the background listener startup.\nattempt=0\nuntil (exec 3<>/dev/tcp/127.0.0.1/8888) 2>/dev/null; do\n  if ! kill -0 "$bridge" 2>/dev/null || [ "$attempt" -ge 100 ]; then\n    printf 'collector egress bridge failed to start\\n' >&2\n    exit 1\n  fi\n  attempt=$((attempt+1))\n  /usr/bin/sleep 0.01\ndone\n# Copy only the administrator-prepared, secret-free seed into private tmpfs.\n# Never let package code or credentials write back to the shared seed.\nif [ -n "\${GOROOT:-}" ]; then\n  if ! /usr/bin/cp -R /runtime/go-build-cache /tmp/go-cache 2>/dev/null; then\n    printf 'collector Go build cache preparation failed\\n' >&2\n    exit 1\n  fi\nfi\n"$@"\nstatus=$?\nexit "$status"\n`,{mode:0o400});
   return {taskRoot,work,skill,bridge,launcher,closed:false};
 }
 export function readCollectorOutput(workspace,path,{maxBytes=2*1024*1024}={}){
@@ -91,7 +133,9 @@ export async function runCollectorShell(cap,workspace,{command,args=[],env={},si
   if(signal?.aborted)throw signal.reason||new Error('采集已取消');
   const argv=collectorCommand(cap,command,args);
   // Validate before acquiring proxy resources; rejection must leave no server behind.
+  credentialKeys(Object.keys(env));
   for(const key of Object.keys(env))if(!cap.keys.includes(key))throw problem('尝试注入未许可的凭据');
+  const go=collectorGoRuntime(cap);
   const mounts=getRuntimeMounts();
   const socketPath=join(workspace.bridge,'proxy.sock');
   // The old socket is removed by server.close on supported platforms; remove only
@@ -100,9 +144,11 @@ export async function runCollectorShell(cap,workspace,{command,args=[],env={},si
   const proxy=await startCollectorEgress(socketPath,egressOptions);
   const bargs=['--unshare-all','--new-session','--die-with-parent','--cap-drop','ALL','--uid','1000','--gid','1000','--proc','/proc','--dev','/dev','--tmpfs','/tmp','--dir','/home','--dir','/home/collector'];
   for(const [dest,src] of mounts)bargs.push('--ro-bind',src,dest);
+  if(go)for(const [dest,src] of go.mounts)bargs.push('--ro-bind',src,dest);
   bargs.push('--ro-bind',workspace.skill,'/skill','--bind',workspace.work,'/work','--ro-bind',workspace.bridge,'/egress','--ro-bind',workspace.launcher,'/launcher.sh','--chdir','/work',
     '/usr/bin/bash','--noprofile','--norc','/launcher.sh',...argv);
   const fixedEnv={PATH:'/usr/bin',HOME:'/home/collector',LANG:'C.UTF-8',TZ:'UTC',TMPDIR:'/tmp',HTTP_PROXY:'http://127.0.0.1:8888',HTTPS_PROXY:'http://127.0.0.1:8888',http_proxy:'http://127.0.0.1:8888',https_proxy:'http://127.0.0.1:8888',SSL_CERT_FILE:'/etc/ssl/cert.pem',CURL_CA_BUNDLE:'/etc/ssl/cert.pem'};
+  if(go)Object.assign(fixedEnv,go.env);
   for(const [key,value]of Object.entries(env)){
     if(!cap.keys.includes(key))throw problem('尝试注入未许可的凭据');fixedEnv[key]=value;
   }
