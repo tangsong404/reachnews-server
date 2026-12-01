@@ -40,6 +40,10 @@ CREATE INDEX IF NOT EXISTS idx_skill_files_skill ON skill_files(skill_id, path);
 -- Host-owned collector approvals are separate from the user-supplied Skill manifest.
 CREATE TABLE IF NOT EXISTS collector_skill_approvals (skill_id TEXT PRIMARY KEY REFERENCES skills(id), package_hash TEXT NOT NULL, scripts_json TEXT NOT NULL DEFAULT '[]', keys_json TEXT NOT NULL DEFAULT '[]', approved_by TEXT, approved_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS collector_skill_credentials (skill_id TEXT NOT NULL REFERENCES skills(id), key TEXT NOT NULL, encrypted_value TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT, PRIMARY KEY(skill_id,key));
+-- Central secrets are opt-in per collector AND approved package version; never migrate local credentials implicitly.
+CREATE TABLE IF NOT EXISTS collector_environment_variables (key TEXT PRIMARY KEY, encrypted_value TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT);
+CREATE TABLE IF NOT EXISTS collector_environment_grants (skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE, key TEXT NOT NULL REFERENCES collector_environment_variables(key) ON DELETE CASCADE, package_hash TEXT NOT NULL, PRIMARY KEY(skill_id,key));
+CREATE INDEX IF NOT EXISTS idx_collector_environment_grants_key ON collector_environment_grants(key);
 -- Display-only assets: replacing an icon must never invalidate a script approval.
 CREATE TABLE IF NOT EXISTS collector_skill_icons (skill_id TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE, svg TEXT NOT NULL, version TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT);
 -- Agent 运行轨迹：一次运行下的 agent（主 agent 与其派生的子 agent）。

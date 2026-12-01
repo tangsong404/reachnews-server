@@ -219,6 +219,7 @@ export function deleteSkill(db, skillId) {
   try {
     db.prepare("DELETE FROM collector_skill_icons WHERE skill_id=?").run(skillId);
     db.prepare("DELETE FROM collector_skill_credentials WHERE skill_id=?").run(skillId);
+    db.prepare("DELETE FROM collector_environment_grants WHERE skill_id=?").run(skillId);
     db.prepare("DELETE FROM collector_skill_approvals WHERE skill_id=?").run(skillId);
     db.prepare("DELETE FROM skill_files WHERE skill_id=?").run(skillId);
     const removed = db.prepare("DELETE FROM skills WHERE id=?").run(skillId).changes;

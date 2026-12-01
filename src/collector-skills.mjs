@@ -85,39 +85,61 @@ export function collectorPermission(db, skillId) {
 export function collectorCapability(db, skillId) {
   const status = collectorSkillStatus(db, skillId);
   if (!status.available) throw fail(status.reason, status.message);
-  return { ...collectorPackage(db, skillId), ...collectorPermission(db, skillId) };
+  const environmentGrants = db.prepare("SELECT key,package_hash FROM collector_environment_grants WHERE skill_id=? ORDER BY key").all(skillId)
+    .map(row => ({ key: row.key, packageHash: row.package_hash }));
+  return { ...collectorPackage(db, skillId), ...collectorPermission(db, skillId), environmentGrants };
 }
 export function assertCollectorCapability(db, cap) {
   const current = collectorCapability(db, cap.id);
-  if (current.version !== cap.version || JSON.stringify(current.scripts) !== JSON.stringify(cap.scripts) || JSON.stringify(current.keys) !== JSON.stringify(cap.keys)) throw fail("skill_permission_changed", "采集权限或版本已改变，请重新运行");
+  if (current.version !== cap.version || JSON.stringify(current.scripts) !== JSON.stringify(cap.scripts) || JSON.stringify(current.keys) !== JSON.stringify(cap.keys) || JSON.stringify(current.environmentGrants) !== JSON.stringify(cap.environmentGrants)) throw fail("skill_permission_changed", "采集权限、环境变量授权或版本已改变，请重新运行");
 }
 export function saveCollectorCredential(db, skillId, key, value, { secret, userId = null } = {}) {
+  credentialKeys([key]);
+  if (db.prepare("SELECT 1 FROM collector_environment_grants WHERE skill_id=? AND key=?").get(skillId, key)) throw fail("environment_credential_bound", "该凭据已绑定集中环境变量，请先解除集中授权再保存本地凭据");
   const permission = collectorPermission(db, skillId);
   if (!permission.approved || !permission.keys.includes(key)) throw fail("credential_not_permitted", "该凭据键尚未被管理员许可");
-  if (typeof value !== "string" || value.includes('\u0000') || value.length > 16384) throw fail("invalid_credential", "凭据格式或长度不正确");
+  if (typeof value !== "string" || !value.trim() || value.includes('\u0000') || value.length > 16384) throw fail("invalid_credential", "凭据格式或长度不正确");
   // Encrypt BEFORE a write: a missing key cannot leave a partially configured secret.
-  const encrypted = encryptValue(value, secret);
-  db.prepare(`INSERT INTO collector_skill_credentials(skill_id,key,encrypted_value,updated_at,updated_by) VALUES(?,?,?,?,?)
+  const masterKey = secret === undefined ? process.env.REACH_CREDENTIAL_KEY : secret;
+  if (typeof masterKey !== "string" || !masterKey.trim()) throw fail("credential_key_required", "未配置 REACH_CREDENTIAL_KEY，无法加密保存凭据");
+  const encrypted = encryptValue(value, masterKey);
+  // Recheck the exclusive binding inside the write, including across separate DB connections.
+  const result = db.prepare(`INSERT INTO collector_skill_credentials(skill_id,key,encrypted_value,updated_at,updated_by)
+    SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM collector_environment_grants WHERE skill_id=? AND key=?)
     ON CONFLICT(skill_id,key) DO UPDATE SET encrypted_value=excluded.encrypted_value,updated_at=excluded.updated_at,updated_by=excluded.updated_by`)
-    .run(skillId, key, encrypted, timestamp(), userId);
+    .run(skillId, key, encrypted, timestamp(), userId, skillId, key);
+  if (!result.changes) throw fail("environment_credential_bound", "该凭据已绑定集中环境变量，请先解除集中授权再保存本地凭据");
 }
-export function clearCollectorCredential(db, id, key) { db.prepare("DELETE FROM collector_skill_credentials WHERE skill_id=? AND key=?").run(id, key); }
+export function clearCollectorCredential(db, id, key) { credentialKeys([key]); db.prepare("DELETE FROM collector_skill_credentials WHERE skill_id=? AND key=?").run(id, key); }
 export function collectorCredentials(db, cap, { secret } = {}) {
   assertCollectorCapability(db, cap);
   const env = {};
   for (const key of cap.keys) {
-    const row = db.prepare("SELECT encrypted_value FROM collector_skill_credentials WHERE skill_id=? AND key=?").get(cap.id, key);
+    const grant = db.prepare("SELECT package_hash FROM collector_environment_grants WHERE skill_id=? AND key=?").get(cap.id, key);
+    if (grant && grant.package_hash !== cap.version) throw fail("environment_grant_stale", `集中环境变量授权版本已失效，请重新授权：${key}`);
+    // A central binding is exclusive: stale hashes, missing values and failed decryption MUST NOT fall back locally.
+    const row = grant
+      ? db.prepare("SELECT encrypted_value FROM collector_environment_variables WHERE key=?").get(key)
+      : db.prepare("SELECT encrypted_value FROM collector_skill_credentials WHERE skill_id=? AND key=?").get(cap.id, key);
     if (!row) throw fail("credential_required", `缺少采集凭据：${key}`);
     env[key] = decryptValue(row.encrypted_value, secret);
   }
+  // A second connection may change bindings while the individual values are being read.
+  assertCollectorCapability(db, cap);
   return env;
 }
 export function collectorCredentialDisplay(db, id, { secret } = {}) {
   const permission = collectorPermission(db, id);
   return permission.keys.map(key => {
+    const grant = db.prepare("SELECT package_hash FROM collector_environment_grants WHERE skill_id=? AND key=?").get(id, key);
+    if (grant) {
+      const approved = permission.approved && permission.version === grant.package_hash && collectorSkillStatus(db, id).available;
+      const exists = Boolean(db.prepare("SELECT 1 FROM collector_environment_variables WHERE key=?").get(key));
+      return { key, configured: approved && exists, mask: "", source: "environment", granted: true, approved };
+    }
     const row = db.prepare("SELECT encrypted_value FROM collector_skill_credentials WHERE skill_id=? AND key=?").get(id, key);
     let mask = ""; if (row) { try { mask = maskValue(decryptValue(row.encrypted_value, secret)); } catch { mask = "••••（无法解密）"; } }
-    return { key, configured: Boolean(row), mask };
+    return { key, configured: Boolean(row), mask, source: "local" };
   });
 }
 export function pauseUnavailableCollectorChannels(db) {
