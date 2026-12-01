@@ -82,6 +82,11 @@ CREATE INDEX IF NOT EXISTS idx_email_verifications_lookup ON email_verifications
  * SQLite 不支持 ADD COLUMN IF NOT EXISTS，因此先读表结构再决定是否添加。
  */
 function migrate(db) {
+  // Cancellation is a durable request, separate from completion after worker cleanup.
+  const runColumns = new Set(db.prepare("PRAGMA table_info(runs)").all().map(c => c.name));
+  for (const column of ["cancel_requested_at", "cancel_requested_by", "cancel_reason"]) {
+    if (!runColumns.has(column)) db.exec(`ALTER TABLE runs ADD COLUMN ${column} TEXT`);
+  }
   // 连接器由代码声明：removed 标记代码已移除的定义，source 只记录来源。
   const connectorColumns = new Set(db.prepare("PRAGMA table_info(connectors)").all().map(c => c.name));
   if (!connectorColumns.has("removed")) db.exec("ALTER TABLE connectors ADD COLUMN removed INTEGER NOT NULL DEFAULT 0");

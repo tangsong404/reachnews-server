@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { createRun, publishBrief, transitionRun, event } from "./domain.mjs";
+import { createRun, publishBrief, transitionRun, event, requestRunCancellation, assertRunNotCancelled } from "./domain.mjs";
 import { normalizeBody } from "./brief-body.mjs";
 import { isGenericTitle } from "./agent.mjs";
 import { parseJson } from "./db.mjs";
@@ -15,12 +15,65 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
   const withCollectorSlot = async(fn,signal)=>{ await waitCollector(signal);try{return await fn();}finally{releaseCollector();} };
   const releaseCollector = () => { collectorsActive = Math.max(0, collectorsActive - 1); };
   const channel = row => ({ ...row, schedule: parseJson(row.schedule_json, {}), collectorSkillIds: parseJson(row.collector_skill_ids_json, []) });
-  const connector = row => ({ ...row, config: parseJson(row.config_json, {}) });
+  const executions = new Map();
+  const retryTimers = new Map();
+  const cancellationError = () => Object.assign(new Error("运行已请求取消"), { code: "run_cancelled", status: 409 });
+  function cancel(runId) {
+    const result = requestRunCancellation(db, runId);
+    const timer = retryTimers.get(runId);
+    if (timer) { clearTimeout(timer); retryTimers.delete(runId); }
+    if (result.status !== "already_finished") executions.get(runId)?.abort(cancellationError());
+    return result;
+  }
+  function scheduleRetry(runId, channelId, retryCount) {
+    if (retryTimers.has(runId)) return;
+    const timer = setTimeout(() => {
+      retryTimers.delete(runId);
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        const source = db.prepare("SELECT state,cancel_requested_at,resume_count FROM runs WHERE id=?").get(runId);
+        const busy = db.prepare("SELECT 1 FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(channelId);
+        const config = db.prepare("SELECT enabled,deleted_at FROM channels WHERE id=?").get(channelId);
+        if (source?.state !== "failed" || source.cancel_requested_at || source.resume_count !== retryCount || busy || !config?.enabled || config.deleted_at) { db.exec("ROLLBACK"); return; }
+        const retryId = createRun(db, channelId, "failure-retry");
+        // A retry chain inherits its budget instead of resetting to zero forever.
+        db.prepare("UPDATE runs SET resume_count=? WHERE id=?").run(retryCount, retryId);
+        db.exec("COMMIT");
+        void drain();
+      } catch {
+        try { db.exec("ROLLBACK"); } catch { /* The owner may already have closed the DB. */ }
+      }
+    }, Math.min(1000 * 2 ** (retryCount - 1), 8000));
+    timer.unref?.();
+    retryTimers.set(runId, timer);
+  }
 
-  async function executeRun(runId, channelId, signal = undefined) {
+  async function executeRun(runId, channelId, externalSignal = undefined) {
+    if (executions.has(runId)) throw Object.assign(new Error("运行已在本实例执行"), { code: "run_busy", status: 409 });
+    const controller = new AbortController(), signal = controller.signal;
+    executions.set(runId, controller);
+    const forwardAbort = () => controller.abort(externalSignal.reason || new Error("aborted"));
+    externalSignal?.addEventListener("abort", forwardAbort, { once: true });
+    if (externalSignal?.aborted) forwardAbort();
+    const checkCancellation = () => {
+      assertRunNotCancelled(db, runId);
+      if (signal.aborted) throw signal.reason || new Error("aborted");
+    };
+    const poll = setInterval(() => {
+      try { assertRunNotCancelled(db, runId); }
+      catch (error) { controller.abort(error); }
+    }, 50);
+    poll.unref?.();
+    const timeout = setTimeout(() => controller.abort(new Error("overall-timeout")), timeoutMs);
+    timeout.unref?.();
     const recorder = createRecorder(db, runId);
+    let result;
     try {
-      if(db.prepare("SELECT state FROM runs WHERE id=?").get(runId)?.state==='queued')transitionRun(db,runId,'collecting');
+      checkCancellation();
+      const initial = db.prepare("SELECT state,channel_id FROM runs WHERE id=?").get(runId);
+      if (!initial || initial.channel_id !== channelId) throw Object.assign(new Error("run not found"), { code: "run_not_found" });
+      if (!["queued", "collecting", "writing"].includes(initial.state)) return { runId, state: initial.state };
+      if(initial.state==='queued')transitionRun(db,runId,'collecting');
       const cRow = db.prepare("SELECT * FROM channels WHERE id=?").get(channelId);
       if (!cRow) throw new Error("channel not found");
       const c = channel(cRow);
@@ -38,8 +91,14 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
         agentBrief=outcome?.brief||null;
       }
 
+      checkCancellation();
       const items = db.prepare("SELECT * FROM items WHERE run_id=?").all(runId);
-      for (const item of items) item.content = await readFile(item.content_path, "utf8");
+      for (const item of items) {
+        checkCancellation();
+        item.content = await readFile(item.content_path, { encoding: "utf8", signal });
+        checkCancellation();
+      }
+      checkCancellation();
       if (!items.length) { recorder.settleOpenEntries(); transitionRun(db, runId, "missed", "no-material"); return { runId, state: "missed" }; }
       if (db.prepare("SELECT state FROM runs WHERE id=?").get(runId)?.state === "failed") { recorder.settleOpenEntries(); return { runId, state: "failed", error: "overall-timeout" }; }
 
@@ -51,27 +110,42 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
       const result = agentBrief && Array.isArray(agentBrief.sections) && agentBrief.sections.length
         ? agentBrief
         : await buildBriefFallback({ db, runId, channel: c, items, recorder, signal });
-      if(signal?.aborted)throw signal.reason||new Error('运行已取消');
+      checkCancellation();
       const briefId = publishBrief(db, { runId, channelId, ...result });
       return { runId, state: "published", briefId };
     } catch (e) {
-      // 整轮被取消（超时或用户取消）时，收尾只做内存里的事：
-      // 运行状态已由计时器写成 failed，此刻调用方可能已经关库，
-      // 再碰数据库只会产生「database is not open」的悬空异常。
-      if (signal?.aborted || e.name === "AbortError") {
+      let current;
+      try { current = db.prepare("SELECT state,resume_count,cancel_requested_at FROM runs WHERE id=?").get(runId); } catch { /* DB owner may have shut down. */ }
+      if (current?.cancel_requested_at || current?.state === "cancelled") {
+        result = { runId, state: "cancelled" };
+      } else {
+        const error = signal.aborted ? signal.reason || e : e;
         try {
-          recorder.settleOpenEntries();
-          const state=db.prepare('SELECT state FROM runs WHERE id=?').get(runId)?.state;
-          if(['collecting','writing'].includes(state))transitionRun(db,runId,'failed',e.message||'cancelled');
-        } catch { /* 库可能已关闭，忽略 */ }
-        return { runId, state: "failed", error: e.message };
+          if (current && ["collecting", "writing"].includes(current.state)) transitionRun(db, runId, "failed", error.message);
+          if (!signal.aborted && !error.code && current?.state !== "cancelled" && current?.resume_count < 3 && error.name !== "AbortError" && !String(error.message).includes("overall-timeout")) {
+            const retryCount = current.resume_count + 1;
+            db.prepare("UPDATE runs SET resume_count=? WHERE id=? AND state='failed' AND cancel_requested_at IS NULL").run(retryCount, runId);
+            scheduleRetry(runId, channelId, retryCount);
+          }
+        } catch (finishError) {
+          if (finishError.code === "run_cancelled") result = { runId, state: "cancelled" };
+          else if (db.isOpen) throw finishError;
+        }
+        result ||= { runId, state: current?.state === "published" ? "published" : "failed", error: error.message };
       }
-      recorder.settleOpenEntries();
-      const current = db.prepare("SELECT state,resume_count FROM runs WHERE id=?").get(runId);
-      if (current && !["failed", "missed", "cancelled", "published"].includes(current.state)) transitionRun(db, runId, "failed", e.message);
-      if (!e.code && current?.resume_count < 3 && e.name !== "AbortError" && !String(e.message).includes("overall-timeout")) { db.prepare("UPDATE runs SET resume_count=resume_count+1 WHERE id=?").run(runId); setTimeout(() => { const retry = createRun(db, channelId, "failure-retry"); drain(); return retry; }, Math.min(1000 * 2 ** current.resume_count, 8000)).unref?.(); }
-      return { runId, state: "failed", error: e.message };
+    } finally {
+      // Awaited agent/shell promises have unwound before this point. Only now is
+      // cancellation final: no live shell/model operation remains behind the label.
+      clearInterval(poll); clearTimeout(timeout);
+      externalSignal?.removeEventListener("abort", forwardAbort);
+      try {
+        recorder.settleOpenEntries();
+        const current = db.prepare("SELECT state,cancel_requested_at,cancel_reason FROM runs WHERE id=?").get(runId);
+        if (current?.cancel_requested_at && ["queued", "collecting", "writing"].includes(current.state)) transitionRun(db, runId, "cancelled", current.cancel_reason);
+      } catch { /* Closing the owner DB must not leave an unhandled rejection. */ }
+      executions.delete(runId);
     }
+    return result;
   }
 
   /** 正文兜底：按连接器分组建 sections，保持既有结构不变。 */
@@ -129,10 +203,20 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
   }
 
   function launch(runId, channelId) {
-    active += 1; transitionRun(db, runId, "collecting");
-    const controller = new AbortController();
-    const timer = setTimeout(() => { controller.abort(new Error("overall-timeout")); const current = db.prepare("SELECT state FROM runs WHERE id=?").get(runId); if (current && ["collecting", "writing"].includes(current.state)) transitionRun(db, runId, "failed", "overall-timeout"); }, timeoutMs); timer.unref?.();
-    executeRun(runId, channelId, controller.signal).finally(() => { clearTimeout(timer); active -= 1; });
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = db.prepare("SELECT state,cancel_requested_at FROM runs WHERE id=?").get(runId);
+      if (current?.state !== "queued") { db.exec("ROLLBACK"); return false; }
+      if (current.cancel_requested_at) {
+        transitionRun(db, runId, "cancelled", "用户取消运行");
+        db.exec("COMMIT"); return false;
+      }
+      transitionRun(db, runId, "collecting");
+      db.exec("COMMIT");
+    } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+    active += 1;
+    void executeRun(runId, channelId).catch(() => {}).finally(() => { active -= 1; });
+    return true;
   }
   /**
    * 为频道入队一次运行。
@@ -161,12 +245,13 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
       throw error;
     }
   }
-  function resume(runId) { const row = db.prepare("SELECT channel_id,state,resume_count FROM runs WHERE id=?").get(runId); if (!row) throw new Error("run not found"); if (row.state !== "failed" || row.resume_count >= 1) throw new Error("run is not resumable"); db.prepare("UPDATE runs SET state='queued',trigger='resume',resume_count=resume_count+1,finished_at=NULL WHERE id=?").run(runId); drain(); return { runId, state: "queued" }; }
+  function resume(runId) { assertRunNotCancelled(db, runId); const row = db.prepare("SELECT channel_id,state,resume_count FROM runs WHERE id=?").get(runId); if (!row) throw new Error("run not found"); if (row.state !== "failed" || row.resume_count >= 1) throw new Error("run is not resumable"); db.prepare("UPDATE runs SET state='queued',trigger='resume',resume_count=resume_count+1,finished_at=NULL WHERE id=? AND cancel_requested_at IS NULL").run(runId); drain(); return { runId, state: "queued" }; }
   async function drain(limit = maxTotal) {
     const slots = Math.max(0, Math.min(limit, maxTotal - active)); if (!slots) return 0;
     const queued = db.prepare("SELECT id,channel_id FROM runs WHERE state='queued' ORDER BY created_at LIMIT ?").all(slots);
-    for (const run of queued) launch(run.id, run.channel_id);
-    return queued.length;
+    let launched = 0;
+    for (const run of queued) if (launch(run.id, run.channel_id)) launched++;
+    return launched;
   }
-  return { start, resume, executeRun, drain };
+  return { start, resume, executeRun, drain, cancel };
 }

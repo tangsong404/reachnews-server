@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { updateChannelCollection, createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser, updateNickname, changePassword, clearAvatar, findAccountByIdentifier, hashPassword, PASSWORD_MIN_LENGTH } from "./domain.mjs";
+import { requestRunCancellation, updateChannelCollection, createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser, updateNickname, changePassword, clearAvatar, findAccountByIdentifier, hashPassword, PASSWORD_MIN_LENGTH } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { environmentPage } from "./admin/environment-page.mjs";
@@ -632,6 +632,22 @@ async function adminPost(req, res, path, query) {
     }
   }
 
+  const cancel = path.match(/^\/admin\/runs\/([^/]+)\/cancel$/);
+  if (cancel) {
+    res.setHeader("cache-control", "no-store");
+    if (user.tier !== "admin") return error(res, 403, "forbidden", "需要管理员权限");
+    if (req.headers["sec-fetch-site"] === "cross-site") return error(res, 403, "forbidden", "拒绝跨站操作");
+    if (typeof input.csrf !== "string" || input.csrf !== hashToken(`${tokenFromCookie(req)}:run-cancel-csrf`)) return error(res, 403, "forbidden", "表单验证失败，请刷新后重试");
+    const target = input.returnTo === "list" ? "/admin/runs" : `/admin/runs/${encodeURIComponent(cancel[1])}`;
+    try {
+      const outcome = requestRunCancellation(db, cancel[1], { userId: user.id, admin: true, reason: "管理员终止运行" });
+      runEngine.cancel(cancel[1]);
+      if (outcome.status === "already_finished") return backWith(res, target, "error", "该运行已结束，不能终止");
+      audit(user.id, "run.cancel", "run", cancel[1], { status: outcome.status });
+      return backWith(res, target, "ok", outcome.status === "cancelled" ? "运行已终止，已有素材和历史保留" : "已请求终止，正在停止模型与脚本；已有素材和历史保留");
+    } catch (e) { return backWith(res, target, "error", e.code === "run_not_found" ? "运行不存在" : "终止请求失败，请刷新核对状态"); }
+  }
+
   const resume = path.match(/^\/admin\/runs\/([^/]+)\/resume$/);
   if (resume) {
     try { runEngine.resume(resume[1]); audit(user.id, "run.resume", "run", resume[1]); return backWith(res, `/admin/runs/${resume[1]}`, "ok", "已开始续跑写作"); }
@@ -937,6 +953,7 @@ async function adminGet(req, res, path, query) {
   if (!user) return;
 
   const ctx = buildContext(db, { user });
+  ctx.runCsrf = hashToken(`${tokenFromCookie(req)}:run-cancel-csrf`);
   const { ok, bad } = flashFromQuery(query);
   const wrap = markup => html(res, 200, markup);
 
@@ -953,7 +970,7 @@ async function adminGet(req, res, path, query) {
     return wrap(channelsPage(ctx, { ok, bad, draft, query: Object.fromEntries(query.searchParams) }));
   }
   if (path === "/admin/briefs") return wrap(briefsPage(ctx, { ok, bad }));
-  if (path === "/admin/runs") return wrap(runsPage(ctx, { query: Object.fromEntries(query.searchParams) }));
+  if (path === "/admin/runs") { res.setHeader("cache-control", "no-store"); return wrap(runsPage(ctx, { query: Object.fromEntries(query.searchParams), ok, bad })); }
   if(path==="/admin/connectors"){
     const viewId=query.searchParams.get('view');const detail=viewId?getSkill(db,viewId):null;
     return wrap(skillsPage(ctx,{ok,bad,detail:detail?.agents.includes('collector')?detail:null,connectorsOnly:true}));
@@ -1008,6 +1025,7 @@ async function adminGet(req, res, path, query) {
   if (runMatch) {
     const row = db.prepare("SELECT * FROM runs WHERE id=?").get(runMatch[1]);
     if (!row) return html(res, 404, loginPage("运行不存在"));
+    res.setHeader("cache-control", "no-store");
     return wrap(runDetailPage(ctx, { run: row, ok, bad }));
   }
 

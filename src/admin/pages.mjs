@@ -1235,7 +1235,13 @@ export function providersPage(ctx, { ok = "", bad = "", draft = null } = {}) {
 /* ------------------------------------------------------------------ users */
 
 
-export function runsPage(ctx, { query = {} } = {}) {
+function terminateRunForm(ctx, run, { list = false } = {}) {
+  if (!["queued", "collecting", "writing"].includes(run.state)) return "";
+  if (run.cancel_requested_at) return '<span class="badge warn">正在终止…</span>';
+  return `<form method="post" action="/admin/runs/${esc(run.id)}/cancel" style="display:inline" onsubmit="return confirm('终止这次运行？已采集素材和历史会保留，不再继续写作或发布。')"><input type="hidden" name="csrf" value="${esc(ctx.runCsrf || '')}"><input type="hidden" name="returnTo" value="${list ? 'list' : 'detail'}"><button class="btn sm danger">终止运行</button></form>`;
+}
+
+export function runsPage(ctx, { query = {}, ok = "", bad = "" } = {}) {
   const state = query.state || "";
   const rows = ctx.all(
     `SELECT r.*, c.name AS channel_name FROM runs r JOIN channels c ON c.id=r.channel_id
@@ -1243,8 +1249,9 @@ export function runsPage(ctx, { query = {} } = {}) {
     ...(state ? [state] : [])
   );
   const page = pager({ items: rows, nextCursor: null }, "/admin/runs", state ? { state } : {});
-  const states = ["", "queued", "collecting", "writing", "published", "failed", "missed"];
+  const states = ["", "queued", "collecting", "writing", "published", "failed", "missed", "cancelled"];
   const body = `
+    ${flashes(ok, bad)}
     <div class="searchbar">
       ${states.map(s => `<a class="btn sm${s === state ? " primary" : ""}" href="/admin/runs${s ? `?state=${s}` : ""}">${s ? esc(s) : "全部"}</a>`).join("")}
     </div>
@@ -1259,7 +1266,7 @@ export function runsPage(ctx, { query = {} } = {}) {
             { label: "开始", cls: "nowrap", cell: r => fmtTime(r.started_at) },
             { label: "结束", cls: "nowrap", cell: r => fmtTime(r.finished_at) },
             { label: "备注", cls: "mono", optional: true, cell: r => esc(r.missed_reason || "") },
-            { label: "操作", cell: r => `<a class="btn sm quiet" href="/admin/runs/${esc(r.id)}">详情</a>` },
+            { label: "操作", cell: r => `<span class="row-actions"><a class="btn sm quiet" href="/admin/runs/${esc(r.id)}">详情</a>${terminateRunForm(ctx, r, { list: true })}</span>` },
           ],
           rows,
           empty: emptyBlock("没有匹配的运行记录"),
@@ -1346,6 +1353,7 @@ export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
                 : ""
             }
             <div class="form-actions" style="justify-content:flex-start;margin-top:14px">
+              ${terminateRunForm(ctx, run)}
               ${resumable ? `<form method="post" action="/admin/runs/${esc(run.id)}/resume"><button class="btn sm">续跑写作</button></form>` : ""}
               ${["failed", "missed"].includes(run.state) ? `<form method="post" action="/admin/runs/${esc(run.id)}/retry"><button class="btn sm">重跑一次</button></form>` : ""}
             </div>

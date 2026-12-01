@@ -462,11 +462,56 @@ export function createRun(db, channelId, trigger = "manual") {
   return runId;
 }
 export function event(db, runId, type, payload = {}) { db.prepare("INSERT INTO events(run_id,type,payload_json,created_at) VALUES(?,?,?,?)").run(runId, type, JSON.stringify(payload), now()); }
+// SAVEPOINT composes with callers' transactions; top-level writes acquire the lock
+// before reading cancellation, so another connection cannot slip a request between them.
+function runWriteTransaction(db, fn) {
+  const nested = db.isTransaction;
+  db.exec(nested ? "SAVEPOINT run_write" : "BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec(nested ? "RELEASE run_write" : "COMMIT");
+    return result;
+  } catch (error) {
+    db.exec(nested ? "ROLLBACK TO run_write; RELEASE run_write" : "ROLLBACK");
+    throw error;
+  }
+}
+export function assertRunNotCancelled(db, runId) {
+  const row = db.prepare("SELECT state,cancel_requested_at FROM runs WHERE id=?").get(runId);
+  if (row?.cancel_requested_at || row?.state === "cancelled") {
+    throw Object.assign(new Error("运行已请求取消"), { code: "run_cancelled", status: 409, runId });
+  }
+  return row;
+}
+/** Only live runs accept a request. Cancellation completion belongs to the worker. */
+export function requestRunCancellation(db, runId, { userId, reason = "用户取消运行", admin = false } = {}) {
+  return runWriteTransaction(db, () => {
+    const row = db.prepare("SELECT r.*,c.user_id FROM runs r JOIN channels c ON c.id=r.channel_id WHERE r.id=?").get(runId);
+    if (!row || (userId && !admin && row.user_id !== userId)) {
+      throw Object.assign(new Error("运行不存在"), { code: "run_not_found", status: 404 });
+    }
+    if (row.state === "cancelled") return { status: "cancelled", runId, state: row.state };
+    if (!["queued", "collecting", "writing"].includes(row.state)) return { status: "already_finished", runId, state: row.state };
+    if (!row.cancel_requested_at) {
+      const t = now();
+      db.prepare("UPDATE runs SET cancel_requested_at=?,cancel_requested_by=?,cancel_reason=? WHERE id=? AND cancel_requested_at IS NULL AND state IN ('queued','collecting','writing')").run(t, userId ?? null, String(reason), runId);
+      event(db, runId, "run.cancel_requested", { userId: userId ?? null, reason: String(reason) });
+    }
+    if (row.state === "queued") {
+      transitionRun(db, runId, "cancelled", String(reason));
+      return { status: "cancelled", runId, state: "cancelled" };
+    }
+    return { status: "requested", runId, state: row.state };
+  });
+}
 export function addItem(db, { runId, connectorId, title, url, content, publishedAt = null, metadata = {}, root = process.env.ITEM_ROOT || "data/items" }) {
-  const itemId = id("itm"), path = join(root, runId, connectorId, `${itemId}.txt`);
-  mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, content ?? "", "utf8");
-  db.prepare("INSERT INTO items(id,run_id,connector_id,title,url,published_at,content_path,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)").run(itemId, runId, connectorId, title || url, url, publishedAt, path, JSON.stringify(metadata), now());
-  event(db, runId, "item.saved", { itemId, connectorId }); return itemId;
+  return runWriteTransaction(db, () => {
+    assertRunNotCancelled(db, runId);
+    const itemId = id("itm"), path = join(root, runId, connectorId, `${itemId}.txt`);
+    mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, content ?? "", "utf8");
+    db.prepare("INSERT INTO items(id,run_id,connector_id,title,url,published_at,content_path,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)").run(itemId, runId, connectorId, title || url, url, publishedAt, path, JSON.stringify(metadata), now());
+    event(db, runId, "item.saved", { itemId, connectorId }); return itemId;
+  });
 }
 /**
  * 发布一期日报。
@@ -476,13 +521,24 @@ export function addItem(db, { runId, connectorId, title, url, content, published
  * 两者互不依赖：正文可以少，原始条目不能少。
  */
 export function publishBrief(db, { runId, channelId, title, summary = null, sections, body = null, memorySummary = "" }) {
-  const current = db.prepare("SELECT state,channel_id FROM runs WHERE id=?").get(runId); if (!current || current.channel_id !== channelId) throw new Error("run not found");
-  // 频道被删除后不应再产出日报，否则会出现找不到频道的孤儿内容。
-  if (!db.prepare("SELECT 1 FROM channels WHERE id=? AND deleted_at IS NULL").get(channelId)) throw new Error("channel deleted"); if (current.state !== "writing") throw new Error(`cannot publish run in ${current.state}`);
-  const briefId = id("brf"), t = now();
-  db.exec("BEGIN IMMEDIATE");
-  try { db.prepare("INSERT INTO briefs(id,run_id,channel_id,title,summary,sections_json,body_json,memory_summary,created_at) VALUES(?,?,?,?,?,?,?,?,?)").run(briefId, runId, channelId, title, summary === null || summary === undefined || String(summary).trim() === "" ? null : String(summary).trim(), JSON.stringify(sections), body === null || body === undefined ? null : JSON.stringify(body), memorySummary, t); db.prepare("UPDATE runs SET state='published',finished_at=? WHERE id=? AND state='writing'").run(t, runId); db.prepare("INSERT INTO sessions(id,brief_id,summary,created_at) VALUES(?,?,?,?)").run(id("ses"), briefId, memorySummary, t); db.exec("COMMIT"); } catch (e) { db.exec("ROLLBACK"); throw e; }
-  event(db, runId, "brief.published", { briefId }); return briefId;
+  return runWriteTransaction(db, () => {
+    assertRunNotCancelled(db, runId);
+    const current = db.prepare("SELECT state,channel_id FROM runs WHERE id=?").get(runId);
+    if (!current || current.channel_id !== channelId) throw new Error("run not found");
+    // Check state and request under the same writer lock as every publication row.
+    if (!db.prepare("SELECT 1 FROM channels WHERE id=? AND deleted_at IS NULL").get(channelId)) throw new Error("channel deleted");
+    if (current.state !== "writing") throw new Error(`cannot publish run in ${current.state}`);
+    const briefId = id("brf"), t = now();
+    const sectionsJson = JSON.stringify(sections), bodyJson = body == null ? null : JSON.stringify(body);
+    const summaryText = summary == null || String(summary).trim() === "" ? null : String(summary).trim();
+    assertRunNotCancelled(db, runId);
+    db.prepare("INSERT INTO briefs(id,run_id,channel_id,title,summary,sections_json,body_json,memory_summary,created_at) VALUES(?,?,?,?,?,?,?,?,?)").run(briefId, runId, channelId, title, summaryText, sectionsJson, bodyJson, memorySummary, t);
+    const changed = db.prepare("UPDATE runs SET state='published',finished_at=? WHERE id=? AND state='writing' AND cancel_requested_at IS NULL").run(t, runId);
+    if (!changed.changes) throw Object.assign(new Error("运行不可发布"), { code: "run_not_publishable", status: 409 });
+    db.prepare("INSERT INTO sessions(id,brief_id,summary,created_at) VALUES(?,?,?,?)").run(id("ses"), briefId, memorySummary, t);
+    event(db, runId, "brief.published", { briefId });
+    return briefId;
+  });
 }
 export function applyPendingChange(db, changeId) {
   const change = db.prepare("SELECT * FROM pending_changes WHERE id=? AND status='approved'").get(changeId);
@@ -505,10 +561,16 @@ export function applyPendingChange(db, changeId) {
 }
 export function transitionRun(db, runId, state, reason = null) {
   if (!RUN_STATES.includes(state)) throw new Error(`invalid run state: ${state}`);
-  const row = db.prepare("SELECT state FROM runs WHERE id=?").get(runId); if (!row) throw new Error("run not found");
-  const allowed = { queued: ["collecting", "cancelled", "missed"], collecting: ["writing", "failed", "missed", "cancelled"], writing: ["published", "failed", "cancelled"], failed: ["collecting", "writing", "cancelled"], missed: ["collecting", "cancelled"], published: [], cancelled: [] };
-  if (!allowed[row.state].includes(state)) throw new Error(`invalid transition: ${row.state} -> ${state}`);
-  const t = now(); db.prepare("UPDATE runs SET state=?, missed_reason=COALESCE(?,missed_reason), started_at=CASE WHEN ?='collecting' AND started_at IS NULL THEN ? ELSE started_at END, finished_at=CASE WHEN ? IN ('failed','missed','cancelled','published') THEN ? ELSE finished_at END WHERE id=? AND state=?").run(state, reason, state, t, state, t, runId, row.state); event(db, runId, `run.${state}`, reason ? { reason } : {});
+  return runWriteTransaction(db, () => {
+    const row = db.prepare("SELECT state FROM runs WHERE id=?").get(runId); if (!row) throw new Error("run not found");
+    if (state !== "cancelled") assertRunNotCancelled(db, runId);
+    const allowed = { queued: ["collecting", "cancelled", "missed"], collecting: ["writing", "failed", "missed", "cancelled"], writing: ["published", "failed", "cancelled"], failed: ["collecting", "writing", "cancelled"], missed: ["collecting", "cancelled"], published: [], cancelled: [] };
+    if (row.state === "cancelled" && state === "cancelled") return;
+    if (!allowed[row.state].includes(state)) throw new Error(`invalid transition: ${row.state} -> ${state}`);
+    const t = now();
+    const changed = db.prepare("UPDATE runs SET state=?, missed_reason=COALESCE(?,missed_reason), started_at=CASE WHEN ?='collecting' AND started_at IS NULL THEN ? ELSE started_at END, finished_at=CASE WHEN ? IN ('failed','missed','cancelled','published') THEN ? ELSE finished_at END WHERE id=? AND state=?").run(state, reason, state, t, state, t, runId, row.state);
+    if (changed.changes) event(db, runId, `run.${state}`, reason ? { reason } : {});
+  });
 }
 /** 运行的整体时限：超过这个时长仍在进行中的运行视为已经死掉。 */
 export const RUN_OVERALL_TIMEOUT_MS = 40 * 60 * 1000;
@@ -519,8 +581,9 @@ export const RUN_STALE_GRACE_MS = 5 * 60 * 1000;
  * 收尾超时运行。
  *
  * 进程中断或外部故障会让运行永久停在 queued/collecting/writing，它一直占着「活跃运行」，
- * 该频道之后每次触发都会因 busy 被拒。这里把确实超过时限的那些改成 failed 并记原因，
- * 释放频道。只按时间判断，不碰未超时的运行。
+ * 该频道之后每次触发都会因 busy 被拒。这里把确实超过时限的那些改成 failed 并记原因；
+ * 已持久化取消请求的失联运行则收尾成 cancelled，避免取消被误报为失败。
+ * 释放频道。只按原整体时限和宽限窗口判断，不碰未超时的运行。
  *
  * 返回被收尾的运行 id 列表。
  */
@@ -537,8 +600,25 @@ export function settleStaleRuns(db, { now_ = Date.now(), timeoutMs = RUN_OVERALL
     if (!Number.isFinite(since) || since > cutoff) continue;
     const minutes = Math.round((now_ - since) / 60000);
     try {
-      transitionRun(db, row.id, "failed", `stale-${row.state}-timeout-${minutes}min`);
-      settled.push(row.id);
+      const changed = runWriteTransaction(db, () => {
+        // Another service may still own a healthy worker. Recheck its original
+        // timeout + grace boundary under the write lock, never settle on startup
+        // merely because a cancellation request exists.
+        const current = db.prepare("SELECT state,created_at,started_at,cancel_requested_at,cancel_reason FROM runs WHERE id=?").get(row.id);
+        if (!current || !["queued", "collecting", "writing"].includes(current.state)) return false;
+        const currentSince = Date.parse(current.started_at || current.created_at);
+        if (!Number.isFinite(currentSince) || currentSince > cutoff) return false;
+        if (current.cancel_requested_at) {
+          const t = now();
+          db.prepare("UPDATE agent_traces SET status='aborted',finished_at=COALESCE(finished_at,?) WHERE run_id=? AND status='running'").run(t, row.id);
+          db.prepare("UPDATE agent_steps SET status='aborted',finished_at=COALESCE(finished_at,?) WHERE run_id=? AND status='running'").run(t, row.id);
+          transitionRun(db, row.id, "cancelled", current.cancel_reason || "stale-cancellation-recovery");
+        } else {
+          transitionRun(db, row.id, "failed", `stale-${current.state}-timeout-${minutes}min`);
+        }
+        return true;
+      });
+      if (changed) settled.push(row.id);
     } catch {
       // 并发下状态可能已被别处推进，跳过即可，不让收尾本身失败。
     }

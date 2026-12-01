@@ -530,10 +530,12 @@ async function runCollectorAgent({ db, runId, skill, channel, recorder, childTra
       '采集入口统一为 sh：shell 参数为 {"command":"sh","args":["scripts/fetch.sh","普通数据参数"]}，必须使用 read_skill 返回的批准路径；不支持 Python、Node、Go 或其他入口。',
       "shell 工具不是任意命令文本，禁止 sh -c/-s、内联代码、装包或执行工作区下载文件；批准脚本内部可使用宿主提供的 curl 与有限文本工具，不保证其他依赖存在。",
       "网络只能经环境代理访问公网 HTTP/HTTPS；不可绕过代理访问本机/内网。",
-      "技能和运行时只读；把原始素材写入 /work 的 JSON 文件，然后用 submit_items 提交其相对路径。每项包含 title、url、content，可选 publishedAt。",
+      '技能和运行时只读；脚本只输出JSON时用shell.outputFile保存真实输出，例如 {"command":"sh","args":["scripts/query.sh","-command","note","-note-id","真实ID","-xsec-token","搜索返回token"],"outputFile":"note-1.json"}，不要用tee/printf/sh -c写文件。',
+      'submit_items默认接受title/url/content素材；小红书须先search取得真实ID/token，再对符合目标的笔记有界调用note读取正文，然后submit_items({"path":"note-1.json","format":"rednote-note"})；可连续提交多个不同文件。status、search摘要和评论不能冒充笔记正文，不用虚构新闻填空。',
       "无新素材也必须提交空数组。遇到失败如实报告，不编造、不从记忆补内容，不把命令失败当作空成功。",
       renderPromptTemplate(getAgentPrompt(db,"collector").prompt,{skill:cap.name,channel:channel.name}),
-      "若旧提示词提及 fetch_source/connectorId，一律无效；只使用当前的 read_skill、shell、submit_items。",
+      "工作目录/work内允许读写：使用read_file/write_file（相对路径）保存计划和中间文件，不要因Shell命令限制认定目录只读。技能/运行时仍只读。新闻正文提交必须来自成功脚本或stdout捕获，不能用write_file编造原文。",
+      "若旧提示词提及 fetch_source/connectorId，一律无效；只使用当前的 read_skill、shell、submit_items、read_file、write_file。",
       `当前唯一技能：${cap.name}：${cap.description}；批准脚本：${cap.scripts.join('、')}。`,
     ].join("\n"),messages:[],tools:scope.tools},sessionId:`${runId}:collector:${cap.id}`,toolExecution:"sequential"});
     const traceReader=attachTrace(agent,{recorder,traceId:childTraceId,signal,modelGate});
@@ -798,24 +800,45 @@ export function repairJson(text) {
 }
 
 export async function runWriterFallback({ db, channel, items, signal }) {
+  signal?.throwIfAborted();
   // 兜底路径同样使用管理员配置的写作提示词，避免两条路径行为不一致。
   const configured = db ? getAgentPrompt(db, "writer").prompt : "";
   const base = configured
     ? renderPromptTemplate(configured, { channel: channel.name, prompt: channel.prompt, tone: channel.tone ? `口吻要求：${channel.tone}` : "" })
     : "";
+  // 单次聊天没有 read_skill 工具：只内联启用的 writer 技能索引与主正文，
+  // 两者共享 40k 字符预算，不读取或注入附件。
+  const skills = db ? skillIndexFor(db, "writer") : [];
+  const skillContext = skills.length ? [
+    "启用的 Writer 技能（索引及主正文已内联；本调用无技能读取工具，也不提供附件）：",
+    ...skills.map(skill => `- ${skill.name}：${skill.description}`),
+    ...skills.map(skill => `\n### ${skill.name}\n${db.prepare("SELECT body FROM skills WHERE name=? AND enabled=1").get(skill.name)?.body || ""}`),
+  ].join("\n").slice(0, 40000) : "";
   const content = await chatOnce([
     { role: "system", content: [
       base || "你是日报 Writer。",
+      skillContext,
       "只输出 JSON，形如：",
       WRITER_JSON_SHAPE,
       "title 要具体反映本期内容，不要用频道名充当，不要只堆「日报/速递/每日」；summary 用一到两句概述本期主线。",
       "body 是给人读的成稿：自己组织主题与段落，合并同源信息，可以舍弃不值得写的素材；",
       "不要按连接器罗列，不要逐条摘要。提到具体事实时把素材的 url 原样挂成 link 片段，不要编造链接。",
-      "sections 仍必须按来源连接器分组并覆盖全部素材，供管理员核对。",
-    ].join("\n") },
+      "只需要 title、summary、body 三个字段；全量条目由发布方按真实素材整理，不要重复输出 sections 或条目清单。",
+    ].filter(Boolean).join("\n") },
     { role: "user", content: JSON.stringify({ channel: { name: channel.name, prompt: channel.prompt, tone: channel.tone }, items: items.map(item => ({ id: item.id, title: item.title, content: item.content, url: item.url, connectorId: item.connector_id })) }) },
   ], { signal });
-  return content;
+  signal?.throwIfAborted();
+  const parsed = parseWriterJson(content);
+  if (!parsed) throw new Error("writer returned invalid JSON");
+  const body = normalizeBody(parsed.body, items);
+  if (!body) throw new Error("writer returned no usable body");
+  const rawTitle = String(parsed.title || "").trim();
+  const title = isGenericTitle(rawTitle, channel.name) ? channel.name : rawTitle || channel.name;
+  const summary = String(parsed.summary || "").trim() || null;
+  const connectors = db ? db.prepare("SELECT id,name FROM connectors").all() : [];
+  const sections = buildSectionsFromItems({ items, connectors, parsed: null });
+  const memorySummary = String(parsed.memorySummary || "").trim() || null;
+  return JSON.stringify({ title, summary, body, sections, memorySummary });
 }
 
 async function chatOnce(messages, { signal } = {}) {

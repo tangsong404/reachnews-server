@@ -104,7 +104,7 @@ test("resume reuses retained items without collecting again", async () => {
   transitionRun(db, runId, "collecting");
   const itemId = addItem(db, { runId, connectorId: "rss", title: "kept", url: "https://e.test", content: "evidence", root });
   transitionRun(db, runId, "failed", "writing crashed");
-  const provider = await fakeProvider({ title: "Resumed", sections: [{ title: "重点", items: [{ title: "kept", summary: "s", itemIds: [itemId] }] }], memorySummary: "m" });
+  const provider = await fakeProvider({ title: "Resumed", summary: "Retained evidence", body: { paragraphs: [{ segments: [{ type: "text", text: "Retained evidence " }, { type: "link", text: "kept", url: "https://e.test" }] }] }, memorySummary: "m" });
   process.env.LLM_BASE_URL = provider.url; process.env.LLM_API_KEY = "test"; process.env.LLM_MODEL = "test-model";
   try {
     const engine = makeRunEngine(db);
