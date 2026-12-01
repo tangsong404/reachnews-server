@@ -12,7 +12,8 @@
 - 运行记录/详情已有正式「终止运行」，采集工作目录允许read_file/write_file，stdout捕获与rednote-note正文入库闭环已补齐；取消跨服务持久化，取消后不得发布，自动失败最多3次重试。详见[终止与素材闭环修复发布](<docs/run-cancellation-and-collector-files.md>)。
 - 日报已新增connectors:[{id,name,iconUrl,deleted}]，按本期引用素材归属；连接器软删保留历史图标、撤销执行授权。同名归档不可覆盖导入。全量445/445、固定release专项15/15通过，见[日报连接器API与发布](<docs/api-changes-brief-connectors.md>)。
 - Writer复用固定release专项19/19通过。同一运行dispatch_writer默认复用成功稿/正在执行的Promise，只有rewrite=true+revisionReason才重写；返回完整正文及readyToPublish，见[Writer重复执行修复](<docs/writer-reuse-fix.md>)。
-- rednote-research完整19附件hash6436e965…与原query.sh/XHS_COOKIE范围保持；用户14:34手动运行已真实发布1篇日报（11素材），曾重复启动两Writer，原因及修复已核对。此前隔离1正文写作也通过；不自动重跑用户日报或再次请求Cookie状态。
+- 用户17:33上传统一输出skills.zip已17:43替换生产：github13附件hashd3fccf82…、rednote24附件hash6ff4ef9b…，原ID/图标/query.sh与GITHUB_TOKEN/XHS_COOKIE范围保持，仅授权补回小红书受控代理；新public-news11附件hashbf829e3f…停用未审批。collect统一ok/items，不再按连接器加平台专用适配，见[包替换记录](<docs/skills-bundle-replacement-2026-12-01.md>)。
+- 用户14:34手动运行已真实发布1篇日报（11素材），后16:59 GitHub任务因旧输出schema转换被挡已由用户取消。新包只做无凭据离线test/build，不自动采集/启用频道、不重复Cookie状态检查。
 - 登录查找与后台重置密码曾分别命中已删除旧同名账号，两条路径已修复；**用户已确认登录问题解决**，不再是待确认事项，没有代用户改密码。
 - 历史reach-news-login-hotfix工作树已按用户要求不备份删除，已合并分支fix/live-account-login仍保留；客户端reachnews-brief未动。
 - 凭据权威来源是root0600的 `/etc/reach-news/env` 和数据库密文；完整交接列有变量名、网关配置、SSH入口、权限和安全使用办法。**不把真实Key／密码／Token放入Git文档，不随意轮换加密主密钥。**
