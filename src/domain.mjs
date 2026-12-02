@@ -265,17 +265,63 @@ export function hasAdminAccount(db) {
   return db.prepare("SELECT count(*) AS c FROM users WHERE password_hash IS NOT NULL").get().c > 0;
 }
 /**
- * 软删除频道：只标记 deleted_at，运行/日报/素材全部保留以维持审计链。
- * 存在未结束运行的频道不允许删除。
+ * 转移频道归属，只改 owner 和更新时间；不改变公开、启用、采集选择或历史。
+ * 顶层先取写锁，嵌套时沿用调用方事务，防止校验与写入之间归属/配额变化。
+ * actorId 省略时是受信任后台原语；传入时必须仍是未删除的管理员。
  */
-export function softDeleteChannel(db, channelId) {
-  const row = db.prepare("SELECT id, deleted_at FROM channels WHERE id=?").get(channelId);
-  if (!row) throw new Error("频道不存在");
-  if (row.deleted_at) throw new Error("频道已删除");
-  const active = db.prepare("SELECT count(*) c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(channelId).c;
-  if (active > 0) throw new Error(`该频道有 ${active} 个运行未结束，请等待完成或先取消`);
-  db.prepare("UPDATE channels SET deleted_at=?, enabled=0, updated_at=? WHERE id=?").run(now(), now(), channelId);
-  return { channelId };
+export function transferChannelOwnership(db, channelId, targetUserId, { actorId } = {}) {
+  return runWriteTransaction(db, () => {
+    if (actorId !== undefined) {
+      const actor = db.prepare("SELECT tier, deleted_at FROM users WHERE id=?").get(actorId);
+      if (!actor || actor.deleted_at || actor.tier !== "admin") {
+        throw Object.assign(new Error("需要管理员权限"), { code: "admin_required", status: 403 });
+      }
+    }
+    const channel = db.prepare("SELECT user_id, deleted_at FROM channels WHERE id=?").get(channelId);
+    if (!channel || channel.deleted_at) {
+      throw Object.assign(new Error(channel ? "频道已删除" : "频道不存在"), { code: "channel_not_found", status: 404 });
+    }
+    const active = db.prepare("SELECT count(*) c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(channelId).c;
+    if (active > 0) {
+      throw Object.assign(new Error(`该频道有 ${active} 个运行未结束，请等待完成或先取消`), { code: "channel_has_active_runs", status: 409 });
+    }
+    const target = db.prepare("SELECT tier, deleted_at FROM users WHERE id=?").get(targetUserId);
+    if (!target || target.deleted_at) {
+      throw Object.assign(new Error("目标用户不存在或已删除"), { code: "target_user_not_found", status: 404 });
+    }
+    const changed = channel.user_id !== targetUserId;
+    if (changed) {
+      const limit = channelLimit(target.tier);
+      if (limit !== null && ownedChannelCount(db, targetUserId) >= limit) {
+        throw Object.assign(new Error(`目标用户最多拥有 ${limit} 个频道，当前配额已用尽`), { code: "channel_quota_exceeded", status: 409 });
+      }
+      db.prepare("UPDATE channels SET user_id=?, updated_at=? WHERE id=?").run(targetUserId, now(), channelId);
+    }
+    // 新 owner 不应订阅自己；不创建旧 owner 的订阅，已有的则原样保留。
+    db.prepare("DELETE FROM channel_subscriptions WHERE channel_id=? AND user_id=?").run(channelId, targetUserId);
+    return { changed, previousOwnerId: channel.user_id, ownerId: targetUserId };
+  });
+}
+
+/**
+ * 软删除频道：只标记 deleted_at，运行/日报/素材全部保留以维持审计链。
+ * 存在未结束运行的频道不允许删除。ownerId 省略时保留后台原语语义；
+ * 用户调用必须传 ownerId，在同一写锁下核对最新归属，不能凭旧读结果删除。
+ */
+export function softDeleteChannel(db, channelId, { ownerId } = {}) {
+  return runWriteTransaction(db, () => {
+    const row = db.prepare("SELECT id, user_id, deleted_at FROM channels WHERE id=?").get(channelId);
+    if (!row) throw Object.assign(new Error("频道不存在"), { code: "channel_not_found", status: 404 });
+    if (row.deleted_at) throw Object.assign(new Error("频道已删除"), { code: "channel_not_found", status: 404 });
+    if (ownerId !== undefined && row.user_id !== ownerId) {
+      throw Object.assign(new Error("订阅频道只读，不能删除"), { code: "subscriber_read_only", status: 403 });
+    }
+    const active = db.prepare("SELECT count(*) c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(channelId).c;
+    if (active > 0) throw new Error(`该频道有 ${active} 个运行未结束，请等待完成或先取消`);
+    const stamp = now();
+    db.prepare("UPDATE channels SET deleted_at=?, enabled=0, updated_at=? WHERE id=?").run(stamp, stamp, channelId);
+    return { channelId };
+  });
 }
 
 /**

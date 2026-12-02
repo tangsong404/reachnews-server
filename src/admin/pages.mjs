@@ -145,7 +145,7 @@ export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} 
       (SELECT count(*) FROM channel_subscriptions s WHERE s.channel_id=c.id) AS subscriber_count
     FROM channels c WHERE c.deleted_at IS NULL ${publishedFilter ? "AND c.published=?" : ""} ORDER BY c.created_at DESC`,
     ...(publishedFilter ? [publishedFilter === "published" ? 1 : 0] : []));
-  const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
+  const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL AND deleted_at IS NULL ORDER BY created_at");
   // 只列出「可用」连接器（未移除且已启用）：下拉里出现一个选了就会被拒的选项，
   // 等于把服务端校验错误变成用户看不见的陷阱。
   const connectors = listCollectorSkills(ctx.db).map(s=>({...s,kind:"Skill"}));
@@ -257,7 +257,7 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
           <select class="inp" id="${esc(id)}-user" name="userId">
             ${users.map(u => `<option value="${esc(u.id)}"${(draft ? draft.userId === u.id : (!isNew && channel.user_id === u.id)) ? " selected" : ""}>${esc(u.name)}</option>`).join("")}
           </select>
-          <span class="hint">频道归属于该用户；公开后其他用户可订阅，但只有归属者能编辑。</span>
+          <span class="hint">保存后归属将实际转移，原归属者立即失去编辑和删除权限；不会自动订阅原归属者。公开频道可另行订阅，订阅者只能取消订阅，不能删除频道本身。</span>
         </div>
         <div class="field"><label for="${esc(id)}-prompt">提示词</label><textarea class="inp" id="${esc(id)}-prompt" name="prompt" required placeholder="希望追踪什么信息？">${esc(valueOf("prompt", isNew ? "" : channel.prompt))}</textarea></div>
         <div class="field"><label for="${esc(id)}-tone">口吻（可选）</label><input class="inp" id="${esc(id)}-tone" name="tone" value="${esc(valueOf("tone", isNew ? "" : channel.tone))}" placeholder="冷静、具体"></div>
@@ -453,7 +453,7 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
   const schedule = JSON.parse(channel.schedule_json || "{}");
   const dayNames = [["mon", "周一"], ["tue", "周二"], ["wed", "周三"], ["thu", "周四"], ["fri", "周五"], ["sat", "周六"], ["sun", "周日"]];
   const busy = runs.some(r => ["queued", "collecting", "writing"].includes(r.state));
-  const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL ORDER BY created_at");
+  const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL AND deleted_at IS NULL ORDER BY created_at");
   // 与列表页同一口径：已停用的连接器不能出现在编辑器里，否则选择一个已停用的来源会保存失败。
   const selectable = allConnectors.filter(row => row.available);
   const knownConnectorNames = Object.fromEntries(allConnectors.map(row => [row.id, row.name]));

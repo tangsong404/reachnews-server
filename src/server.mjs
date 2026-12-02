@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
-import { requestRunCancellation, updateChannelCollection, createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser, updateNickname, changePassword, clearAvatar, findAccountByIdentifier, hashPassword, PASSWORD_MIN_LENGTH } from "./domain.mjs";
+import { transferChannelOwnership, requestRunCancellation, updateChannelCollection, createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser, updateNickname, changePassword, clearAvatar, findAccountByIdentifier, hashPassword, PASSWORD_MIN_LENGTH } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { environmentPage } from "./admin/environment-page.mjs";
@@ -586,10 +586,10 @@ async function adminPost(req, res, path, query) {
 
   const channelEdit = path.match(/^\/admin\/channels\/([^/]+)\/edit$/);
   if (channelEdit) {
-    const row = db.prepare("SELECT * FROM channels WHERE id=?").get(channelEdit[1]);
+    const row = db.prepare("SELECT * FROM channels WHERE id=? AND deleted_at IS NULL").get(channelEdit[1]);
     if (!row) return backWith(res, "/admin/channels", "error", "频道不存在");
     const editModal = `modal-ch-${row.id}`;
-    const editDraft = { name: input.name || "", prompt: input.prompt || "", tone: input.tone || "", collectorSkillIds: readCollectorIds(input) };
+    const editDraft = { name: input.name || "", prompt: input.prompt || "", tone: input.tone || "", userId: input.userId ?? row.user_id, collectorSkillIds: readCollectorIds(input) };
     if (db.prepare("SELECT count(*) c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(row.id).c) {
       return backWithDraft(res, `/admin/channels/${row.id}`, "error", "运行进行中，频道暂不可编辑", user.id, editModal, editDraft);
     }
@@ -602,11 +602,19 @@ async function adminPost(req, res, path, query) {
     const kind = ["channel", "follow"].includes(input.kind) ? input.kind : row.kind;
     // published 未出现在表单里（如旧页面）时保持原值，避免编辑器把它悄悄关掉。
     const published = input.published === undefined ? row.published : (input.published === "1" ? 1 : 0);
-    db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, kind=?, published=?, schedule_json=?, collector_skill_ids_json=?, collection_paused_reason=?, updated_at=? WHERE id=?")
-      .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, published, JSON.stringify(schedule), JSON.stringify(ids), ids.length?null:"collector_skill_required", now(), row.id);
-    audit(user.id, "channel.update", "channel", row.id);
-    const droppedNote="";
-    return backWith(res, `/admin/channels/${row.id}`, "ok", `配置已保存${droppedNote}`);
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      const currentOwner = db.prepare("SELECT user_id FROM channels WHERE id=? AND deleted_at IS NULL").get(row.id)?.user_id;
+      const ownership = transferChannelOwnership(db, row.id, input.userId === undefined ? currentOwner : input.userId, { actorId: user.id });
+      db.prepare("UPDATE channels SET name=?, tone=?, prompt=?, enabled=?, kind=?, published=?, schedule_json=?, collector_skill_ids_json=?, collection_paused_reason=?, updated_at=? WHERE id=? AND deleted_at IS NULL")
+        .run(input.name || row.name, input.tone || "", input.prompt || row.prompt, input.enabled === "0" ? 0 : 1, kind, published, JSON.stringify(schedule), JSON.stringify(ids), ids.length?null:"collector_skill_required", now(), row.id);
+      audit(user.id, "channel.update", "channel", row.id, { previousOwnerId: ownership.previousOwnerId, ownerId: ownership.ownerId, ownershipChanged: ownership.changed });
+      db.exec("COMMIT");
+      return backWith(res, `/admin/channels/${row.id}`, "ok", ownership.changed ? "配置与归属用户已保存；原归属者不再拥有编辑或删除权限" : "配置已保存");
+    } catch (e) {
+      try { db.exec("ROLLBACK"); } catch {}
+      return backWithDraft(res, `/admin/channels/${row.id}`, "error", e.code ? e.message : "保存失败，请刷新核对频道状态", user.id, editModal, editDraft);
+    }
   }
 
   const channelRun = path.match(/^\/admin\/channels\/([^/]+)\/run$/);
@@ -1553,11 +1561,11 @@ async function route(req, res) {
         const active = db.prepare("SELECT count(*) c FROM runs WHERE channel_id=? AND state IN ('queued','collecting','writing')").get(row.id).c;
         if (active) return error(res, 409, "busy", `Channel has ${active} active run(s); wait or cancel first`);
         try {
-          softDeleteChannel(db, row.id);
+          softDeleteChannel(db, row.id, { ownerId: user.id });
           audit(user.id, "channel.delete", "channel", row.id, { via: "mobile" });
           return json(res, 200, { id: row.id, deleted: true });
         } catch (e) {
-          return error(res, 409, "busy", e.message);
+          return error(res, e.status || 409, e.code || "busy", e.message);
         }
       }
 
@@ -1575,7 +1583,7 @@ async function route(req, res) {
     const issue=collectorProblem(ids,input.enabled??Boolean(row.enabled));
     if(issue)return error(res,400,issue.code,issue.message);
     if(input.collectorSkillIds!==undefined){sets.push("collector_skill_ids_json=?","collection_paused_reason=?");args.push(JSON.stringify([...new Set(ids)]),ids.length?null:'collector_skill_required');}
-  } if (sets.length) { sets.push("updated_at=?"); args.push(now(), cm[1]); db.prepare(`UPDATE channels SET ${sets.join(",")} WHERE id=?`).run(...args); audit(user.id, "channel.update", "channel", cm[1], input); } return json(res, 200, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(cm[1]), user.id)); }
+  } if (sets.length) { sets.push("updated_at=?"); args.push(now(), cm[1], user.id); const changed=db.prepare(`UPDATE channels SET ${sets.join(",")} WHERE id=? AND user_id=? AND deleted_at IS NULL`).run(...args); if(!changed.changes)return error(res,403,'subscriber_read_only','频道归属已变化，当前账号不能修改；请刷新'); audit(user.id, "channel.update", "channel", cm[1], input); } return json(res, 200, channel(db.prepare("SELECT * FROM channels WHERE id=?").get(cm[1]), user.id)); }
       // 订阅者与创建者读同一份日报：可见性按频道关系判断，不按 user_id。
       const briefs = path.match(/^\/api\/v1\/channels\/([^/]+)\/briefs$/);
       if (method === "GET" && briefs) {
