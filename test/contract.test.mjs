@@ -255,19 +255,21 @@ test("item endpoint returns raw evidence not stored in list payload", async () =
   assert.equal(body.content, "raw-1");
 });
 
-test("ask round-trip and history pagination", async () => {
-  const post = await fetch(`${base}/api/v1/briefs/${briefId}/ask`, { method: "POST", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify({ message: "why?" }) });
-  assert.equal(post.status, 201);
-  const answered = await post.json();
-  assert.equal(answered.message, "why?");
-  assert.ok(typeof answered.answer === "string");
+test("ask durably accepts private messages and paginates history without a fake answer", async () => {
+  const post = await fetch(`${base}/api/v1/briefs/${briefId}/ask`, { method: "POST", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify({ message: "why?", requestId: "contract-ask-1" }) });
+  assert.equal(post.status, 202);
+  const accepted = await post.json();
+  assert.equal(accepted.message.text, "why?");
+  assert.ok(accepted.conversation.id);
+  assert.ok(accepted.execution.id);
+  assert.equal(accepted.answer, undefined);
   const history = await get(`/api/v1/briefs/${briefId}/ask`);
   assert.equal(history.status, 200);
-  assert.ok(history.body.items.length >= 2);
-  assert.ok("nextCursor" in history.body);
+  assert.ok(history.body.messages.some(m => m.text === "why?" && m.role === "user"));
+  assert.ok("nextMessageSeq" in history.body);
   const bad = await fetch(`${base}/api/v1/briefs/${briefId}/ask`, { method: "POST", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify({}) });
   assert.equal(bad.status, 400);
-  assert.equal((await bad.json()).error.code, "invalid_input");
+  assert.equal((await bad.json()).error.code, "invalid_message");
 });
 
 test("run creation, status polling and run history", async () => {
@@ -665,20 +667,20 @@ test("A36 negative cursor never returns data nor a negative nextCursor", async (
   }
 });
 
-test("A37 ask returns citedItemIds pointing at this brief's items", async () => {
+test("A37 ask accepts an asynchronous source question without claiming unperformed citations", async () => {
   const list = await get("/api/v1/briefs?limit=100");
   const withItems = list.body.items.find(b => (b.sections || []).some(s => (s.items || []).some(i => (i.itemIds || []).length)));
   if (!withItems) return; // 无带引用素材的日报时跳过
   const res = await fetch(base + `/api/v1/briefs/${withItems.id}/ask`, {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },
-    body: JSON.stringify({ message: "引用出处是什么？" }),
+    body: JSON.stringify({ message: "引用出处是什么？", requestId: "contract-source-question-1" }),
   });
-  assert.equal(res.status, 201);
+  assert.equal(res.status, 202);
   const body = await res.json();
-  assert.equal(typeof body.answer, "string");
-  assert.ok(Array.isArray(body.citedItemIds), "应返回 citedItemIds");
-  const expected = [...new Set((withItems.sections || []).flatMap(s => (s.items || []).flatMap(i => i.itemIds || [])))];
-  assert.deepEqual(body.citedItemIds, expected, "citedItemIds 应等于本期素材集合");
+  assert.equal(body.answer, undefined);
+  assert.equal(body.citedItemIds, undefined, "尚未生成回答时不得伪称引用了全部素材");
+  assert.ok(body.conversation.id);
+  assert.ok(body.execution.id);
 });
 
 test("A38 connectors enumerable without secrets; invalid connector rejected", async () => {

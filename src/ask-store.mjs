@@ -1,0 +1,310 @@
+import { randomUUID } from 'node:crypto';
+import { liveBrief } from './domain.mjs';
+
+const stamp = () => new Date().toISOString();
+const key = prefix => `${prefix}_${randomUUID()}`;
+const terminal = new Set(['completed', 'failed', 'cancelled']);
+let savepointId = 0;
+
+// Public store operations are synchronous: never hold a transaction across model/tool work.
+// Nested callers (notably proposal decisions) retain their outer transaction and lock.
+function atomic(db, fn) {
+  const nested = db.isTransaction;
+  const savepoint = `ask_store_${++savepointId}`;
+  db.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec(nested ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
+    return result;
+  } catch (error) {
+    if (nested) {
+      db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+      db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+    } else db.exec('ROLLBACK');
+    throw error;
+  }
+}
+function fail(status, code, message = code) { return Object.assign(new Error(message), { status, code }); }
+function json(value, fallback = null) { try { return JSON.parse(value); } catch { return fallback; } }
+function camel(row) {
+  if (!row) return null;
+  return Object.fromEntries(Object.entries(row).map(([name, value]) => [name.replace(/_([a-z])/g, (_, c) => c.toUpperCase()), value]));
+}
+function executionDto(row) {
+  if (!row) return null;
+  const { worker_token, ...safe } = row;
+  return camel(safe);
+}
+function eventDto(row) {
+  if (!row) return null;
+  const { payload_json, ...rest } = row;
+  return { ...camel(rest), payload: json(payload_json, {}) };
+}
+function visibleUserBrief(db, userId, briefId) {
+  const user = db.prepare('SELECT * FROM users WHERE id=? AND deleted_at IS NULL').get(userId);
+  const brief = user && liveBrief(db, briefId, userId);
+  if (!brief) throw fail(404, 'not_found');
+  return { user, brief };
+}
+function ownedAccess(db, conversationId) {
+  const conversation = db.prepare('SELECT * FROM ask_conversations WHERE id=?').get(conversationId);
+  if (!conversation) throw fail(404, 'not_found');
+  return assertAskAccess(db, conversation.user_id, conversationId);
+}
+function executionRow(db, id) { return db.prepare('SELECT * FROM ask_executions WHERE id=?').get(id); }
+function checkExecutionScope(db, conversationId, executionId) {
+  if (executionId != null && !db.prepare('SELECT 1 FROM ask_executions WHERE id=? AND conversation_id=?').get(executionId, conversationId)) throw fail(404, 'not_found');
+}
+
+export function ensureAskSchema(db) {
+  return atomic(db, () => db.exec(`
+CREATE TABLE IF NOT EXISTS ask_conversations (
+ id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), brief_id TEXT NOT NULL REFERENCES briefs(id),
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(user_id,brief_id));
+CREATE TABLE IF NOT EXISTS ask_messages (
+ id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), execution_id TEXT,
+ seq INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL,
+ UNIQUE(conversation_id,seq));
+CREATE TABLE IF NOT EXISTS ask_executions (
+ id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), message_id TEXT NOT NULL REFERENCES ask_messages(id),
+ request_id TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled')),
+ cancel_requested_at TEXT, worker_token TEXT, lease_until TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+ UNIQUE(conversation_id,request_id));
+CREATE TABLE IF NOT EXISTS ask_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), execution_id TEXT,
+ type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ask_activities (
+ id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), execution_id TEXT NOT NULL REFERENCES ask_executions(id),
+ tool_name TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, args_json TEXT NOT NULL DEFAULT '{}',
+ result_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, finished_at TEXT);
+CREATE TABLE IF NOT EXISTS ask_artifacts (
+ id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), execution_id TEXT NOT NULL REFERENCES ask_executions(id),
+ path TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ask_transcripts (
+ execution_id TEXT PRIMARY KEY REFERENCES ask_executions(id), messages_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ask_proposals (
+ id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), execution_id TEXT NOT NULL REFERENCES ask_executions(id),
+ operation TEXT NOT NULL, payload_json TEXT NOT NULL, baseline_json TEXT NOT NULL, status TEXT NOT NULL,
+ result_json TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, decided_at TEXT);
+CREATE TABLE IF NOT EXISTS ask_follow_links (
+ channel_id TEXT PRIMARY KEY REFERENCES channels(id), user_id TEXT NOT NULL REFERENCES users(id),
+ brief_id TEXT NOT NULL REFERENCES briefs(id), event_key TEXT NOT NULL, UNIQUE(user_id,event_key));
+CREATE INDEX IF NOT EXISTS idx_ask_queue ON ask_executions(status,created_at);
+CREATE INDEX IF NOT EXISTS idx_ask_execution_conversation ON ask_executions(conversation_id,status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ask_one_running ON ask_executions(conversation_id) WHERE status='running';
+CREATE INDEX IF NOT EXISTS idx_ask_events_conversation ON ask_events(conversation_id,id);
+CREATE INDEX IF NOT EXISTS idx_ask_activities_conversation ON ask_activities(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_ask_artifacts_conversation ON ask_artifacts(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_ask_proposals_conversation ON ask_proposals(conversation_id);
+`));
+}
+
+export function assertAskAccess(db, userId, conversationId) {
+  const row = db.prepare('SELECT * FROM ask_conversations WHERE id=? AND user_id=?').get(conversationId, userId);
+  if (!row) throw fail(404, 'not_found');
+  const { user, brief } = visibleUserBrief(db, userId, row.brief_id);
+  return { conversation: camel(row), brief, user };
+}
+export function getAskConversation(db, userId, briefId) {
+  return atomic(db, () => {
+    visibleUserBrief(db, userId, briefId);
+    const t = stamp();
+    db.prepare('INSERT INTO ask_conversations(id,user_id,brief_id,created_at,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(user_id,brief_id) DO NOTHING').run(key('aconv'), userId, briefId, t, t);
+    return camel(db.prepare('SELECT * FROM ask_conversations WHERE user_id=? AND brief_id=?').get(userId, briefId));
+  });
+}
+function addMessage(db, conversationId, { executionId = null, role, text, status = 'completed' }) {
+  if (!['user', 'assistant', 'system'].includes(role) || typeof text !== 'string') throw fail(400, 'invalid_message');
+  checkExecutionScope(db, conversationId, executionId);
+  const seq = db.prepare('SELECT COALESCE(MAX(seq),0)+1 AS seq FROM ask_messages WHERE conversation_id=?').get(conversationId).seq;
+  const id = key('amsg'), t = stamp();
+  db.prepare('INSERT INTO ask_messages(id,conversation_id,execution_id,seq,role,text,status,created_at) VALUES(?,?,?,?,?,?,?,?)').run(id, conversationId, executionId, seq, role, text, status, t);
+  db.prepare('UPDATE ask_conversations SET updated_at=? WHERE id=?').run(t, conversationId);
+  return camel(db.prepare('SELECT * FROM ask_messages WHERE id=?').get(id));
+}
+function addEvent(db, conversationId, executionId, type, payload) {
+  checkExecutionScope(db, conversationId, executionId);
+  const result = db.prepare('INSERT INTO ask_events(conversation_id,execution_id,type,payload_json,created_at) VALUES(?,?,?,?,?)').run(conversationId, executionId, type, JSON.stringify(payload ?? {}), stamp());
+  return eventDto(db.prepare('SELECT * FROM ask_events WHERE id=?').get(result.lastInsertRowid));
+}
+/** TRUSTED INTERNAL ONLY. Never expose these append helpers as actor-authenticated routes.
+ * Model replies must use finishAskExecution, not an append-then-complete sequence. */
+export function appendAskMessage(db, conversationId, input) {
+  return atomic(db, () => { ownedAccess(db, conversationId); return addMessage(db, conversationId, input); });
+}
+/** TRUSTED INTERNAL ONLY; the caller must have authorized the current worker/action. */
+export function appendAskEvent(db, conversationId, executionId, type, payload) {
+  return atomic(db, () => { ownedAccess(db, conversationId); return addEvent(db, conversationId, executionId, type, payload); });
+}
+export function enqueueAskMessage(db, userId, briefId, { message, requestId } = {}) {
+  if (typeof message !== 'string' || !message.trim() || message.length > 20000) throw fail(400, 'invalid_message');
+  if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 128) throw fail(400, 'invalid_request_id');
+  return atomic(db, () => {
+    const conversation = getAskConversation(db, userId, briefId);
+    const old = db.prepare('SELECT * FROM ask_executions WHERE conversation_id=? AND request_id=?').get(conversation.id, requestId);
+    if (old) {
+      const oldMessage = db.prepare('SELECT * FROM ask_messages WHERE id=?').get(old.message_id);
+      if (oldMessage.text !== message) throw fail(409, 'request_id_conflict');
+      return { conversation, execution: executionDto(old), message: camel(oldMessage), reused: true };
+    }
+    const count = db.prepare("SELECT count(*) AS n FROM ask_executions e JOIN ask_conversations c ON c.id=e.conversation_id WHERE c.user_id=? AND e.status='queued'").get(userId).n;
+    if (count >= 20) throw fail(429, 'queue_full');
+    const msg = addMessage(db, conversation.id, { role: 'user', text: message });
+    const id = key('aexec'), t = stamp();
+    db.prepare("INSERT INTO ask_executions(id,conversation_id,message_id,request_id,status,created_at,updated_at) VALUES(?,?,?,?,'queued',?,?)").run(id, conversation.id, msg.id, requestId, t, t);
+    db.prepare('UPDATE ask_messages SET execution_id=? WHERE id=?').run(id, msg.id);
+    msg.executionId = id;
+    const execution = executionDto(executionRow(db, id));
+    addEvent(db, conversation.id, id, 'execution.queued', { execution, message: msg });
+    return { conversation, execution, message: msg, reused: false };
+  });
+}
+
+function cursor(value, fallback = 0) { return Number.isSafeInteger(value) && value >= 0 ? value : fallback; }
+/** `after` is the event id; messageAfter is an independent message seq cursor.
+ * Every list has a separate numeric next* cursor and hasMore flag; limit is capped at 100. */
+export function readAskConversation(db, userId, briefId, options = {}) {
+  return atomic(db, () => {
+    const conversation = getAskConversation(db, userId, briefId);
+    assertAskAccess(db, userId, conversation.id);
+    const limit = Math.max(1, Math.min(100, cursor(options.limit, 100)));
+    const page = (table, column, after, dto) => {
+      const rows = db.prepare(`SELECT rowid AS _cursor,* FROM ${table} WHERE conversation_id=? AND ${column}>? ORDER BY ${column} LIMIT ?`).all(conversation.id, cursor(after), limit + 1);
+      const more = rows.length > limit;
+      const items = rows.slice(0, limit).map(row => { const { _cursor, ...data } = row; return dto(data); });
+      const last = rows[Math.min(rows.length, limit) - 1];
+      return { items, more, next: last ? (column === 'rowid' ? last._cursor : last[column]) : cursor(after) };
+    };
+    const messages = page('ask_messages', 'seq', options.messageAfter ?? options.afterSeq, camel);
+    const events = page('ask_events', 'id', options.after, eventDto);
+    const executions = page('ask_executions', 'rowid', options.executionAfter, executionDto);
+    const activities = page('ask_activities', 'rowid', options.activityAfter, row => {
+      const { args_json, result_json, ...rest } = row;
+      return { ...camel(rest), args: json(args_json, {}), result: json(result_json, {}) };
+    });
+    const proposals = page('ask_proposals', 'rowid', options.proposalAfter, row => ({
+      id: row.id, conversationId: row.conversation_id, executionId: row.execution_id,
+      operation: row.operation, payload: json(row.payload_json, {}), status: row.status,
+      result: json(row.result_json), expiresAt: row.expires_at, createdAt: row.created_at, decidedAt: row.decided_at,
+    }));
+    const artifacts = page('ask_artifacts', 'rowid', options.artifactAfter, row => {
+      const { path, ...safe } = row; return camel(safe);
+    });
+    return {
+      conversation, messages: messages.items, events: events.items, executions: executions.items,
+      activities: activities.items, proposals: proposals.items, artifacts: artifacts.items,
+      nextEventId: events.next, nextMessageSeq: messages.next,
+      nextExecutionCursor: executions.next, nextActivityCursor: activities.next,
+      nextProposalCursor: proposals.next, nextArtifactCursor: artifacts.next,
+      hasMore: { messages: messages.more, events: events.more, executions: executions.more,
+        activities: activities.more, proposals: proposals.more, artifacts: artifacts.more },
+    };
+  });
+}
+function markTerminal(db, row, status, error = null) {
+  const t = stamp();
+  db.prepare('UPDATE ask_executions SET status=?,error=?,worker_token=NULL,lease_until=NULL,updated_at=? WHERE id=?').run(status, error, t, row.id);
+  db.prepare("UPDATE ask_activities SET status=?,finished_at=? WHERE execution_id=? AND status='running'").run(status === 'completed' ? 'completed' : status, t, row.id);
+  if(status !== 'completed') {
+    for(const proposal of db.prepare("SELECT id FROM ask_proposals WHERE execution_id=? AND status='pending'").all(row.id)) {
+      db.prepare("UPDATE ask_proposals SET status='invalidated',result_json=?,decided_at=? WHERE id=? AND status='pending'").run(JSON.stringify({code:'execution_stopped'}),t,proposal.id);
+      addEvent(db,row.conversation_id,row.id,'proposal.invalidated',{proposalId:proposal.id,status:'invalidated',code:'execution_stopped'});
+    }
+  }
+  addEvent(db, row.conversation_id, row.id, `execution.${status}`, { executionId: row.id, status, error });
+}
+function canAccessExecution(db, row) {
+  try { ownedAccess(db, row.conversation_id); return true; }
+  catch (error) { if (error.code === 'not_found') return false; throw error; }
+}
+function validLease(row) { return row.lease_until && Number.isFinite(Date.parse(row.lease_until)) && Date.parse(row.lease_until) > Date.now(); }
+function leaseDuration(value) { return Number.isFinite(value) && value > 0 ? value : 30000; }
+/** Trusted worker API. Returns a raw snake_case row; all actor-facing DTOs are camelCase.
+ * The owner userId comes ONLY from the persisted conversation, never from worker input. */
+export function claimAskExecution(db, workerToken, { leaseMs = 30000, maxActive = 2, maxGlobalActive } = {}) {
+  if (typeof workerToken !== 'string' || !workerToken) throw fail(400, 'invalid_worker_token');
+  const cap = maxGlobalActive ?? maxActive;
+  if (!Number.isSafeInteger(cap) || cap < 1) throw fail(400, 'invalid_max_active');
+  return atomic(db, () => {
+    // Expired work is interrupted, not replayed: tools may have already mutated external state.
+    for (const row of db.prepare("SELECT * FROM ask_executions WHERE status='running'").all()) {
+      if (!validLease(row)) markTerminal(db, row, row.cancel_requested_at ? 'cancelled' : 'failed', row.cancel_requested_at ? null : 'interrupted');
+      else if (!canAccessExecution(db, row)) markTerminal(db, row, 'failed', 'access_revoked');
+    }
+    // Fail revoked queued work even when the active cap is full; it must not poison FIFO.
+    const candidates = [];
+    for (const row of db.prepare("SELECT * FROM ask_executions WHERE status='queued' ORDER BY rowid").all()) {
+      if (!canAccessExecution(db, row)) markTerminal(db, row, 'failed', 'access_revoked');
+      else if (row.cancel_requested_at) markTerminal(db, row, 'cancelled');
+      else candidates.push(row);
+    }
+    if (db.prepare("SELECT count(*) AS n FROM ask_executions WHERE status='running'").get().n >= cap) return null;
+    for (const row of candidates) {
+      if (db.prepare("SELECT 1 FROM ask_executions WHERE conversation_id=? AND status='running'").get(row.conversation_id)) continue;
+      const t = stamp(), lease = new Date(Date.now() + leaseDuration(leaseMs)).toISOString();
+      db.prepare("UPDATE ask_executions SET status='running',worker_token=?,lease_until=?,updated_at=? WHERE id=? AND status='queued'").run(workerToken, lease, t, row.id);
+      addEvent(db, row.conversation_id, row.id, 'execution.running', { executionId: row.id, status: 'running' });
+      return executionRow(db, row.id);
+    }
+    return null;
+  });
+}
+export function heartbeatAskExecution(db, id, workerToken, leaseMs = 30000) {
+  return atomic(db, () => {
+    const row = executionRow(db, id);
+    if (!row || row.status !== 'running' || !workerToken || row.worker_token !== workerToken || !validLease(row)) return false;
+    if (!canAccessExecution(db, row) || row.cancel_requested_at) return false;
+    db.prepare('UPDATE ask_executions SET lease_until=?,updated_at=? WHERE id=?').run(new Date(Date.now() + leaseDuration(leaseMs)).toISOString(), stamp(), id);
+    return true;
+  });
+}
+export function requestAskCancellation(db, userId, conversationId, executionId) {
+  return atomic(db, () => {
+    assertAskAccess(db, userId, conversationId);
+    const row = db.prepare('SELECT * FROM ask_executions WHERE id=? AND conversation_id=?').get(executionId, conversationId);
+    if (!row) throw fail(404, 'not_found');
+    if (!terminal.has(row.status) && !row.cancel_requested_at) {
+      const t = stamp();
+      db.prepare('UPDATE ask_executions SET cancel_requested_at=?,updated_at=? WHERE id=?').run(t, t, row.id);
+      if (row.status === 'queued') markTerminal(db, row, 'cancelled');
+      else addEvent(db, conversationId, row.id, 'execution.cancel_requested', { executionId: row.id, cancelRequestedAt: t });
+    }
+    return executionDto(executionRow(db, executionId));
+  });
+}
+/** Atomically publishes an answer ONLY with current ownership, lease, visibility and no cancel.
+ * Returns true when this owner terminalized its execution (including a requested cancel),
+ * false for stale/expired/non-owner work. Failed/cancelled calls never store assistantText.
+ * `transcript` must already be sanitized by the trusted runtime; never return it in snapshots. */
+export function finishAskExecution(db, id, workerToken, { status = 'completed', error = null, assistantText, transcript = [] } = {}) {
+  if (!terminal.has(status)) throw fail(400, 'invalid_execution_status');
+  return atomic(db, () => {
+    const row = executionRow(db, id);
+    if (!row || row.status !== 'running' || !workerToken || row.worker_token !== workerToken) return false;
+    if (!validLease(row)) {
+      markTerminal(db, row, row.cancel_requested_at ? 'cancelled' : 'failed', row.cancel_requested_at ? null : 'interrupted');
+      return false;
+    }
+    const allowed = canAccessExecution(db, row);
+    if (row.cancel_requested_at) status = 'cancelled';
+    else if (!allowed) { status = 'failed'; error = 'access_revoked'; }
+    // Do not persist arbitrary exception/SDK strings: these routinely contain URLs or keys.
+    const safeError = status === 'failed' ? (error === 'access_revoked' ? 'access_revoked' : 'execution_failed') : null;
+    if (status === 'completed' && assistantText !== undefined) {
+      if (typeof assistantText !== 'string') throw fail(400, 'invalid_assistant_text');
+      const message = addMessage(db, row.conversation_id, { executionId: id, role: 'assistant', text: assistantText });
+      addEvent(db, row.conversation_id, id, 'message.created', { message });
+    }
+    if (allowed && status !== 'cancelled') {
+      if (!Array.isArray(transcript)) throw fail(400, 'invalid_transcript');
+      db.prepare('INSERT INTO ask_transcripts(execution_id,messages_json) VALUES(?,?) ON CONFLICT(execution_id) DO UPDATE SET messages_json=excluded.messages_json').run(id, JSON.stringify(transcript));
+    }
+    markTerminal(db, row, status, safeError);
+    return true;
+  });
+}
+export function completeAskExecution(db, id, workerToken, options = {}) {
+  // Compatibility for worker failures/no-answer completions; never publishes a message.
+  const { status = 'completed', error = null, transcript = [] } = options;
+  return finishAskExecution(db, id, workerToken, { status, error, transcript });
+}

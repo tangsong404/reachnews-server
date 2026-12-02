@@ -217,24 +217,18 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 
 ### Ask
 
-| 方法 | 路径 | 实测 |
+**开发候选（尚未部署）：** 私人持久 Ask 已替代旧的共享占位回复，完整接入契约见 [Ask 后端 API](<docs/ask-backend-api.md>)。前端需联动升级，不可沿用旧201即时answer形状。
+
+| 方法 | 路径 | 新契约 |
 |---|---|---|
-| POST | `/api/v1/briefs/:id/ask` | `201` / `400` / `404` |
-| GET | `/api/v1/briefs/:id/ask` | `200` / `404`，游标分页 |
+| POST | `/api/v1/briefs/:id/ask` | `202`，body `{message,requestId}`；返回会话、消息和后台execution，不含伪answer |
+| GET | `/api/v1/briefs/:id/ask` | `200`，当前用户×该日报私人快照；独立分页游标 |
+| GET | `/api/v1/ask/conversations/:id/events` | JSON轮询或Bearer SSE，按事件ID恢复，断线不取消 |
+| POST | `/api/v1/ask/conversations/:id/executions/:executionId/cancel` | 请求停止当前用户的执行 |
+| POST | `/api/v1/ask/conversations/:id/proposals/:proposalId/decision` | `{decision:"approve"|"reject"}`，全部业务写入需用户确认 |
+| GET | `/api/v1/ask/conversations/:id/files/:artifactId` | 当前用户且日报仍可见时下载私人文本附件 |
 
-```json
-{
-  "message": "这条哪来的",
-  "answer": "已基于「b1」的归档摘要记录问题：…当前可用摘要：mem",
-  "citedItemIds": ["itm_28be61c7-…"],
-  "deterministic": true
-}
-```
-
-- `citedItemIds` 汇总本期 sections 里所有 `itemIds` 去重，客户端据此渲染引用卡。
-- **`deterministic: true` 是诚实的标记**：当前 `answer` 是字符串拼接，**没有调用 LLM**。
-  看到这个字段为 `true`，客户端不应把它呈现为「agent 的智能回复」。
-- 历史响应字段已统一为 **camelCase**（`createdAt`），与其余端点一致。
+现有生产5812a1b/df08a01的Ask仍是旧模板占位，不应把生产旧接口当作新协议已可用。新实现不读旧共享sessions/asks，不提供连接器工具，不解密来源凭据；web_search明确未配置。
 
 ### 运行
 

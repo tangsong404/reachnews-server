@@ -7,6 +7,8 @@ import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage } from "./admin/layout.mjs";
 import { environmentPage } from "./admin/environment-page.mjs";
 import { briefConnectors } from "./brief-connectors.mjs";
+import { makeAskRuntime } from "./ask-runtime.mjs";
+import { makeAskHttp } from "./ask-http.mjs";
 import { saveEnvironmentVariable, deleteEnvironmentVariable, setEnvironmentGrants } from "./environment-variables.mjs";
 import { retireBuiltinCollectors, pauseUnavailableCollectorChannels, validateCollectorSkillIds, listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, approveCollectorSkill, revokeCollectorSkill, saveCollectorCredential, clearCollectorCredential, collectorCredentialDisplay, replaceSkillFiles } from "./collector-skills.mjs";
 import { capabilities, canUseAsk, channelLimit, quotaError, tierOptions, isTier, plan, DEFAULT_TIER } from "./plans.mjs";
@@ -65,6 +67,9 @@ function validTimeZone(name) {
   try { new Intl.DateTimeFormat("en-US", { timeZone: name }); return name.trim(); } catch { return null; }
 }
 const runEngine = makeRunEngine(db, { maxTotal: setting("maxTotal", 8), maxCollectors: setting("maxCollectors", 4) });
+const askRuntime = makeAskRuntime(db);
+const askHttp = makeAskHttp(db, askRuntime);
+askRuntime.start();
 
 const json = (res, status, body, headers = {}) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8", ...headers }); res.end(JSON.stringify(body)); };
 const error = (res, status, code, message) => json(res, status, { error: { code, message } });
@@ -1606,28 +1611,8 @@ async function route(req, res) {
       const runStatus = path.match(/^\/api\/v1\/runs\/([^/]+)$/); if (method === "GET" && runStatus) { const row = liveRun(db, runStatus[1], user.id); return row ? json(res, 200, runDto(row)) : error(res, 404, "not_found", "Run not found"); }
       const item = path.match(/^\/api\/v1\/briefs\/([^/]+)\/items\/([^/]+)$/); if (method === "GET" && item) { const row = db.prepare(`SELECT i.* FROM items i JOIN briefs b ON b.run_id=i.run_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND i.id=? AND ${VISIBLE_CHANNELS_SQL}`).get(item[1], item[2], user.id, user.id); if (!row) return error(res, 404, "not_found", "Item not found"); return json(res, 200, { id: row.id, title: row.title, url: row.url, publishedAt: row.published_at, metadata: parseJson(row.metadata_json, {}), content: await readFile(row.content_path, "utf8") }); }
       const briefMatch = path.match(/^\/api\/v1\/briefs\/([^/]+)$/); if (method === "GET" && briefMatch) { const row = liveBrief(db, briefMatch[1], user.id); return row ? json(res, 200, brief(row)) : error(res, 404, "not_found", "Brief not found"); }
-      const asks = path.match(/^\/api\/v1\/briefs\/([^/]+)\/ask$/);
-      if (asks && (method === "GET" || method === "POST")) {
-        // Ask 权限由档位决定（当前三档都允许；判定仍走单一事实来源，便于将来收紧）。
-        if (method === "POST" && !canUseAsk(user.tier)) {
-          return error(res, 403, "tier_required", `${plan(user.tier).label} 档位不能使用 Ask，请升级后再试`);
-        }
-        const owner = db.prepare(`SELECT s.id, b.sections_json FROM sessions s JOIN briefs b ON b.id=s.brief_id JOIN channels c ON c.id=b.channel_id WHERE b.id=? AND ${VISIBLE_CHANNELS_SQL}`).get(asks[1], user.id, user.id);
-        if (!owner) return error(res, 404, "not_found", "Brief not found");
-        if (method === "POST") {
-          const input = await body(req);
-          if (!input.message) return error(res, 400, "invalid_input", "message is required");
-          db.prepare("INSERT INTO asks(id,session_id,role,message,created_at) VALUES(?,?,'user',?,?)").run(crypto.randomUUID(), owner.id, input.message, now());
-          const context = db.prepare("SELECT b.title,b.memory_summary FROM briefs b JOIN sessions s ON s.brief_id=b.id WHERE s.id=?").get(owner.id);
-          const answer = `已基于「${context?.title || "本期 Brief"}」的归档摘要记录问题：${input.message}。当前可用摘要：${context?.memory_summary || "暂无摘要"}`;
-          db.prepare("INSERT INTO asks(id,session_id,role,message,created_at) VALUES(?,?,'assistant',?,?)").run(crypto.randomUUID(), owner.id, answer, now());
-          // 引用素材：本期 sections 里所有 itemIds 汇总去重，客户端据此渲染引用卡。
-          const citedItemIds = [...new Set(parseJson(owner.sections_json, []).flatMap(section => (section.items || []).flatMap(item => item.itemIds || [])))];
-          return json(res, 201, { message: input.message, answer, citedItemIds, deterministic: true });
-        }
-        return json(res, 200, pageFrom(req, listRows("SELECT id,role,message,created_at FROM asks WHERE session_id=? ORDER BY created_at, id", [owner.id])
-          .map(row => ({ id: row.id, role: row.role, message: row.message, createdAt: row.created_at }))));
-      }
+      // Ask resolves a private user×brief conversation; legacy shared history is never returned.
+      if ((path.includes('/ask') || path.startsWith('/api/v1/ask/')) && await askHttp(req,res,u,user)) return;
       if (method === "POST" && path === "/api/v1/follows") {
         const input = await body(req);
 

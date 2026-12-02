@@ -1,6 +1,6 @@
 # 新会话从这里开始
 
-最后核实：2026-12-02（Asia/Shanghai）。
+最后核实：2026-12-03（Asia/Shanghai）。
 
 请先阅读 **[完整交接与避坑清单](<docs/session-handoff-2026-11-30.md>)** 与 **[12月1日集中环境变量发布增量](<docs/environment-variables-deployment.md>)**，以及 **[仅Shell入口发布增量](<docs/shell-entrypoint-deployment.md>)**，再核对当前状态；旧交接中的版本、登录待确认与环境变量取消状态以本页及增量为准，不要直接重启或重部署。
 
@@ -11,6 +11,7 @@
 - heybox-research于12月2日14:10按用户新ZIP替换，14附件（含原MIT LICENSE），hash4ef0bc69…，ProxyFromEnvironment已修；原query.sh/HEYBOX_COOKIE范围不变，离线代理/TLS测试和编译通过，未触发真实采集。见[小黑盒包替换记录](<docs/heybox-package-replacement-2026-12-02.md>)。
 - public-news于12月2日16:28按用户确认原ID更名替换为dev-news，12附件/hash02c99f87…，原图标/绑定/启用状态与query.sh无凭据授权保持，新增Linux.do RSS，离线test/build通过、未启动采集，见[dev-news替换记录](<docs/dev-news-package-replacement-2026-12-02.md>)。
 - x-research于12月2日16:54按新ZIP更新，9附件（含MIT LICENSE）/hashecf056d9…，原ID/图标/绑定及query.sh/X_COOKIE范围不变，完整Cookie解析和环境代理等8项离线测试、编译通过，未执行真实X请求，见[X包替换记录](<docs/x-package-replacement-2026-12-02.md>)。
+- Ask私人后台Agent已在工作区开发完成但**尚未部署**，全量519/519通过：每user×brief独立会话、持久队列/事件/SSE恢复、取消、私人文件与需用户确认的channel/follow操作。用户最新明确Ask不携带任何连接器工具、不解密来源凭据；search明确未配置。旧共享sessions/asks不迁给个人，不再作为新接口fallback。新POST为202异步且需requestId，前端必须按[Ask后端API](<docs/ask-backend-api.md>)联动，UI参考[设计稿v1.1](<docs/ask-ui-design.md>)；部署需另明确授权。
 - 连接器是产品名，Skill是实现；会员只有admin/free/pro。
 - 用户12月1日重新选择并授权部署集中「环境变量」页，现已上线；按当前获批包版本显式授权，原连接器专用凭据兼容保留。后台统一限制admin档位，不让free/pro获得或使用后台会话；手机登录不受影响。
 - 运行记录/详情已有正式「终止运行」，采集工作目录允许read_file/write_file，stdout捕获与rednote-note正文入库闭环已补齐；取消跨服务持久化，取消后不得发布，自动失败最多3次重试。详见[终止与素材闭环修复发布](<docs/run-cancellation-and-collector-files.md>)。

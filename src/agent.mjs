@@ -27,7 +27,7 @@ function providerConfig() {
   };
 }
 
-function buildModel() {
+export function buildModel() {
   const { base, key, model, anthropic } = providerConfig();
   if (!base || !key) throw new Error("LLM provider is not configured");
   return {
@@ -46,7 +46,7 @@ function buildModel() {
   };
 }
 
-function streamFn(model, context, options) {
+export function streamFn(model, context, options) {
   const { key } = providerConfig();
   if (model.api === "anthropic-messages") {
     return piAi.streamAnthropic(model, context, { ...options, apiKey: key });
