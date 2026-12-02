@@ -9,6 +9,7 @@
 - 生产固定发布为`df08a01`，不是仅文档更新后的主工作区HEAD；systemd绝对ExecStart通过名为login-hotfix.conf的drop-in指定。三个服务以dsh运行。采集入口仍仅批准.sh；有Go源码模块的包可启用管理员准备的离线Go内部依赖，不开放Go工具入口，见[Go环境修复与上线结果](<docs/go-collector-runtime.md>)。旧8f53404/3990a2c保留。
 - 频道编辑userId漏存已修：归属与配置同事务保存，新owner清自身订阅，旧owner不自动订阅且不能凭旧缓存改/删；全量468/468、固定release专项22/22通过。游戏视界12月2日13:26被用户手机端软删，原归属转移当时未成功；用户明确要求后于13:58已恢复，仅解除软删并保持暂停/原tangsong404归属，未转admin，原5次运行保留，见[归属修复发布](<docs/channel-ownership-transfer-fix.md>)。
 - heybox-research于12月2日14:10按用户新ZIP替换，14附件（含原MIT LICENSE），hash4ef0bc69…，ProxyFromEnvironment已修；原query.sh/HEYBOX_COOKIE范围不变，离线代理/TLS测试和编译通过，未触发真实采集。见[小黑盒包替换记录](<docs/heybox-package-replacement-2026-12-02.md>)。
+- public-news于12月2日16:28按用户确认原ID更名替换为dev-news，12附件/hash02c99f87…，原图标/绑定/启用状态与query.sh无凭据授权保持，新增Linux.do RSS，离线test/build通过、未启动采集，见[dev-news替换记录](<docs/dev-news-package-replacement-2026-12-02.md>)。
 - 连接器是产品名，Skill是实现；会员只有admin/free/pro。
 - 用户12月1日重新选择并授权部署集中「环境变量」页，现已上线；按当前获批包版本显式授权，原连接器专用凭据兼容保留。后台统一限制admin档位，不让free/pro获得或使用后台会话；手机登录不受影响。
 - 运行记录/详情已有正式「终止运行」，采集工作目录允许read_file/write_file，stdout捕获与rednote-note正文入库闭环已补齐；取消跨服务持久化，取消后不得发布，自动失败最多3次重试。详见[终止与素材闭环修复发布](<docs/run-cancellation-and-collector-files.md>)。
