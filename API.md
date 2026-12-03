@@ -217,7 +217,7 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 
 ### Ask
 
-**开发候选（尚未部署）：** 私人持久 Ask 已替代旧的共享占位回复，完整接入契约见 [Ask 后端 API](<docs/ask-backend-api.md>)。前端需联动升级，不可沿用旧201即时answer形状。
+**2026-12-03已部署3ae16e0：** 私人持久 Ask 已替代旧的共享占位回复，完整接入契约见 [Ask 后端 API](<docs/ask-backend-api.md>)。前端需联动升级，不可沿用旧201即时answer形状。
 
 | 方法 | 路径 | 新契约 |
 |---|---|---|
@@ -228,7 +228,7 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 | POST | `/api/v1/ask/conversations/:id/proposals/:proposalId/decision` | `{decision:"approve"|"reject"}`，全部业务写入需用户确认 |
 | GET | `/api/v1/ask/conversations/:id/files/:artifactId` | 当前用户且日报仍可见时下载私人文本附件 |
 
-现有生产5812a1b/df08a01的Ask仍是旧模板占位，不应把生产旧接口当作新协议已可用。新实现不读旧共享sessions/asks，不提供连接器工具，不解密来源凭据；web_search明确未配置。
+原5812a1b/df08a01的Ask模板占位接口已被替换；客户端须更新为202后台执行协议。新实现不读旧共享sessions/asks，不提供连接器工具，不解密来源凭据；web_search明确未配置。
 
 ### 运行
 
