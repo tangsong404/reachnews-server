@@ -58,7 +58,7 @@ test("A2 config page payload exposes both current and default text", () => {
   const { db } = fixture();
   setAgentPrompt(db, "collector", "只抓前 10 条。", now);
   const all = getAllAgentPrompts(db);
-  assert.equal(all.length, 3);
+  assert.deepEqual(all.map(item => item.role), ["channel", "collector", "writer", "ask"]);
   const collector = all.find(item => item.role === "collector");
   assert.equal(collector.prompt, "只抓前 10 条。");
   assert.equal(collector.defaultPrompt, DEFAULT_PROMPTS.collector, "默认文本同时可见");
@@ -197,6 +197,7 @@ test("A7 skill index text lists only names and descriptions", () => {
 test("agent assignment is normalized and deduplicated", () => {
   assert.deepEqual(normalizeAgents("writer, channel,writer"), ["writer", "channel"]);
   assert.deepEqual(normalizeAgents(["writer", "bogus"]), ["writer"]);
+  assert.deepEqual(normalizeAgents(["ask", ...AGENT_ROLES]), ["channel", "collector", "writer"], "提示词角色 Ask 不扩展 Skill 执行授权");
   assert.deepEqual(normalizeAgents(""), []);
 });
 

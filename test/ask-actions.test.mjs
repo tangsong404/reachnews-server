@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { openDatabase, now } from '../src/db.mjs';
 import { createUser, createChannel, createRun, publishBrief, subscribeChannel, ownedChannelCount } from '../src/domain.mjs';
 import { ensureAskSchema, enqueueAskMessage, claimAskExecution, getAskConversation, requestAskCancellation } from '../src/ask-store.mjs';
-import { proposeAskAction, decideAskAction, listAskChannels, previewAskProposal } from '../src/ask-actions.mjs';
+import { proposeAskAction, decideLegacyAskAction as decideAskAction, listAskChannels, previewAskProposal } from '../src/ask-actions.mjs';
 import { replaceSkillFiles, approveCollectorSkill, collectorPackage } from '../src/collector-skills.mjs';
 import { seedCollectorSkills, TEST_COLLECTORS } from './helpers/collector-fixture.mjs';
 

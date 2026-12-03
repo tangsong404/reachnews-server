@@ -32,7 +32,7 @@ function camel(row) {
 }
 function executionDto(row) {
   if (!row) return null;
-  const { worker_token, ...safe } = row;
+  const { worker_token, checkpoint_json, ...safe } = row;
   return camel(safe);
 }
 function eventDto(row) {
@@ -57,7 +57,7 @@ function checkExecutionScope(db, conversationId, executionId) {
 }
 
 export function ensureAskSchema(db) {
-  return atomic(db, () => db.exec(`
+  return atomic(db, () => { db.exec(`
 CREATE TABLE IF NOT EXISTS ask_conversations (
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), brief_id TEXT NOT NULL REFERENCES briefs(id),
  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(user_id,brief_id));
@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS ask_messages (
  UNIQUE(conversation_id,seq));
 CREATE TABLE IF NOT EXISTS ask_executions (
  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), message_id TEXT NOT NULL REFERENCES ask_messages(id),
- request_id TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled')),
+ request_id TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('queued','running','waiting_approval','completed','failed','cancelled')),
  cancel_requested_at TEXT, worker_token TEXT, lease_until TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
  UNIQUE(conversation_id,request_id));
 CREATE TABLE IF NOT EXISTS ask_events (
@@ -96,7 +96,45 @@ CREATE INDEX IF NOT EXISTS idx_ask_events_conversation ON ask_events(conversatio
 CREATE INDEX IF NOT EXISTS idx_ask_activities_conversation ON ask_activities(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_ask_artifacts_conversation ON ask_artifacts(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_ask_proposals_conversation ON ask_proposals(conversation_id);
-`));
+`);
+    // Introspection and DDL share the same IMMEDIATE lock. Never toggle foreign_keys
+    // (SQLite ignores that inside a transaction). Preserve child FKs, rowids, and
+    // every user index/trigger by replacing the table without renaming the old one.
+    const definition = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='ask_executions'").get().sql;
+    if (!definition.includes("'waiting_approval'")) {
+      const dependent = db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name='ask_executions' AND type IN ('index','trigger') AND sql IS NOT NULL").all();
+      // A nonstandard cascading FK would fire on DROP and destroy child rows.
+      // Fail closed rather than silently damage extension-owned data.
+      for (const table of db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()) {
+        const quoted = table.name.replaceAll('"','""');
+        if (db.prepare(`PRAGMA foreign_key_list("${quoted}")`).all().some(fk => fk.table === 'ask_executions' && !['NO ACTION','RESTRICT'].includes(fk.on_delete))) throw fail(500, 'ask_migration_unsafe_foreign_key');
+      }
+      const deferred = db.prepare('PRAGMA defer_foreign_keys').get().defer_foreign_keys;
+      db.exec('PRAGMA defer_foreign_keys=ON');
+      const replacement = definition.replace(/CREATE TABLE\s+(?:"ask_executions"|ask_executions)/i, 'CREATE TABLE ask_executions_v2').replace(/'running'/, "'running','waiting_approval'");
+      db.exec(replacement);
+      const columns = db.prepare('PRAGMA table_info(ask_executions)').all().map(r => `"${r.name.replaceAll('"','""')}"`).join(',');
+      db.exec(`INSERT INTO ask_executions_v2(rowid,${columns}) SELECT rowid,${columns} FROM ask_executions; DROP TABLE ask_executions; ALTER TABLE ask_executions_v2 RENAME TO ask_executions;`);
+      for (const { sql } of dependent) db.exec(sql);
+      if (db.prepare('PRAGMA foreign_key_check').all().length) throw fail(500, 'ask_migration_foreign_key');
+      // DROP records deferred violations even when the replacement restores them.
+      // Only reset the deferred counter AFTER checking the actual complete graph.
+      db.exec(`PRAGMA defer_foreign_keys=OFF; PRAGMA defer_foreign_keys=${deferred ? 'ON' : 'OFF'}`);
+    }
+    for (const [table, columns] of Object.entries({
+      ask_executions: { waiting_request_id: 'TEXT', resume_reason: 'TEXT', checkpoint_json: "TEXT NOT NULL DEFAULT '[]'" },
+      ask_messages: { kind: "TEXT NOT NULL DEFAULT 'text'", proposal_id: 'TEXT', decision: 'TEXT' },
+      ask_proposals: { tool_call_id: 'TEXT', summary: 'TEXT', effects_json: "TEXT NOT NULL DEFAULT '[]'", warnings_json: "TEXT NOT NULL DEFAULT '[]'", version: 'INTEGER NOT NULL DEFAULT 1', decision: 'TEXT', action_status: "TEXT NOT NULL DEFAULT 'not_started'", decision_request_id: 'TEXT', decided_by: 'TEXT', applied_at: 'TEXT' },
+    })) {
+      const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
+      for (const [name, type] of Object.entries(columns)) if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+    }
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_ask_execution_tool_call ON ask_proposals(execution_id,tool_call_id) WHERE tool_call_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS ask_decisions (
+      actor TEXT NOT NULL REFERENCES users(id), conversation_id TEXT NOT NULL REFERENCES ask_conversations(id),
+      proposal_id TEXT NOT NULL REFERENCES ask_proposals(id), request_id TEXT NOT NULL, decision TEXT NOT NULL,
+      expected_version INTEGER NOT NULL, receipt_json TEXT NOT NULL, PRIMARY KEY(actor,conversation_id,request_id));`);
+  });
 }
 
 export function assertAskAccess(db, userId, conversationId) {
@@ -113,12 +151,12 @@ export function getAskConversation(db, userId, briefId) {
     return camel(db.prepare('SELECT * FROM ask_conversations WHERE user_id=? AND brief_id=?').get(userId, briefId));
   });
 }
-function addMessage(db, conversationId, { executionId = null, role, text, status = 'completed' }) {
+function addMessage(db, conversationId, { executionId = null, role, text, status = 'completed', kind = 'text', proposalId = null, decision = null }) {
   if (!['user', 'assistant', 'system'].includes(role) || typeof text !== 'string') throw fail(400, 'invalid_message');
   checkExecutionScope(db, conversationId, executionId);
   const seq = db.prepare('SELECT COALESCE(MAX(seq),0)+1 AS seq FROM ask_messages WHERE conversation_id=?').get(conversationId).seq;
   const id = key('amsg'), t = stamp();
-  db.prepare('INSERT INTO ask_messages(id,conversation_id,execution_id,seq,role,text,status,created_at) VALUES(?,?,?,?,?,?,?,?)').run(id, conversationId, executionId, seq, role, text, status, t);
+  db.prepare('INSERT INTO ask_messages(id,conversation_id,execution_id,seq,role,text,status,created_at,kind,proposal_id,decision) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id, conversationId, executionId, seq, role, text, status, t, kind, proposalId, decision);
   db.prepare('UPDATE ask_conversations SET updated_at=? WHERE id=?').run(t, conversationId);
   return camel(db.prepare('SELECT * FROM ask_messages WHERE id=?').get(id));
 }
@@ -182,15 +220,12 @@ export function readAskConversation(db, userId, briefId, options = {}) {
       const { args_json, result_json, ...rest } = row;
       return { ...camel(rest), args: json(args_json, {}), result: json(result_json, {}) };
     });
-    const proposals = page('ask_proposals', 'rowid', options.proposalAfter, row => ({
-      id: row.id, conversationId: row.conversation_id, executionId: row.execution_id,
-      operation: row.operation, payload: json(row.payload_json, {}), status: row.status,
-      result: json(row.result_json), expiresAt: row.expires_at, createdAt: row.created_at, decidedAt: row.decided_at,
-    }));
+    const proposals = page('ask_proposals', 'rowid', options.proposalAfter, askProposalDto);
     const artifacts = page('ask_artifacts', 'rowid', options.artifactAfter, row => {
       const { path, ...safe } = row; return camel(safe);
     });
     return {
+      protocolVersion: 2, capabilities: { approvalContinuation: true, askPromptEditable: true },
       conversation, messages: messages.items, events: events.items, executions: executions.items,
       activities: activities.items, proposals: proposals.items, artifacts: artifacts.items,
       nextEventId: events.next, nextMessageSeq: messages.next,
@@ -204,11 +239,18 @@ export function readAskConversation(db, userId, briefId, options = {}) {
 function markTerminal(db, row, status, error = null) {
   const t = stamp();
   db.prepare('UPDATE ask_executions SET status=?,error=?,worker_token=NULL,lease_until=NULL,updated_at=? WHERE id=?').run(status, error, t, row.id);
-  db.prepare("UPDATE ask_activities SET status=?,finished_at=? WHERE execution_id=? AND status='running'").run(status === 'completed' ? 'completed' : status, t, row.id);
+  db.prepare("UPDATE ask_activities SET status=?,finished_at=? WHERE execution_id=? AND status IN ('running','waiting_approval')").run(status === 'completed' ? 'completed' : status, t, row.id);
   if(status !== 'completed') {
     for(const proposal of db.prepare("SELECT id FROM ask_proposals WHERE execution_id=? AND status='pending'").all(row.id)) {
-      db.prepare("UPDATE ask_proposals SET status='invalidated',result_json=?,decided_at=? WHERE id=? AND status='pending'").run(JSON.stringify({code:'execution_stopped'}),t,proposal.id);
+      db.prepare("UPDATE ask_proposals SET status='invalidated',action_status='skipped',result_json=?,decided_at=?,version=version+1 WHERE id=? AND status='pending'").run(JSON.stringify({decision:null,status:'skipped',reason:'execution_stopped',result:null}),t,proposal.id);
       addEvent(db,row.conversation_id,row.id,'proposal.invalidated',{proposalId:proposal.id,status:'invalidated',code:'execution_stopped'});
+    }
+  }
+  if (status !== 'completed') {
+    for (const proposal of db.prepare("SELECT * FROM ask_proposals WHERE execution_id=? AND decision IS NOT NULL AND applied_at IS NULL").all(row.id)) {
+      const result = { decision: proposal.decision, status: 'skipped', reason: 'execution_stopped', result: null };
+      db.prepare("UPDATE ask_proposals SET action_status='skipped',result_json=?,applied_at=?,version=version+1 WHERE id=? AND applied_at IS NULL").run(JSON.stringify(result), t, proposal.id);
+      addEvent(db, row.conversation_id, row.id, 'approval.action_skipped', { proposal: askProposalDto(db.prepare('SELECT * FROM ask_proposals WHERE id=?').get(proposal.id)) });
     }
   }
   addEvent(db, row.conversation_id, row.id, `execution.${status}`, { executionId: row.id, status, error });
@@ -231,6 +273,19 @@ export function claimAskExecution(db, workerToken, { leaseMs = 30000, maxActive 
       if (!validLease(row)) markTerminal(db, row, row.cancel_requested_at ? 'cancelled' : 'failed', row.cancel_requested_at ? null : 'interrupted');
       else if (!canAccessExecution(db, row)) markTerminal(db, row, 'failed', 'access_revoked');
     }
+    for (const row of db.prepare("SELECT * FROM ask_executions WHERE status='waiting_approval'").all()) {
+      if (row.cancel_requested_at) { markTerminal(db, row, 'cancelled'); continue; }
+      if (!canAccessExecution(db, row)) { markTerminal(db, row, 'failed', 'access_revoked'); continue; }
+      const proposal = db.prepare('SELECT * FROM ask_proposals WHERE id=? AND execution_id=?').get(row.waiting_request_id, row.id);
+      if (!proposal) { markTerminal(db, row, 'failed', 'approval_missing'); continue; }
+      if (!Number.isFinite(Date.parse(proposal.expires_at)) || Date.parse(proposal.expires_at) <= Date.now()) {
+        const result = { decision: null, status: 'skipped', reason: 'proposal_expired', result: null };
+        db.prepare("UPDATE ask_proposals SET status='expired',action_status='skipped',result_json=?,version=version+1 WHERE id=? AND status='pending'").run(JSON.stringify(result), proposal.id);
+        addEvent(db, row.conversation_id, row.id, 'approval.action_skipped', { proposal: askProposalDto(db.prepare('SELECT * FROM ask_proposals WHERE id=?').get(proposal.id)) });
+        db.prepare("UPDATE ask_executions SET status='queued',resume_reason='approval_expired',updated_at=? WHERE id=?").run(stamp(), row.id);
+        addEvent(db, row.conversation_id, row.id, 'execution.resumed', { execution: executionDto(executionRow(db, row.id)), resumeReason: 'approval_expired' });
+      }
+    }
     // Fail revoked queued work even when the active cap is full; it must not poison FIFO.
     const candidates = [];
     for (const row of db.prepare("SELECT * FROM ask_executions WHERE status='queued' ORDER BY rowid").all()) {
@@ -240,7 +295,7 @@ export function claimAskExecution(db, workerToken, { leaseMs = 30000, maxActive 
     }
     if (db.prepare("SELECT count(*) AS n FROM ask_executions WHERE status='running'").get().n >= cap) return null;
     for (const row of candidates) {
-      if (db.prepare("SELECT 1 FROM ask_executions WHERE conversation_id=? AND status='running'").get(row.conversation_id)) continue;
+      if (db.prepare("SELECT 1 FROM ask_executions WHERE conversation_id=? AND status IN ('running','waiting_approval')").get(row.conversation_id)) continue;
       const t = stamp(), lease = new Date(Date.now() + leaseDuration(leaseMs)).toISOString();
       db.prepare("UPDATE ask_executions SET status='running',worker_token=?,lease_until=?,updated_at=? WHERE id=? AND status='queued'").run(workerToken, lease, t, row.id);
       addEvent(db, row.conversation_id, row.id, 'execution.running', { executionId: row.id, status: 'running' });
@@ -266,7 +321,7 @@ export function requestAskCancellation(db, userId, conversationId, executionId) 
     if (!terminal.has(row.status) && !row.cancel_requested_at) {
       const t = stamp();
       db.prepare('UPDATE ask_executions SET cancel_requested_at=?,updated_at=? WHERE id=?').run(t, t, row.id);
-      if (row.status === 'queued') markTerminal(db, row, 'cancelled');
+      if (['queued', 'waiting_approval'].includes(row.status)) markTerminal(db, row, 'cancelled');
       else addEvent(db, conversationId, row.id, 'execution.cancel_requested', { executionId: row.id, cancelRequestedAt: t });
     }
     return executionDto(executionRow(db, executionId));
@@ -307,4 +362,34 @@ export function completeAskExecution(db, id, workerToken, options = {}) {
   // Compatibility for worker failures/no-answer completions; never publishes a message.
   const { status = 'completed', error = null, transcript = [] } = options;
   return finishAskExecution(db, id, workerToken, { status, error, transcript });
+}
+
+/** Safe actor DTO: never serialize baseline, worker secrets, or checkpoint. */
+export function askProposalDto(row) {
+  if (!row) return null;
+  const preview = json(row.baseline_json, {})?.preview || null;
+  return { id: row.id, conversationId: row.conversation_id, executionId: row.execution_id,
+    toolCallId: row.tool_call_id ?? null, operation: row.operation, payload: json(row.payload_json, {}), preview,
+    summary: row.summary || null, target: preview?.target || null,
+    effects: json(row.effects_json, []), warnings: json(row.warnings_json, []), version: row.version ?? 1,
+    status: row.status, decision: row.decision ?? null, actionStatus: row.action_status || 'not_started',
+    result: json(row.result_json), expiresAt: row.expires_at, createdAt: row.created_at,
+    decidedAt: row.decided_at, appliedAt: row.applied_at ?? null };
+}
+
+export function pauseAskExecution(db, id, workerToken, { proposalId, toolCallId, checkpoint } = {}) {
+  return atomic(db, () => {
+    const row = executionRow(db, id);
+    if (!row || row.status !== 'running' || !workerToken || row.worker_token !== workerToken || !validLease(row) || row.cancel_requested_at || !canAccessExecution(db, row)) return false;
+    const proposal = db.prepare("SELECT * FROM ask_proposals WHERE id=? AND execution_id=? AND conversation_id=? AND status='pending' AND tool_call_id=?").get(proposalId, id, row.conversation_id, toolCallId);
+    if (!proposal || !Array.isArray(checkpoint) || !checkpoint.some(m => m?.role === 'assistant' && Array.isArray(m.content) && m.content.some(c => c?.type === 'toolCall' && c.id === toolCallId && c.name === 'propose_action'))) throw fail(409, 'invalid_approval_checkpoint');
+    db.prepare("UPDATE ask_executions SET status='waiting_approval',waiting_request_id=?,resume_reason=NULL,checkpoint_json=?,worker_token=NULL,lease_until=NULL,updated_at=? WHERE id=?").run(proposalId, JSON.stringify(checkpoint), stamp(), id);
+    addEvent(db, row.conversation_id, id, 'execution.waiting_approval', { execution: executionDto(executionRow(db, id)) });
+    return true;
+  });
+}
+export function getAskCheckpoint(db, id, workerToken) {
+  const row = executionRow(db, id);
+  if (!row || row.status !== 'running' || !workerToken || row.worker_token !== workerToken || !validLease(row) || row.cancel_requested_at || !canAccessExecution(db, row)) throw fail(409, 'execution_not_active');
+  return json(row.checkpoint_json, []);
 }

@@ -12,6 +12,7 @@
 - public-news于12月2日16:28按用户确认原ID更名替换为dev-news，12附件/hash02c99f87…，原图标/绑定/启用状态与query.sh无凭据授权保持，新增Linux.do RSS，离线test/build通过、未启动采集，见[dev-news替换记录](<docs/dev-news-package-replacement-2026-12-02.md>)。
 - x-research于12月2日16:54按新ZIP更新，9附件（含MIT LICENSE）/hashecf056d9…，原ID/图标/绑定及query.sh/X_COOKIE范围不变，完整Cookie解析和环境代理等8项离线测试、编译通过，未执行真实X请求，见[X包替换记录](<docs/x-package-replacement-2026-12-02.md>)。
 - Ask私人后台Agent已于12月3日08:13**部署3ae16e0**，全量519/519通过：每user×brief独立会话、持久队列/事件/SSE恢复、取消、私人文件与需用户确认的channel/follow操作。用户最新明确Ask不携带任何连接器工具、不解密来源凭据；search明确未配置。旧共享sessions/asks不迁给个人，不再作为新接口fallback。新POST为202异步且需requestId，前端必须按[Ask后端API](<docs/ask-backend-api.md>)联动，UI参考[设计稿v1.1](<docs/ask-ui-design.md>)；固定release专项51/51通过，公网快照/事件通过，旧sessions10/asks4保留，未触发真实模型，见[Ask上线记录](<docs/ask-deployment-2026-12-03.md>)。
+- Ask审批v2与后台Ask提示词编辑已在工作区实现，全量554/554通过，**尚未部署，生产仍3ae16e0/v1**。新增waiting_approval持久暂停、202可信决定+稳定requestId/expectedVersion、原execution/toolCall恢复、本地动作与receipt同事务、紧凑summary/effects/warnings与失权后最小receipt；Ask业务提示词在后台agent页可覆盖/恢复，固定权限guard不可编辑。前端按[审批v2契约](<docs/ask-approval-v2-api.md>)、[完整Schema](<docs/ask-approval-v2.schema.json>)和[13组fixture](<docs/fixtures/ask-approval-v2.json>)联调，不能fallback v1直接apply。用户客户端交接只读，未改客户端或生产；部署另行授权。
 - 连接器是产品名，Skill是实现；会员只有admin/free/pro。
 - 用户12月1日重新选择并授权部署集中「环境变量」页，现已上线；按当前获批包版本显式授权，原连接器专用凭据兼容保留。后台统一限制admin档位，不让free/pro获得或使用后台会话；手机登录不受影响。
 - 运行记录/详情已有正式「终止运行」，采集工作目录允许read_file/write_file，stdout捕获与rednote-note正文入库闭环已补齐；取消跨服务持久化，取消后不得发布，自动失败最多3次重试。详见[终止与素材闭环修复发布](<docs/run-cancellation-and-collector-files.md>)。

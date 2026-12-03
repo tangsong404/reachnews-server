@@ -946,7 +946,7 @@ export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = nu
 }
 
 /**
- * Agent 配置页：三段提示词，各自展示当前生效的全文（未自定义时就是内置默认）。
+ * Agent 配置页：各角色展示当前生效与内置默认的业务提示词全文。
  * 空文本保存等同于恢复默认。
  */
 export function agentsPage(ctx, { ok = "", bad = "" } = {}) {
@@ -954,8 +954,9 @@ export function agentsPage(ctx, { ok = "", bad = "" } = {}) {
   const body = `
     ${flashes(ok, bad)}
     <div class="note" style="margin-bottom:16px">
-      三个 agent 各有一段提示词。留空即使用内置默认；点「恢复默认」清空当前自定义。
-      改动对之后新发起的运行生效，不影响正在执行的运行。
+      每个 agent 各有一段业务提示词。留空即使用内置默认；点「恢复默认」清空当前自定义。
+      改动对之后领取的运行生效（Ask 包括批准/拒绝后恢复），不改变当前正在进行的模型调用。
+      Ask 的数据权限、工具许可与授权暂停规则由运行时固定护栏执行，不可通过此页编辑或覆盖。
     </div>
     ${rows.map(item => `<section class="card" style="margin-bottom:16px">
       <div class="card-head">
@@ -968,20 +969,21 @@ export function agentsPage(ctx, { ok = "", bad = "" } = {}) {
           <div class="field">
             <label for="ap-${esc(item.role)}">提示词（当前生效）</label>
             <textarea class="inp mono-prompt" id="ap-${esc(item.role)}" name="prompt" rows="12" spellcheck="false">${esc(item.prompt)}</textarea>
-            <span class="hint">占位符：<code>{{channel}}</code> 频道名、<code>{{prompt}}</code> 频道方向、<code>{{tone}}</code> 口吻、<code>{{skill}}</code> 连接器（仅采集 agent）。</span>
+            <span class="hint">${item.role === "ask" ? "仅编辑 Ask 的业务表达与回答方式；不授予连接器、Skill 执行、Shell 或真实搜索能力，不替代可信 HTTP 授权决定。" : "占位符：<code>{{channel}}</code> 频道名、<code>{{prompt}}</code> 频道方向、<code>{{tone}}</code> 口吻、<code>{{skill}}</code> 连接器（仅采集 agent）。"}</span>
           </div>
           <div class="form-actions" style="justify-content:flex-start;gap:8px">
             <button class="btn primary">保存</button>
             ${item.custom ? `<button class="btn" formaction="/admin/agents/${esc(item.role)}/reset">恢复默认</button>` : ""}
           </div>
         </form>
+        <details style="margin-top:16px"><summary>内置默认提示词（只读全文）</summary><pre class="skill-readonly">${esc(item.defaultPrompt)}</pre></details>
       </div>
     </section>`).join("")}`;
   return pageShell(ctx, {
     active: "agents",
     title: "Agent 配置",
     eyebrow: "配置",
-    description: "主 agent 负责编排，采集 agent 负责抓取，写作 agent 负责成稿。",
+    description: "主 agent 负责编排，采集 agent 负责抓取，写作 agent 负责成稿，Ask agent 负责私人问答。",
     body,
   });
 }
@@ -1044,7 +1046,7 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null, connectorsOn
           <dt>生效 agent</dt><dd>
             <form method="post" action="/admin/skills/${esc(detail.id)}/agents" class="agents-form" data-skill-agents>
               <span class="week-picker" style="gap:6px">
-                ${AGENT_ROLES.map(role => `<button type="button" class="week-pill is-wide${detail.agents.includes(role) ? " is-on" : ""}" data-skill-agent="${role}" aria-pressed="${detail.agents.includes(role) ? "true" : "false"}">${esc(agentLabel[role])}</button>`).join("")}
+                ${AGENT_ROLES.filter(role => role !== "ask").map(role => `<button type="button" class="week-pill is-wide${detail.agents.includes(role) ? " is-on" : ""}" data-skill-agent="${role}" aria-pressed="${detail.agents.includes(role) ? "true" : "false"}">${esc(agentLabel[role])}</button>`).join("")}
               </span>
               <span data-skill-agents-hidden>
                 ${detail.agents.map(role => `<input type="hidden" name="agents" value="${esc(role)}">`).join("")}

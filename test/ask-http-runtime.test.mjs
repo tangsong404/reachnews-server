@@ -269,14 +269,15 @@ test('private Ask HTTP snapshots, durable model execution, events and confirmati
   });
   await t.test('model tools get honest unavailable search and private files, with no unconfirmed mutation',async()=>{
     const before=f.db.prepare('SELECT * FROM channels ORDER BY id').all();
-    const run=await f.enqueue('tools: files and proposals','tools'); toolsSnapshot=await f.terminal(run.execution);
-    assert.equal(toolsSnapshot.executions.find(e=>e.id===run.execution.id).status,'completed');
+    const run=await f.enqueue('tools: files and proposals','tools');
+    toolsSnapshot=await until(()=>f.snapshot(),s=>s.executions.some(e=>e.id===run.execution.id&&e.status==='waiting_approval'),'tools pause at first approval');
+    assert.equal(toolsSnapshot.messages.some(m=>m.executionId===run.execution.id&&m.role==='assistant'),false);
     const result=name=>f.toolResults.find(r=>r.marker.startsWith('tools:')&&r.name===name);
     const text=result=>typeof result.content==='string'?result.content:JSON.stringify(result.content);
     assert.deepEqual(JSON.parse(text(result('web_search'))),{available:false,code:'search_not_configured'});
     assert.equal(JSON.parse(text(result('read_file'))).content,'private file evidence');
     assert.deepEqual(f.db.prepare('SELECT * FROM channels ORDER BY id').all(),before);
-    assert.equal(toolsSnapshot.proposals.length,2); assert.ok(toolsSnapshot.proposals.every(p=>p.status==='pending'));
+    assert.equal(toolsSnapshot.proposals.length,1); assert.ok(toolsSnapshot.proposals.every(p=>p.status==='pending'));
     for(const proposal of toolsSnapshot.proposals){
       const preview=proposal.preview;
       assert.ok(preview,'HTTP snapshot includes the pinned human-readable proposal preview');
@@ -298,15 +299,23 @@ test('private Ask HTTP snapshots, durable model execution, events and confirmati
   });
   await t.test('only authenticated HTTP approve/reject applies proposals; duplicates and cross-user IDs are safe',async()=>{
     const approve=toolsSnapshot.proposals.find(p=>p.payload.name==='Approved fixture channel');
-    const reject=toolsSnapshot.proposals.find(p=>p.payload.name==='Rejected fixture channel');
     const path=p=>`/api/v1/ask/conversations/${conversations.reader.id}/proposals/${p.id}/decision`;
-    await f.post(path(approve),{decision:'approve'},'owner',404);
-    await f.post(`/api/v1/ask/conversations/${conversations.owner.id}/proposals/${approve.id}/decision`,{decision:'approve'},'owner',404);
-    await f.post(path(approve),{decision:'yes'},'reader',400);
-    assert.equal((await f.post(path(reject),{decision:'reject'})).status,'rejected');
-    assert.equal((await f.post(path(reject),{decision:'approve'})).status,'rejected');
-    const decided=await f.post(path(approve),{decision:'approve'}); assert.equal(decided.status,'approved');
-    assert.deepEqual(await f.post(path(approve),{decision:'approve'}),decided);
+    const approveInput={decision:'approve',requestId:'approve-tools',expectedVersion:approve.version};
+    await f.post(path(approve),approveInput,'owner',404);
+    await f.post(`/api/v1/ask/conversations/${conversations.owner.id}/proposals/${approve.id}/decision`,approveInput,'owner',404);
+    await f.post(path(approve),{...approveInput,decision:'yes'},'reader',400);
+    await f.post(path(approve),{decision:'approve'},'reader',400); // Never fallback to v1 synchronous apply.
+    const decided=await f.post(path(approve),approveInput,'reader',202);
+    assert.equal(decided.proposal.status,'approved'); assert.equal(decided.execution.id,approve.executionId);
+    assert.equal(decided.execution.status,'queued'); assert.equal(decided.decisionMessage.kind,'approval_decision');
+    const retry=await f.post(path(approve),approveInput,'reader',202);
+    assert.equal(retry.reused,true); assert.equal(retry.decisionMessage.id,decided.decisionMessage.id);
+    toolsSnapshot=await until(()=>f.snapshot(),s=>s.proposals.some(p=>p.payload.name==='Rejected fixture channel'),'resumed model requests next distinct action');
+    const reject=toolsSnapshot.proposals.find(p=>p.payload.name==='Rejected fixture channel');
+    const rejectInput={decision:'reject',requestId:'reject-tools',expectedVersion:reject.version};
+    assert.equal((await f.post(path(reject),rejectInput,'reader',202)).proposal.status,'rejected');
+    assert.equal((await f.post(path(reject),{...rejectInput,requestId:'other-device',decision:'approve'},'reader',202)).proposal.status,'rejected');
+    toolsSnapshot=await f.terminal({id:approve.executionId});
     const channels=f.db.prepare('SELECT * FROM channels WHERE name=?').all('Approved fixture channel');
     assert.equal(channels.length,1); assert.equal(channels[0].user_id,f.users.reader.id); assert.equal(channels[0].enabled,0); assert.equal(channels[0].published,0);
     assert.equal(f.db.prepare('SELECT count(*) n FROM channels WHERE name=?').get('Rejected fixture channel').n,0);

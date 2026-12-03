@@ -217,6 +217,8 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 
 ### Ask
 
+> **后续开发候选：** 持久授权等待／恢复与Ask提示词后台编辑尚未部署，v2契约见 [审批闭环接口](<docs/ask-approval-v2-api.md>)。当前生产仍为以下v1；新前端必须检测protocolVersion/capabilities，不把v1 decision当v2续跑。
+
 **2026-12-03已部署3ae16e0：** 私人持久 Ask 已替代旧的共享占位回复，完整接入契约见 [Ask 后端 API](<docs/ask-backend-api.md>)。前端需联动升级，不可沿用旧201即时answer形状。
 
 | 方法 | 路径 | 新契约 |

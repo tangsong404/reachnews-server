@@ -1,6 +1,6 @@
 /** Authenticated Ask routes; every identifier is resolved under the Bearer principal. */
 import { ensureAskSchema, enqueueAskMessage, readAskConversation, assertAskAccess, requestAskCancellation } from './ask-store.mjs';
-import { decideAskAction, previewAskProposal } from './ask-actions.mjs';
+import { decideAskAction, previewAskProposal, readAskApprovalReceipt } from './ask-actions.mjs';
 import { readAskArtifact } from './ask-tools.mjs';
 
 export function makeAskHttp(db, runtime) {
@@ -10,7 +10,7 @@ export function makeAskHttp(db, runtime) {
   const body=async req=>{let value='';for await(const chunk of req){value+=chunk;if(Buffer.byteLength(value)>100000)throw Object.assign(new Error('请求过大'),{status:413,code:'too_large'});}try{return value?JSON.parse(value):{};}catch{throw Object.assign(new Error('无效JSON'),{status:400,code:'invalid_input'});}};
   const options=url=>Object.fromEntries(['after','messageAfter','executionAfter','activityAfter','proposalAfter','artifactAfter','limit'].filter(k=>url.searchParams.has(k)).map(k=>[k,Number(url.searchParams.get(k))]));
   return async function askHttp(req,res,url,user) {
-    const initial=url.pathname.match(/^\/api\/v1\/briefs\/([^/]+)\/ask$/),path=url.pathname.match(/^\/api\/v1\/ask\/conversations\/([^/]+)(?:\/(events|executions|proposals|files)(?:\/([^/]+))?(?:\/(cancel|decision))?)?$/);
+    const initial=url.pathname.match(/^\/api\/v1\/briefs\/([^/]+)\/ask$/),path=url.pathname.match(/^\/api\/v1\/ask\/conversations\/([^/]+)(?:\/(events|executions|proposals|files)(?:\/([^/]+))?(?:\/(cancel|decision|receipt))?)?$/);
     if(!initial&&!path)return false;
     try{
       if(initial){
@@ -18,6 +18,7 @@ export function makeAskHttp(db, runtime) {
         if(req.method==='POST'){const input=await body(req);const accepted=enqueueAskMessage(db,user.id,initial[1],{message:input.message,requestId:input.requestId||req.headers['idempotency-key']});runtime.wake();send(res,202,accepted);return true;}
       }else{
         const conversationId=path[1],section=path[2],entityId=path[3],action=path[4];
+        if(section==='proposals'&&entityId&&action==='receipt'&&req.method==='GET'){send(res,200,readAskApprovalReceipt(db,{userId:user.id,conversationId,proposalId:entityId}));return true;}
         const {conversation}=assertAskAccess(db,user.id,conversationId);
         if(req.method==='GET'&&(!section||section==='events')&&!entityId){
           if(section==='events'&&String(req.headers.accept||'').includes('text/event-stream')){
@@ -31,7 +32,7 @@ export function makeAskHttp(db, runtime) {
           send(res,200,snapshotFor(user.id,conversation.briefId,options(url)));return true;
         }
         if(section==='executions'&&entityId&&action==='cancel'&&req.method==='POST'){send(res,200,requestAskCancellation(db,user.id,conversationId,entityId));runtime.wake();return true;}
-        if(section==='proposals'&&entityId&&action==='decision'&&req.method==='POST'){const input=await body(req);if(!['approve','reject'].includes(input.decision))throw Object.assign(new Error('无效决定'),{status:400,code:'invalid_decision'});const outcome=decideAskAction(db,{userId:user.id,conversationId,proposalId:entityId,decision:input.decision});send(res,200,outcome);return true;}
+        if(section==='proposals'&&entityId&&action==='decision'&&req.method==='POST'){const input=await body(req);if(input.requestId!=null&&req.headers['idempotency-key']!=null&&input.requestId!==req.headers['idempotency-key'])throw Object.assign(new Error('请求ID冲突'),{status:409,code:'request_id_conflict'});if(!['approve','reject'].includes(input.decision))throw Object.assign(new Error('无效决定'),{status:400,code:'invalid_decision'});const outcome=decideAskAction(db,{userId:user.id,conversationId,proposalId:entityId,decision:input.decision,requestId:input.requestId??req.headers['idempotency-key'],expectedVersion:input.expectedVersion});runtime.wake();send(res,202,outcome);return true;}
         if(section==='files'&&entityId&&!action&&req.method==='GET'){
           const {artifact,content}=readAskArtifact(db,{userId:user.id,conversationId,artifactId:entityId});
           const name=String(artifact.name||'download.txt').replace(/[^A-Za-z0-9_.-]/g,'_');res.writeHead(200,{'content-type':'text/plain; charset=utf-8','content-disposition':`attachment; filename="${name}"`,'content-security-policy':"default-src 'none'; sandbox",'x-content-type-options':'nosniff','cache-control':'no-store'});res.end(content);return true;

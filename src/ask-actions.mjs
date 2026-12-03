@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { id, now } from './db.mjs';
-import { ensureAskSchema, assertAskAccess } from './ask-store.mjs';
+import { ensureAskSchema, assertAskAccess, pauseAskExecution, askProposalDto, appendAskMessage } from './ask-store.mjs';
 import { createChannel, updateChannelCollection, softDeleteChannel, subscribeChannel, unsubscribeChannel, ownedChannelCount } from './domain.mjs';
 import { channelLimit } from './plans.mjs';
 import { collectorCapability, collectorSkillStatus } from './collector-skills.mjs';
@@ -178,10 +178,8 @@ function versionedBaseline(snapshot) {
   const { preview, ...versioned } = snapshot;
   return JSON.stringify(versioned);
 }
-function dto(row) {
-  return { id: row.id, conversationId: row.conversation_id, executionId: row.execution_id, operation: row.operation,
-    payload: parse(row.payload_json, {}), preview: parse(row.baseline_json)?.preview || null, status: row.status, result: parse(row.result_json), expiresAt: row.expires_at, createdAt: row.created_at, decidedAt: row.decided_at };
-}
+const dto = askProposalDto;
+
 function audit(db, userId, row, action, result) {
   const data = { proposalId: row.id, operation: row.operation, status: row.status, ...(result?.channelId ? { channelId: result.channelId } : {}), ...(result?.code ? { code: result.code } : {}) };
   // Outer transaction already authenticated the actor and scope. A successful unsubscribe
@@ -254,8 +252,8 @@ function apply(db, access, row, payload, snapshot) {
   }
 }
 
-/** HTTP/backend-only: caller MUST pass the authenticated current user, never a model actor. */
-export function decideAskAction(db, { userId, conversationId, proposalId, decision }) {
+/** Legacy low-level test helper only. NOT a protocol endpoint or runtime fallback. */
+export function decideLegacyAskAction(db, { userId, conversationId, proposalId, decision }) {
   ensure(db);
   identifier(proposalId);
   if (!['approve', 'reject'].includes(decision)) throw fail();
@@ -297,4 +295,199 @@ export function listAskChannels(db, { userId, conversationId }) {
       published: Boolean(row.published), enabled: Boolean(row.enabled), subscribed: Boolean(row.subscribed),
       collectorSkills: row.user_id === userId ? (parse(row.collector_skill_ids_json, []) || []).map(skillId => collectorSkillStatus(db, skillId)).map(s => ({ id: s.id, name: s.name || null, available: s.available, version: s.version || null })) : [],
     }));
+}
+
+function event(db, row, type, payload) {
+  db.prepare('INSERT INTO ask_events(conversation_id,execution_id,type,payload_json,created_at) VALUES(?,?,?,?,?)').run(row.conversation_id, row.execution_id, type, JSON.stringify(payload), now());
+}
+function executionDTO(row) {
+  const { worker_token, checkpoint_json, ...rest } = row;
+  return Object.fromEntries(Object.entries(rest).map(([k,v]) => [k.replace(/_([a-z])/g, (_, c) => c.toUpperCase()),v]));
+}
+function approvalPresentation(operation, snapshot) {
+  const p = snapshot.preview;
+  const verbs = { 'channel.create':'创建频道', 'channel.edit':'修改频道', 'channel.delete':'删除频道', 'channel.subscribe':'订阅频道', 'channel.unsubscribe':'取消订阅频道', 'follow.create':'创建事件跟踪', 'follow.cancel':'停止事件跟踪' };
+  const labels = { name:'名称', prompt:'采集要求', tone:'写作风格', schedule:'采集时间', collectorSkillIds:'采集来源', enabled:'启用状态', deleted:'删除状态', subscribed:'订阅状态', color:'订阅颜色', kind:'类型', published:'公开状态' };
+  const effects = p.changes.map(c => {
+    if (c.field === 'schedule') return `采集时间（${p.timeZone}）：${Object.entries(c.after || {}).map(([day,times]) => `${day} ${times.join('、')}`).join('；') || '不定时采集'}`;
+    if (c.field === 'enabled') return c.after ? '启用后按计划采集' : '停止自动采集';
+    if (c.field === 'collectorSkillIds') return `采集来源：${p.sources.map(s => s.name || s.id).join('、') || '无'}`;
+    if (['prompt','tone'].includes(c.field)) return `${labels[c.field]}：${c.after || '清空（使用默认）'}`;
+    return `${labels[c.field] || c.field}：${typeof c.after === 'boolean' ? (c.after ? '是' : '否') : c.after ?? '无'}`;
+  });
+  const warnings = p.warnings.map((message, i) => ({ code: `operation_notice_${i+1}`, message }));
+  if (['channel.delete','follow.cancel'].includes(operation)) warnings.push({ code:'history_retained', message:'已有运行和日报历史保留' });
+  if (['channel.unsubscribe','channel.delete'].includes(operation) && p.target.id === snapshot.sourceChannel?.id) warnings.push({ code:'brief_access_will_end', message:'操作成功后将无法访问本日报及其私人对话' });
+  return { summary:`${verbs[operation]}「${p.target.name}」，可以吗？`, effects, warnings };
+}
+function checkpointMatches(execution, row) {
+  const checkpoint = parse(execution.checkpoint_json);
+  if (execution.waiting_request_id !== row.id || !row.tool_call_id || !Array.isArray(checkpoint)) return false;
+  const calls = checkpoint.flatMap(m => m?.role === 'assistant' && Array.isArray(m.content) ? m.content.filter(c => c?.type === 'toolCall' && c.id === row.tool_call_id && c.name === 'propose_action') : []);
+  if (calls.length !== 1) return false;
+  try { return calls[0].arguments?.operation === row.operation && JSON.stringify(payloadFor(row.operation,calls[0].arguments?.payload)) === row.payload_json; }
+  catch { return false; }
+}
+function validateFixed(db, access, row) {
+  const payload = payloadFor(row.operation, parse(row.payload_json));
+  const snapshot = baseline(db, access, row.operation, payload, { checkQuota:false });
+  if (versionedBaseline(snapshot) !== versionedBaseline(parse(row.baseline_json, {}))) throw fail('proposal_stale',409);
+  if (['channel.create','follow.create'].includes(row.operation) && !snapshot.followLink) quota(db, access.user);
+  return { payload, snapshot };
+}
+
+/** Durable model-facing wait boundary. Never performs the proposed business action. */
+export function requestAskApproval(db, { userId, conversationId, executionId, workerToken, toolCallId, operation, payload, checkpoint }) {
+  ensure(db);
+  identifier(toolCallId);
+  if (!Array.isArray(checkpoint) || Buffer.byteLength(JSON.stringify(checkpoint)) > 750000) throw fail('invalid_approval_checkpoint');
+  const normalized = payloadFor(operation,payload);
+  return transaction(db, () => {
+    const access = assertAskAccess(db,userId,conversationId);
+    activeExecution(db,conversationId,executionId);
+    const execution = db.prepare('SELECT * FROM ask_executions WHERE id=?').get(executionId);
+    if (!workerToken || execution.worker_token !== workerToken) throw fail('execution_not_active',409);
+    // A model continuation is NOT a new human instruction. No repeated denial,
+    // expired request, successful write, or second tool may reuse the same grant.
+    if (db.prepare("SELECT 1 FROM ask_proposals WHERE execution_id=? AND operation=? AND payload_json=? AND (decision IS NOT NULL OR status IN ('expired','invalidated'))").get(executionId,operation,JSON.stringify(normalized))) throw fail('approval_already_resolved',409);
+    if (db.prepare("SELECT 1 FROM ask_proposals WHERE conversation_id=? AND status='pending' AND tool_call_id IS NOT NULL").get(conversationId)) throw fail('approval_already_waiting',409);
+    const snapshot = baseline(db,access,operation,normalized);
+    const presentation = approvalPresentation(operation,snapshot), proposalId = id('aprop');
+    db.prepare("INSERT INTO ask_proposals(id,conversation_id,execution_id,operation,payload_json,baseline_json,status,expires_at,created_at,tool_call_id,summary,effects_json,warnings_json) VALUES(?,?,?,?,?,?,'pending',?,?,?,?,?,?)").run(proposalId,conversationId,executionId,operation,JSON.stringify(normalized),JSON.stringify(snapshot),new Date(Date.now()+15*60000).toISOString(),now(),toolCallId,presentation.summary,JSON.stringify(presentation.effects),JSON.stringify(presentation.warnings));
+    const binding = {waiting_request_id:proposalId,checkpoint_json:JSON.stringify(checkpoint)};
+    if (!checkpointMatches(binding,db.prepare('SELECT * FROM ask_proposals WHERE id=?').get(proposalId))) throw fail('approval_scope_mismatch',404);
+    if (!pauseAskExecution(db,executionId,workerToken,{proposalId,toolCallId,checkpoint})) throw fail('execution_not_active',409);
+    const row=db.prepare('SELECT * FROM ask_proposals WHERE id=?').get(proposalId);
+    audit(db,userId,row,'proposed'); event(db,row,'approval.requested',{proposal:dto(row)});
+    return dto(row);
+  });
+}
+
+/** Authenticated decision only; apply is exclusively a leased worker operation. */
+export function decideAskAction(db, { userId, conversationId, proposalId, decision, requestId, expectedVersion }) {
+  ensure(db); identifier(proposalId);
+  if (!['approve','reject'].includes(decision)) throw fail('invalid_decision');
+  if (typeof requestId !== 'string' || !requestId.trim() || requestId.length>128 || /[\u0000-\u001f\u007f]/u.test(requestId)) throw fail('invalid_request_id');
+  if (!Number.isSafeInteger(expectedVersion) || expectedVersion<1) throw fail('invalid_expected_version');
+  return transaction(db,()=>{
+    const access=assertAskAccess(db,userId,conversationId);
+    let row=db.prepare('SELECT * FROM ask_proposals WHERE id=? AND conversation_id=?').get(proposalId,conversationId);
+    if(!row || !row.tool_call_id) throw fail('not_found',404);
+    const previous=db.prepare('SELECT * FROM ask_decisions WHERE actor=? AND conversation_id=? AND request_id=?').get(userId,conversationId,requestId);
+    if(previous) {
+      if(previous.proposal_id!==proposalId || previous.decision!==decision || previous.expected_version!==expectedVersion) throw fail('request_id_conflict',409);
+      return {...parse(previous.receipt_json),reused:true};
+    }
+    const remember=receipt=>{
+      db.prepare('INSERT INTO ask_decisions(actor,conversation_id,proposal_id,request_id,decision,expected_version,receipt_json) VALUES(?,?,?,?,?,?,?)').run(userId,conversationId,proposalId,requestId,decision,expectedVersion,JSON.stringify(receipt));
+      return receipt;
+    };
+    if(row.decision_request_id) {
+      const winner=db.prepare('SELECT receipt_json FROM ask_decisions WHERE actor=? AND conversation_id=? AND request_id=?').get(row.decided_by,conversationId,row.decision_request_id);
+      if (!winner) throw fail('approval_receipt_missing',409);
+      return remember({...parse(winner.receipt_json),reused:true});
+    }
+    if(row.status==='pending' && expectedVersion!==row.version) throw fail('proposal_version_conflict',409);
+    let execution=db.prepare('SELECT * FROM ask_executions WHERE id=? AND conversation_id=?').get(row.execution_id,conversationId);
+    let reason=null;
+    if(row.status!=='pending') reason=parse(row.result_json)?.reason || parse(row.result_json)?.code || 'proposal_not_pending';
+    else if(!execution || execution.cancel_requested_at || execution.status!=='waiting_approval') reason='execution_stopped';
+    else if(!checkpointMatches(execution,row)) throw fail('approval_scope_mismatch',404);
+    else if(!Number.isFinite(Date.parse(row.expires_at)) || Date.parse(row.expires_at)<=Date.now()) reason='proposal_expired';
+    else if(decision==='approve') {
+      try { validateFixed(db,access,row); } catch(error) { if(!error.code) throw error; reason=error.code==='channel_quota_exceeded'?error.code:'proposal_stale'; }
+    }
+    if(reason) {
+      if(row.status==='pending') {
+        const status=reason==='proposal_expired'?'expired':'invalidated';
+        db.prepare("UPDATE ask_proposals SET status=?,action_status='skipped',result_json=?,version=version+1 WHERE id=?").run(status,JSON.stringify({decision:null,status:'skipped',reason,result:null}),row.id);
+        row=db.prepare('SELECT * FROM ask_proposals WHERE id=?').get(row.id);
+        event(db,row,'approval.action_skipped',{proposal:dto(row)});
+        if(execution?.status==='waiting_approval' && !execution.cancel_requested_at && checkpointMatches(execution,row)) {
+          db.prepare("UPDATE ask_executions SET status='queued',resume_reason=?,updated_at=? WHERE id=?").run(reason==='proposal_expired'?'approval_expired':'approval_invalidated',now(),execution.id);
+          execution=db.prepare('SELECT * FROM ask_executions WHERE id=?').get(execution.id);
+          event(db,row,'execution.resumed',{execution:executionDTO(execution)});
+        }
+      }
+      return remember({proposal:dto(row),execution:execution?executionDTO(execution):null,decisionMessage:null,reused:false,code:reason});
+    }
+    const t=now();
+    db.prepare("UPDATE ask_proposals SET status=?,decision=?,version=version+1,action_status='queued',decision_request_id=?,decided_by=?,decided_at=? WHERE id=? AND status='pending'").run(decision==='approve'?'approved':'rejected',decision,requestId,userId,t,row.id);
+    const message=appendAskMessage(db,conversationId,{executionId:execution.id,role:'user',kind:'approval_decision',proposalId:row.id,decision,text:decision==='approve'?'同意':'拒绝'});
+    db.prepare("UPDATE ask_executions SET status='queued',resume_reason='approval_decision',updated_at=? WHERE id=?").run(t,execution.id);
+    row=db.prepare('SELECT * FROM ask_proposals WHERE id=?').get(row.id); execution=db.prepare('SELECT * FROM ask_executions WHERE id=?').get(execution.id);
+    const receipt={proposal:dto(row),execution:executionDTO(execution),decisionMessage:message,reused:false};
+    event(db,row,'approval.decided',{proposal:receipt.proposal,requestId,decisionMessage:message});
+    event(db,row,'message.created',{message}); event(db,row,'execution.resumed',{execution:receipt.execution});
+    audit(db,userId,row,'decided'); return remember(receipt);
+  });
+}
+
+/** Actor identity + proposal ownership ONLY; deliberately never reads brief/history. */
+export function readAskApprovalReceipt(db,{userId,conversationId,proposalId}) {
+  const row=db.prepare(`SELECT p.id,p.conversation_id,p.execution_id,p.status,p.decision,p.action_status,p.result_json,p.version,p.applied_at
+    FROM ask_proposals p JOIN ask_conversations c ON c.id=p.conversation_id JOIN users u ON u.id=c.user_id
+    WHERE p.id=? AND p.conversation_id=? AND c.user_id=? AND u.deleted_at IS NULL`).get(proposalId,conversationId,userId);
+  if(!row) throw fail('not_found',404);
+  const result=parse(row.result_json);
+  return {id:row.id,conversationId:row.conversation_id,executionId:row.execution_id,status:row.status,decision:row.decision,actionStatus:row.action_status,version:row.version,appliedAt:row.applied_at,
+    result:result?{decision:result.decision??null,status:result.status,reason:result.reason??null,result:result.result?{...(result.result.channelId?{channelId:result.result.channelId}:{}),...(typeof result.result.subscribed==='boolean'?{subscribed:result.result.subscribed}:{})}:null,accessLost:result.accessLost===true}:null};
+}
+
+/** Local fixed action + applied receipt commit atomically, and can never be replayed. */
+export function applyAskApproval(db,{userId,conversationId,executionId,workerToken}) {
+  ensure(db);
+  return transaction(db,()=>{
+    const execution=db.prepare('SELECT e.*,c.user_id FROM ask_executions e JOIN ask_conversations c ON c.id=e.conversation_id WHERE e.id=? AND e.conversation_id=? AND c.user_id=?').get(executionId,conversationId,userId);
+    if(!execution) throw fail('not_found',404);
+    if(execution.status!=='running' || !workerToken || execution.worker_token!==workerToken || !Number.isFinite(Date.parse(execution.lease_until)) || Date.parse(execution.lease_until)<=Date.now() || execution.cancel_requested_at) throw fail('execution_not_active',409);
+    let row=db.prepare('SELECT * FROM ask_proposals WHERE id=? AND execution_id=? AND conversation_id=?').get(execution.waiting_request_id,executionId,conversationId);
+    if(!row || !checkpointMatches(execution,row)) throw fail('approval_scope_mismatch',404);
+    const access=assertAskAccess(db,userId,conversationId);
+    if(row.applied_at) return {proposal:dto(row),toolCallId:row.tool_call_id,toolResult:parse(row.result_json),accessLost:parse(row.result_json)?.accessLost===true};
+    let toolResult, accessLost=false;
+    if(row.decision) {
+      const grant=db.prepare('SELECT * FROM ask_decisions WHERE actor=? AND conversation_id=? AND proposal_id=? AND request_id=?').get(userId,conversationId,row.id,row.decision_request_id);
+      const approved=parse(grant?.receipt_json)?.proposal;
+      if(!grant || grant.decision!==row.decision || row.decided_by!==userId || !approved || approved.version!==row.version || approved.toolCallId!==row.tool_call_id || approved.executionId!==executionId || approved.operation!==row.operation || JSON.stringify(approved.payload)!==row.payload_json) throw fail('approval_scope_mismatch',404);
+    }
+    if(row.decision==='reject') toolResult={decision:'reject',status:'skipped',reason:'user_denied',result:null};
+    else if(['expired','invalidated'].includes(row.status)) toolResult=parse(row.result_json) || {decision:row.decision,status:'skipped',reason:'proposal_expired',result:null};
+    else if(row.status!=='approved' || row.decision!=='approve' || !row.decided_by || row.decided_by!==userId || !row.decision_request_id) throw fail('approval_not_decided',409);
+    else if(!Number.isFinite(Date.parse(row.expires_at)) || Date.parse(row.expires_at)<=Date.now()) toolResult={decision:'approve',status:'skipped',reason:'proposal_expired',result:null};
+    else {
+      try {
+        const {payload,snapshot}=validateFixed(db,access,row);
+        event(db,row,'approval.action_started',{proposalId:row.id,actionStatus:'running'});
+        // Savepoint protects against domain functions that perform several SQL writes
+        // before a validation/constraint failure. Receipt lives in the outer txn.
+        const result=transaction(db,()=>apply(db,access,row,payload,snapshot));
+        accessLost=['channel.unsubscribe','channel.delete'].includes(row.operation) && payload.channelId===snapshot.sourceChannel?.id;
+        toolResult={decision:'approve',status:'succeeded',result, ...(accessLost?{accessLost:true}:{})};
+      } catch(error) {
+        if(!error.code && !String(error.errcode||'').length) throw error;
+        toolResult={decision:'approve',status:'failed',reason:error.code==='channel_quota_exceeded'?'channel_quota_exceeded':error.code==='not_found'?'access_revoked':'proposal_stale',result:null};
+      }
+    }
+    const appliedAt=now();
+    db.prepare('UPDATE ask_proposals SET action_status=?,result_json=?,applied_at=?,version=version+1 WHERE id=? AND applied_at IS NULL').run(toolResult.status,JSON.stringify(toolResult),appliedAt,row.id);
+    // Reuse the already-authorized row; after access loss do not SELECT a full
+    // proposal again, since its pinned baseline can contain private source data.
+    row={...row,action_status:toolResult.status,result_json:JSON.stringify(toolResult),applied_at:appliedAt,version:row.version+1};
+    for (const activity of db.prepare("SELECT id,tool_name FROM ask_activities WHERE execution_id=? AND status='waiting_approval'").all(executionId)) {
+      const activityStatus=toolResult.status==='failed'?'failed':'completed';
+      db.prepare('UPDATE ask_activities SET status=?,finished_at=? WHERE id=?').run(activityStatus,appliedAt,activity.id);
+      event(db,row,'activity.finished',{id:activity.id,toolName:activity.tool_name,status:activityStatus});
+    }
+    audit(db,userId,row,toolResult.status,toolResult.result);
+    event(db,row,`approval.action_${toolResult.status}`,{proposal:accessLost?readAskApprovalReceipt(db,{userId,conversationId,proposalId:row.id}):dto(row)});
+    if(accessLost) {
+      // The known fixed operation removed current-source access. No access guard,
+      // history read, context read, model call, or full proposal may follow it.
+      db.prepare("UPDATE ask_executions SET status='completed',worker_token=NULL,lease_until=NULL,updated_at=? WHERE id=?").run(now(),executionId);
+      db.prepare("UPDATE ask_activities SET status='completed',finished_at=? WHERE execution_id=? AND status IN ('running','waiting_approval')").run(now(),executionId);
+      event(db,row,'execution.completed',{executionId,status:'completed',accessLost:true});
+    }
+    return {proposal:accessLost?readAskApprovalReceipt(db,{userId,conversationId,proposalId:row.id}):dto(row),toolCallId:row.tool_call_id,toolResult,accessLost};
+  });
 }
