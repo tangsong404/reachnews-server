@@ -1,6 +1,6 @@
 # Ask 后端 API 与前端接入 · 2026-12-03
 
-> **版本提示：本文记录生产3ae16e0的v1契约。** 新版持久审批闭环及后台Ask提示词编辑正在本地开发、尚未部署，前端后续应按 [审批v2契约](<ask-approval-v2-api.md>) 与对应Schema／fixture联调。v1“decision返回200并直接apply”不能被当作v2授权暂停／恢复能力；客户端必须检查protocolVersion/capabilities，不静默fallback。
+> **版本提示：本文记录生产3ae16e0的v1契约。** 新版持久审批闭环及后台Ask提示词编辑已于18:07部署82d3977，前端现在应按 [审批v2契约](<ask-approval-v2-api.md>) 与对应Schema／fixture联调。v1“decision返回200并直接apply”不能被当作v2授权暂停／恢复能力；客户端必须检查protocolVersion/capabilities，不静默fallback。
 
 状态：**2026-12-03 08:13 已部署生产，固定发布3ae16e0**，发布与验证记录见 [Ask部署记录](<ask-deployment-2026-12-03.md>)。配套产品形态见 [Ask UI 设计](<ask-ui-design.md>) v1.1；本文是后端实际实现契约，不代表前端已接入。
 

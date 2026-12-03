@@ -1,6 +1,6 @@
 # Ask approval v2：前端交付契约
 
-> **本地实现交接，尚未部署。当前 production `3ae16e0` 仍为 v1，不能按本协议调用。** 本轮不授权 deploy、生产迁移、生产调用或真实模型调用。本文依据本仓库当前 source，而不是把旧建议 handoff 当成已实现协议。合成 fixture 是规范样例，不是生产观测或线上验收证据。客户端须等待双方联调和独立部署授权。
+> **2026-12-03 18:07 已按用户授权部署 production `82d3977`，当前支持protocolVersion 2。** 部署记录见 [发布验证](<ask-approval-v2-deployment-2026-12-03.md>)。本文为实际接口契约；合成fixture是规范样例，不是生产模型验收证据。客户端仍需按capabilities识别协议，不能fallback旧v1直接apply。
 
 ## 1. 正式 Schema 与使用方式
 
