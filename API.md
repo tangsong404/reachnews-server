@@ -217,9 +217,9 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 
 ### Ask
 
-> **开发候选v3（尚未部署）：** 每用户唯一长期Agent、存档／清空／归档／还原、个人说明、独立Agent状态与同执行多气泡协议见 [Ask Agent v3](<docs/ask-agent-v3-api.md>)。旧日报入口在v3为同一Agent的兼容入口，不额外创建日报Agent；生产当前仍为下述v2。
+> **当前生产23acfbd／protocolVersion 3（12月4日20:05已部署）：** 每用户唯一长期Agent、存档／清空／归档／还原、个人说明、独立Agent状态与同执行多气泡协议见 [Ask Agent v3](<docs/ask-agent-v3-api.md>)。旧日报入口为同一Agent的兼容入口，不额外创建日报Agent；下述v1/v2为历史协议，当前前端以v3及capabilities为准。
 
-> **当前生产82d3977／protocolVersion 2（12月3日18:07已部署）：** 持久授权等待／恢复与Ask提示词后台编辑已上线，正式契约见 [审批闭环接口](<docs/ask-approval-v2-api.md>)。decision必须requestId+expectedVersion，202记录决定并恢复原execution，不再HTTP直接apply。以下旧说明为v1历史，前端以v2契约及capabilities为准。
+> **历史发布82d3977／protocolVersion 2（12月3日18:07）：** 持久授权等待／恢复与Ask提示词后台编辑已上线，正式契约见 [审批闭环接口](<docs/ask-approval-v2-api.md>)。decision必须requestId+expectedVersion，202记录决定并恢复原execution，不再HTTP直接apply。以下旧说明为v1历史，前端以v2契约及capabilities为准。
 
 **2026-12-03已部署3ae16e0：** 私人持久 Ask 已替代旧的共享占位回复，完整接入契约见 [Ask 后端 API](<docs/ask-backend-api.md>)。前端需联动升级，不可沿用旧201即时answer形状。
 

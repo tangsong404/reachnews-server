@@ -1,6 +1,6 @@
-# Ask Agent v3：本地源码 API / 前端交付契约
+# Ask Agent v3：API / 前端交付契约
 
-> 本文描述本轮 **本地 v3 实现**，不是上线公告。生产仍为已部署的 `82d3977` / approval v2；本轮不部署、不修改生产配置、不调用真实模型。客户端必须检查服务端 `protocolVersion` / capabilities，不能因为本文存在就假定生产已支持 v3。
+> **2026-12-04 20:05 已按用户授权部署 `23acfbd`，生产支持protocolVersion 3。** 发布与验证记录见 [用户级Ask v3部署](<ask-agent-v3-deployment-2026-12-04.md>)。本文为实际后端契约，客户端仍需按capabilities接入，不能把后端上线等同于前端页面已完成。此次上线未触发真实模型请求。
 
 ## 1. 范围与实体
 
@@ -150,9 +150,9 @@ fixture 共 **10 cases / 31 HTTP steps**，覆盖 SAVE后继续、独立CLEAR、
 
 本轮文档校验仅使用已安装工具，不安装依赖。两个JSON均通过 `JSON.parse`；**71 definitions / 153处本地 `$ref`** 全闭合，schema仅80行（每个definition紧凑一行）。**31个完整response、15个请求body、6个query和9个结构负例**通过校验；负例含boolean isFinal、伪造state.timestamp、私有prompt泄漏、numeric snapshot cursor及缺必填nullable。环境预装 Python `jsonschema 2.6.0`，实际执行的是 **Draft4 validator + const / if 条件扩展**，date-time启用FormatChecker；各definition另作Draft4公共结构meta-check，仅为该检查移除Draft2020合法的空required数组。**未运行原生Draft2020-12 metaschema引擎**，不夸大兼容覆盖为正式原生2020认证。Schema不替代鉴权、busy/generation、事务幂等及外部文件完整性执行测试。`git diff --check`通过。后端最终全量回归 **606/606通过，0失败／取消／跳过**（以dsh身份执行；临时数据库与本地可控模型桩）。新版Agent HTTP/runtime专项10/10、兼容HTTP与审批恢复组合38/38通过，涵盖跨用户隔离、同一Agent跨日报、存档文件哈希/FD/并发、还原后的assistant真实历史角色、提示词冻结与私有字段不出回执、分段气泡及独立状态游标、来源撤权和只读旧上下文。源码语法与git diff --check通过。独立只读安全审查发现的旧入口仍建日报Agent、无来源后续撤订缺失失权警告均已修复并有回归；额外修复了snapshot cursor类型及还原assistant上下文遗漏。以上仍不是生产迁移或真实付费模型验收证据。
 
-### 部署前兼容检查（本轮未执行生产迁移）
+### 部署兼容检查（本次部署已核对无旧在途任务）
 
-候选版本部署前必须只读盘点生产旧 `kind="brief"` 会话中的 `queued|running|waiting_approval` 执行，并取得明确处置决定，不能仅因HTTP已拒绝新decision就假定已有队列不会被兼容worker领取。不得擅自重放旧工作、迁移grant、把旧pending授权复制到主Agent，或把来源历史自动混入新上下文；结果未知时先核对原execution / 持久receipt。本轮只交付本地源码契约与合成fixture，**没有实施生产数据迁移、队列清理、取消或部署**。
+候选版本部署前必须只读盘点生产旧 `kind="brief"` 会话中的 `queued|running|waiting_approval` 执行，并取得明确处置决定，不能仅因HTTP已拒绝新decision就假定已有队列不会被兼容worker领取。不得擅自重放旧工作、迁移grant、把旧pending授权复制到主Agent，或把来源历史自动混入新上下文；结果未知时先核对原execution / 持久receipt。开发阶段仅本地实现；随后用户授权部署，已验证生产副本及正式迁移原44表数据保全、无在途任务且未清理或重放旧授权。固定release专项52/52通过，线上Agent/状态/存档列表/兼容入口核验通过，未发送消息或触发真实模型；合成fixture仍不当作生产模型证据，详见部署记录。
 
 ## 10. 外部概念来源与许可边界
 
