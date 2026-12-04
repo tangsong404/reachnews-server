@@ -32,7 +32,7 @@ function camel(row) {
 }
 function executionDto(row) {
   if (!row) return null;
-  const { worker_token, checkpoint_json, ...safe } = row;
+  const { worker_token, checkpoint_json, personal_prompt, ...safe } = row;
   return camel(safe);
 }
 function eventDto(row) {
@@ -59,7 +59,8 @@ function checkExecutionScope(db, conversationId, executionId) {
 export function ensureAskSchema(db) {
   return atomic(db, () => { db.exec(`
 CREATE TABLE IF NOT EXISTS ask_conversations (
- id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), brief_id TEXT NOT NULL REFERENCES briefs(id),
+ id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), brief_id TEXT REFERENCES briefs(id),
+ kind TEXT NOT NULL DEFAULT 'brief' CHECK(kind IN ('brief','agent')),
  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(user_id,brief_id));
 CREATE TABLE IF NOT EXISTS ask_messages (
  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), execution_id TEXT,
@@ -78,7 +79,7 @@ CREATE TABLE IF NOT EXISTS ask_activities (
  tool_name TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, args_json TEXT NOT NULL DEFAULT '{}',
  result_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, finished_at TEXT);
 CREATE TABLE IF NOT EXISTS ask_artifacts (
- id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), execution_id TEXT NOT NULL REFERENCES ask_executions(id),
+ id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), execution_id TEXT REFERENCES ask_executions(id),
  path TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ask_transcripts (
  execution_id TEXT PRIMARY KEY REFERENCES ask_executions(id), messages_json TEXT NOT NULL);
@@ -121,15 +122,64 @@ CREATE INDEX IF NOT EXISTS idx_ask_proposals_conversation ON ask_proposals(conve
       // Only reset the deferred counter AFTER checking the actual complete graph.
       db.exec(`PRAGMA defer_foreign_keys=OFF; PRAGMA defer_foreign_keys=${deferred ? 'ON' : 'OFF'}`);
     }
+    // Same safe replacement technique as the execution CHECK migration above.
+    // Never rename the original: SQLite would rewrite every child FK to that name.
+    const conversationColumns = db.prepare('PRAGMA table_info(ask_conversations)').all();
+    if (conversationColumns.find(c => c.name === 'brief_id')?.notnull) {
+      const original = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='ask_conversations'").get().sql;
+      const replacement = original.replace(/CREATE TABLE\s+(?:"ask_conversations"|ask_conversations)/i, 'CREATE TABLE ask_conversations_v3')
+        .replace(/((?:"brief_id"|`brief_id`|\[brief_id\]|\bbrief_id\b)\s+TEXT\s+)NOT\s+NULL\s*/i, '$1');
+      if (replacement === original || /(?:"brief_id"|`brief_id`|\[brief_id\]|\bbrief_id\b)\s+TEXT\s+NOT\s+NULL/i.test(replacement)) throw fail(500, 'ask_migration_unsupported_schema');
+      const dependent = db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name='ask_conversations' AND type IN ('index','trigger') AND sql IS NOT NULL").all();
+      for (const table of db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()) {
+        const quoted = table.name.replaceAll('"','""');
+        if (db.prepare(`PRAGMA foreign_key_list("${quoted}")`).all().some(fk => fk.table === 'ask_conversations' && !['NO ACTION','RESTRICT'].includes(fk.on_delete))) throw fail(500, 'ask_migration_unsafe_foreign_key');
+      }
+      const deferred = db.prepare('PRAGMA defer_foreign_keys').get().defer_foreign_keys;
+      db.exec('PRAGMA defer_foreign_keys=ON');
+      db.exec(replacement);
+      if (db.prepare('PRAGMA table_info(ask_conversations_v3)').all().find(c => c.name === 'brief_id')?.notnull) throw fail(500, 'ask_migration_unsupported_schema');
+      const columns = conversationColumns.map(c => `"${c.name.replaceAll('"','""')}"`).join(',');
+      db.exec(`INSERT INTO ask_conversations_v3(rowid,${columns}) SELECT rowid,${columns} FROM ask_conversations; DROP TABLE ask_conversations; ALTER TABLE ask_conversations_v3 RENAME TO ask_conversations;`);
+      for (const { sql } of dependent) db.exec(sql);
+      if (db.prepare('PRAGMA foreign_key_check').all().length) throw fail(500, 'ask_migration_foreign_key');
+      db.exec(`PRAGMA defer_foreign_keys=OFF; PRAGMA defer_foreign_keys=${deferred ? 'ON' : 'OFF'}`);
+    }
+    // Restored artifacts are inert files: do not manufacture runnable executions.
+    const artifactColumns = db.prepare('PRAGMA table_info(ask_artifacts)').all();
+    if (artifactColumns.find(c => c.name === 'execution_id')?.notnull) {
+      const original = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='ask_artifacts'").get().sql;
+      const replacement = original.replace(/CREATE TABLE\s+(?:"ask_artifacts"|ask_artifacts)/i, 'CREATE TABLE ask_artifacts_v3')
+        .replace(/((?:"execution_id"|`execution_id`|\[execution_id\]|\bexecution_id\b)\s+TEXT\s+)NOT\s+NULL\s*/i, '$1');
+      if (replacement === original || /(?:"execution_id"|`execution_id`|\[execution_id\]|\bexecution_id\b)\s+TEXT\s+NOT\s+NULL/i.test(replacement)) throw fail(500, 'ask_migration_unsupported_schema');
+      const dependent = db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name='ask_artifacts' AND type IN ('index','trigger') AND sql IS NOT NULL").all();
+      for (const table of db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()) {
+        const quoted = table.name.replaceAll('"','""');
+        if (db.prepare(`PRAGMA foreign_key_list("${quoted}")`).all().some(fk => fk.table === 'ask_artifacts' && !['NO ACTION','RESTRICT'].includes(fk.on_delete))) throw fail(500, 'ask_migration_unsafe_foreign_key');
+      }
+      const deferred = db.prepare('PRAGMA defer_foreign_keys').get().defer_foreign_keys;
+      db.exec('PRAGMA defer_foreign_keys=ON');
+      db.exec(replacement);
+      if (db.prepare('PRAGMA table_info(ask_artifacts_v3)').all().find(c => c.name === 'execution_id')?.notnull) throw fail(500, 'ask_migration_unsupported_schema');
+      const columns = artifactColumns.map(c => `"${c.name.replaceAll('"','""')}"`).join(',');
+      db.exec(`INSERT INTO ask_artifacts_v3(rowid,${columns}) SELECT rowid,${columns} FROM ask_artifacts; DROP TABLE ask_artifacts; ALTER TABLE ask_artifacts_v3 RENAME TO ask_artifacts;`);
+      for (const { sql } of dependent) db.exec(sql);
+      if (db.prepare('PRAGMA foreign_key_check').all().length) throw fail(500, 'ask_migration_foreign_key');
+      db.exec(`PRAGMA defer_foreign_keys=OFF; PRAGMA defer_foreign_keys=${deferred ? 'ON' : 'OFF'}`);
+    }
     for (const [table, columns] of Object.entries({
-      ask_executions: { waiting_request_id: 'TEXT', resume_reason: 'TEXT', checkpoint_json: "TEXT NOT NULL DEFAULT '[]'" },
-      ask_messages: { kind: "TEXT NOT NULL DEFAULT 'text'", proposal_id: 'TEXT', decision: 'TEXT' },
+      ask_conversations: { kind: "TEXT NOT NULL DEFAULT 'brief' CHECK(kind IN ('brief','agent'))" },
+      ask_executions: { context_generation: 'INTEGER', source_brief_id: 'TEXT REFERENCES briefs(id)', personal_prompt: "TEXT NOT NULL DEFAULT ''", personal_prompt_version: 'INTEGER NOT NULL DEFAULT 0', waiting_request_id: 'TEXT', resume_reason: 'TEXT', checkpoint_json: "TEXT NOT NULL DEFAULT '[]'" },
+      ask_messages: { segment_seq: 'INTEGER', is_final: 'INTEGER', kind: "TEXT NOT NULL DEFAULT 'text'", proposal_id: 'TEXT', decision: 'TEXT' },
       ask_proposals: { tool_call_id: 'TEXT', summary: 'TEXT', effects_json: "TEXT NOT NULL DEFAULT '[]'", warnings_json: "TEXT NOT NULL DEFAULT '[]'", version: 'INTEGER NOT NULL DEFAULT 1', decision: 'TEXT', action_status: "TEXT NOT NULL DEFAULT 'not_started'", decision_request_id: 'TEXT', decided_by: 'TEXT', applied_at: 'TEXT' },
     })) {
       const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
       for (const [name, type] of Object.entries(columns)) if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
     }
-    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_ask_execution_tool_call ON ask_proposals(execution_id,tool_call_id) WHERE tool_call_id IS NOT NULL;
+    db.exec(`CREATE TABLE IF NOT EXISTS ask_context_sources (
+      conversation_id TEXT NOT NULL REFERENCES ask_conversations(id), brief_id TEXT NOT NULL REFERENCES briefs(id),
+      PRIMARY KEY(conversation_id,brief_id));
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ask_execution_tool_call ON ask_proposals(execution_id,tool_call_id) WHERE tool_call_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS ask_decisions (
       actor TEXT NOT NULL REFERENCES users(id), conversation_id TEXT NOT NULL REFERENCES ask_conversations(id),
       proposal_id TEXT NOT NULL REFERENCES ask_proposals(id), request_id TEXT NOT NULL, decision TEXT NOT NULL,
@@ -140,9 +190,33 @@ CREATE INDEX IF NOT EXISTS idx_ask_proposals_conversation ON ask_proposals(conve
 export function assertAskAccess(db, userId, conversationId) {
   const row = db.prepare('SELECT * FROM ask_conversations WHERE id=? AND user_id=?').get(conversationId, userId);
   if (!row) throw fail(404, 'not_found');
-  const { user, brief } = visibleUserBrief(db, userId, row.brief_id);
+  const user = db.prepare('SELECT * FROM users WHERE id=? AND deleted_at IS NULL').get(userId);
+  if (!user) throw fail(404, 'not_found');
+  const brief = row.brief_id == null ? null : visibleUserBrief(db, userId, row.brief_id).brief;
+  if ((row.kind === 'agent') !== (row.brief_id == null)) throw fail(500, 'ask_context_invalid');
+  for (const source of db.prepare('SELECT brief_id FROM ask_context_sources WHERE conversation_id=?').all(conversationId)) {
+    if (!liveBrief(db, source.brief_id, userId)) throw fail(403, 'source_access_revoked');
+  }
   return { conversation: camel(row), brief, user };
 }
+/** Re-resolve the execution's frozen source, never a conversation's latest source. */
+export function assertAskExecutionAccess(db, userId, conversationId, executionId) {
+  const access = assertAskAccess(db, userId, conversationId);
+  const execution = db.prepare('SELECT * FROM ask_executions WHERE id=? AND conversation_id=?').get(executionId, conversationId);
+  if (!execution) throw fail(404, 'not_found');
+  if (access.conversation.kind === 'agent') {
+    const agent = db.prepare('SELECT active_conversation_id,context_generation FROM ask_agents WHERE user_id=?').get(userId);
+    if (!agent || agent.active_conversation_id !== conversationId || execution.context_generation !== agent.context_generation) throw fail(409, 'ask_context_inactive');
+  }
+  const sourceId = execution.source_brief_id ?? (access.conversation.kind === 'brief' ? access.conversation.briefId : null);
+  if (sourceId == null) return { ...access, brief: null };
+  if (access.conversation.kind === 'agent' && !db.prepare('SELECT 1 FROM ask_context_sources WHERE conversation_id=? AND brief_id=?').get(conversationId, sourceId)) throw fail(403, 'source_access_revoked');
+  if (access.conversation.kind === 'brief' && sourceId !== access.conversation.briefId) throw fail(403, 'source_access_revoked');
+  const brief = liveBrief(db, sourceId, userId);
+  if (!brief) throw fail(403, 'source_access_revoked');
+  return { ...access, brief };
+}
+
 export function getAskConversation(db, userId, briefId) {
   return atomic(db, () => {
     visibleUserBrief(db, userId, briefId);
@@ -151,12 +225,13 @@ export function getAskConversation(db, userId, briefId) {
     return camel(db.prepare('SELECT * FROM ask_conversations WHERE user_id=? AND brief_id=?').get(userId, briefId));
   });
 }
-function addMessage(db, conversationId, { executionId = null, role, text, status = 'completed', kind = 'text', proposalId = null, decision = null }) {
+function addMessage(db, conversationId, { executionId = null, role, text, status = 'completed', kind = 'text', proposalId = null, decision = null, segmentSeq = null, isFinal = null }) {
   if (!['user', 'assistant', 'system'].includes(role) || typeof text !== 'string') throw fail(400, 'invalid_message');
+  if ((segmentSeq !== null && (!Number.isSafeInteger(segmentSeq) || segmentSeq < 0)) || ![null, true, false, 0, 1].includes(isFinal)) throw fail(400, 'invalid_message_segment');
   checkExecutionScope(db, conversationId, executionId);
   const seq = db.prepare('SELECT COALESCE(MAX(seq),0)+1 AS seq FROM ask_messages WHERE conversation_id=?').get(conversationId).seq;
   const id = key('amsg'), t = stamp();
-  db.prepare('INSERT INTO ask_messages(id,conversation_id,execution_id,seq,role,text,status,created_at,kind,proposal_id,decision) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id, conversationId, executionId, seq, role, text, status, t, kind, proposalId, decision);
+  db.prepare('INSERT INTO ask_messages(id,conversation_id,execution_id,seq,role,text,status,created_at,kind,proposal_id,decision,segment_seq,is_final) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, conversationId, executionId, seq, role, text, status, t, kind, proposalId, decision, segmentSeq, isFinal == null ? null : Number(isFinal));
   db.prepare('UPDATE ask_conversations SET updated_at=? WHERE id=?').run(t, conversationId);
   return camel(db.prepare('SELECT * FROM ask_messages WHERE id=?').get(id));
 }
@@ -189,7 +264,7 @@ export function enqueueAskMessage(db, userId, briefId, { message, requestId } = 
     if (count >= 20) throw fail(429, 'queue_full');
     const msg = addMessage(db, conversation.id, { role: 'user', text: message });
     const id = key('aexec'), t = stamp();
-    db.prepare("INSERT INTO ask_executions(id,conversation_id,message_id,request_id,status,created_at,updated_at) VALUES(?,?,?,?,'queued',?,?)").run(id, conversation.id, msg.id, requestId, t, t);
+    db.prepare("INSERT INTO ask_executions(id,conversation_id,message_id,request_id,status,created_at,updated_at,source_brief_id) VALUES(?,?,?,?,'queued',?,?,?)").run(id, conversation.id, msg.id, requestId, t, t, briefId);
     db.prepare('UPDATE ask_messages SET execution_id=? WHERE id=?').run(id, msg.id);
     msg.executionId = id;
     const execution = executionDto(executionRow(db, id));
@@ -202,9 +277,13 @@ function cursor(value, fallback = 0) { return Number.isSafeInteger(value) && val
 /** `after` is the event id; messageAfter is an independent message seq cursor.
  * Every list has a separate numeric next* cursor and hasMore flag; limit is capped at 100. */
 export function readAskConversation(db, userId, briefId, options = {}) {
-  return atomic(db, () => {
-    const conversation = getAskConversation(db, userId, briefId);
-    assertAskAccess(db, userId, conversation.id);
+  return atomic(db, () => readContext(db, userId, getAskConversation(db, userId, briefId).id, options, 2));
+}
+export function readAskContext(db, userId, conversationId, options = {}) {
+  return atomic(db, () => readContext(db, userId, conversationId, options, 3));
+}
+function readContext(db, userId, conversationId, options, protocolVersion) {
+    const { conversation } = assertAskAccess(db, userId, conversationId);
     const limit = Math.max(1, Math.min(100, cursor(options.limit, 100)));
     const page = (table, column, after, dto) => {
       const rows = db.prepare(`SELECT rowid AS _cursor,* FROM ${table} WHERE conversation_id=? AND ${column}>? ORDER BY ${column} LIMIT ?`).all(conversation.id, cursor(after), limit + 1);
@@ -225,7 +304,7 @@ export function readAskConversation(db, userId, briefId, options = {}) {
       const { path, ...safe } = row; return camel(safe);
     });
     return {
-      protocolVersion: 2, capabilities: { approvalContinuation: true, askPromptEditable: true },
+      protocolVersion, capabilities: { approvalContinuation: true, askPromptEditable: true, ...(protocolVersion === 3 ? { persistentAgent: true, contextSnapshots: true, messageSegments: true } : {}) },
       conversation, messages: messages.items, events: events.items, executions: executions.items,
       activities: activities.items, proposals: proposals.items, artifacts: artifacts.items,
       nextEventId: events.next, nextMessageSeq: messages.next,
@@ -234,7 +313,6 @@ export function readAskConversation(db, userId, briefId, options = {}) {
       hasMore: { messages: messages.more, events: events.more, executions: executions.more,
         activities: activities.more, proposals: proposals.more, artifacts: artifacts.more },
     };
-  });
 }
 function markTerminal(db, row, status, error = null) {
   const t = stamp();
@@ -256,8 +334,11 @@ function markTerminal(db, row, status, error = null) {
   addEvent(db, row.conversation_id, row.id, `execution.${status}`, { executionId: row.id, status, error });
 }
 function canAccessExecution(db, row) {
-  try { ownedAccess(db, row.conversation_id); return true; }
-  catch (error) { if (error.code === 'not_found') return false; throw error; }
+  try {
+    const owner = db.prepare('SELECT user_id FROM ask_conversations WHERE id=?').get(row.conversation_id);
+    if (!owner) return false;
+    assertAskExecutionAccess(db, owner.user_id, row.conversation_id, row.id); return true;
+  } catch (error) { if (['not_found', 'source_access_revoked', 'ask_context_inactive'].includes(error.code)) return false; throw error; }
 }
 function validLease(row) { return row.lease_until && Number.isFinite(Date.parse(row.lease_until)) && Date.parse(row.lease_until) > Date.now(); }
 function leaseDuration(value) { return Number.isFinite(value) && value > 0 ? value : 30000; }
@@ -347,7 +428,8 @@ export function finishAskExecution(db, id, workerToken, { status = 'completed', 
     const safeError = status === 'failed' ? (error === 'access_revoked' ? 'access_revoked' : 'execution_failed') : null;
     if (status === 'completed' && assistantText !== undefined) {
       if (typeof assistantText !== 'string') throw fail(400, 'invalid_assistant_text');
-      const message = addMessage(db, row.conversation_id, { executionId: id, role: 'assistant', text: assistantText });
+      const segmentSeq = db.prepare('SELECT COALESCE(MAX(segment_seq),0)+1 AS seq FROM ask_messages WHERE execution_id=?').get(id).seq;
+      const message = addMessage(db, row.conversation_id, { executionId: id, role: 'assistant', text: assistantText, segmentSeq, isFinal: true });
       addEvent(db, row.conversation_id, id, 'message.created', { message });
     }
     if (allowed && status !== 'cancelled') {

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import {resolve, join, dirname, basename, extname} from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {Type} from 'typebox';
-import {assertAskAccess, appendAskEvent} from './ask-store.mjs';
+import {assertAskAccess, assertAskExecutionAccess, appendAskEvent} from './ask-store.mjs';
 import {readCollectorFile, writeCollectorFile} from './collector-files.mjs';
 
 const fail = (code, message, status = 400) => Object.assign(new Error(message), {code, status});
@@ -125,15 +125,15 @@ export const safeReadAskArtifact = readAskArtifact;
 
 export async function buildAskTools({db, userId, conversationId, executionId, signal, onActivity, checkActive, assertActive,
   workerToken, workspaceRoot} = {}) {
-  const access = assertAskAccess(db, userId, conversationId);
-  const briefId = access.brief.id, runId = access.brief.run_id;
-  const initialRows = references(db, access.brief), itemIds = new Set(initialRows.map(row => row.id));
+  const access = assertAskExecutionAccess(db, userId, conversationId, executionId);
+  const briefId = access.brief?.id ?? null, runId = access.brief?.run_id ?? null;
+  const initialRows = access.brief ? references(db, access.brief) : [], itemIds = new Set(initialRows.map(row => row.id));
   let disposed = false;
   let boundToken = workerToken;
   const guardNow = () => {
     if (disposed || signal?.aborted) throw fail('ask_cancelled', '执行已取消或关闭', 409);
-    const current = assertAskAccess(db, userId, conversationId);
-    if (current.brief.id !== briefId || current.brief.run_id !== runId) throw fail('ask_scope_changed', '日报范围已改变', 409);
+    const current = assertAskExecutionAccess(db, userId, conversationId, executionId);
+    if ((current.brief?.id ?? null) !== briefId || (current.brief?.run_id ?? null) !== runId) throw fail('ask_scope_changed', '日报范围已改变', 409);
     const execution = db.prepare('SELECT * FROM ask_executions WHERE id=? AND conversation_id=?').get(executionId, conversationId);
     const lease = Date.parse(execution?.lease_until);
     if (!execution || execution.status !== 'running' || execution.cancel_requested_at || typeof execution.worker_token !== 'string' || !execution.worker_token || !Number.isFinite(lease) || lease <= Date.now() || (boundToken !== undefined && execution.worker_token !== boundToken)) throw fail('ask_inactive', '执行已取消、结束或所有权已改变', 409);
@@ -165,7 +165,7 @@ export async function buildAskTools({db, userId, conversationId, executionId, si
   };
   await guard();
   const workspace = workspaceFor(conversationId, {workspaceRoot});
-  const liveRows = brief => references(db, brief).filter(row => itemIds.has(row.id));
+  const liveRows = brief => brief ? references(db, brief).filter(row => itemIds.has(row.id)) : [];
   const tool = (name, description, parameters, execute) => ({name, label: description, description, parameters,
     execute: async (_id, params = {}) => {
       try {
@@ -185,7 +185,7 @@ export async function buildAskTools({db, userId, conversationId, executionId, si
       }
     }});
   const tools = [
-    tool('get_brief', '读取当前日报正文与同次运行中实际引用的条目列表', object({}), async (_p, brief) => briefView(brief, liveRows(brief))),
+    tool('get_brief', '读取当前日报正文与同次运行中实际引用的条目列表', object({}), async (_p, brief) => brief ? briefView(brief, liveRows(brief)) : {available:false,code:'source_brief_required',message:'此消息未附带日报资料'}),
     tool('read_item', '读取当前日报实际引用的原始条目；不接受文件路径', object({itemId: text()}), async (p, brief) => {
       const row = liveRows(brief).find(row => row.id === p.itemId);
       if (!row) throw fail('ask_item_denied', '条目不在当前日报引用范围');

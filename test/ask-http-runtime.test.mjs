@@ -181,10 +181,17 @@ test('private Ask HTTP snapshots, durable model execution, events and confirmati
     const snapshots=await Promise.all(['owner','reader','reader2'].map(role=>f.snapshot(role)));
     conversations=Object.fromEntries(['owner','reader','reader2'].map((role,i)=>[role,snapshots[i].conversation]));
     assert.equal(new Set(Object.values(conversations).map(c=>c.id)).size,3);
-    for(const s of snapshots){assert.equal(s.conversation.briefId,f.briefId);assert.deepEqual(s.messages,[]);assert.doesNotMatch(JSON.stringify(s),/LEGACY SHARED/);}
+    for(const [i,s] of snapshots.entries()){
+      assert.equal(s.protocolVersion,3);assert.equal(s.conversation.kind,'agent');assert.equal(s.conversation.briefId,null);
+      assert.deepEqual(s.messages,[]);assert.doesNotMatch(JSON.stringify(s),/LEGACY SHARED/);
+      const main=await f.json('/api/v1/ask',['owner','reader','reader2'][i]);
+      assert.equal(main.protocolVersion,3);assert.equal(main.agent.activeConversationId,s.conversation.id);
+      assert.equal(main.context.conversation.id,s.conversation.id,'legacy brief GET aliases the principal’s main Agent context');
+    }
     const repeated=await Promise.all(Array.from({length:6},()=>f.snapshot()));
     assert.ok(repeated.every(s=>s.conversation.id===conversations.reader.id));
-    assert.equal(f.db.prepare('SELECT count(*) n FROM ask_conversations WHERE user_id=? AND brief_id=?').get(f.users.reader.id,f.briefId).n,1);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM ask_conversations WHERE user_id=? AND kind='agent' AND brief_id IS NULL").get(f.users.reader.id).n,1);
+    assert.equal(f.db.prepare('SELECT count(*) n FROM ask_conversations WHERE user_id=? AND brief_id=?').get(f.users.reader.id,f.briefId).n,0);
     assert.equal((await f.request(f.askPath,'anonymous')).status,401);
     assert.equal((await f.request(f.askPath,'stranger')).status,404);
     for(const method of ['GET','POST']) assert.equal((await f.request(`/api/v1/briefs/${f.deletedBriefId}/ask`,'owner',{method,...(method==='POST'?{headers:{'content-type':'application/json'},body:JSON.stringify({message:'no',requestId:'deleted'})}:{})})).status,404);
@@ -193,7 +200,10 @@ test('private Ask HTTP snapshots, durable model execution, events and confirmati
   });
   await t.test('POST returns 202 durable entities and requestId retries reuse without duplicate model work',async()=>{
     accepted=await f.enqueue('plain: reader private','same-request');
-    assert.deepEqual(Object.keys(accepted).sort(),['conversation','execution','message','reused']);
+    assert.deepEqual(Object.keys(accepted).sort(),['agent','conversation','execution','message','reused']);
+    assert.equal(accepted.agent.activeConversationId,conversations.reader.id);
+    assert.equal(accepted.conversation.kind,'agent');assert.equal(accepted.conversation.briefId,null);
+    assert.equal(accepted.execution.sourceBriefId,f.briefId,'legacy brief POST pins the source on the main Agent execution');
     assert.equal(accepted.reused,false); assert.equal(accepted.message.role,'user'); assert.equal(accepted.message.text,'plain: reader private');
     assert.equal(accepted.execution.messageId,accepted.message.id); assert.equal(accepted.execution.requestId,'same-request');
     assert.equal(accepted.conversation.id,conversations.reader.id); assert.equal('deterministic' in accepted,false); assert.equal('answer' in accepted,false);
@@ -255,11 +265,14 @@ test('private Ask HTTP snapshots, durable model execution, events and confirmati
     assert.equal(s.messages.some(m=>m.executionId===failed.execution.id&&m.role==='assistant'),false);
     assert.doesNotMatch(JSON.stringify(s),/failed partial must not be saved/);
   });
-  await t.test('empty final stop after a tool cannot publish earlier assistant preamble',async()=>{
+  await t.test('empty final stop fails while a tool preamble remains only an interim assistant bubble',async()=>{
     const run=await f.enqueue('empty-final: preamble then tool','empty-final');
     const s=await f.terminal(run.execution);
     assert.equal(s.executions.find(e=>e.id===run.execution.id).status,'failed');
-    assert.equal(s.messages.some(m=>m.executionId===run.execution.id&&m.role==='assistant'),false,'a tool preamble is not a final answer');
+    const bubbles=s.messages.filter(m=>m.executionId===run.execution.id&&m.role==='assistant');
+    assert.deepEqual(bubbles.map(m=>m.text),['我来查'],'v3 keeps the emitted preamble, not an invented final answer');
+    assert.ok(bubbles.every(m=>m.isFinal===0),'an interim bubble must never become final after an empty stop');
+    assert.equal(f.db.prepare("SELECT count(*) n FROM ask_messages WHERE execution_id=? AND role='assistant' AND is_final=1").get(run.execution.id).n,0);
     assert.equal(f.requests.filter(r=>r.marker==='empty-final: preamble then tool').length,2,'mock supplied a tool turn followed by a normal stop with empty content');
     const output=f.toolResults.find(r=>r.marker==='empty-final: preamble then tool'&&r.name==='web_search');
     assert.ok(output,'web_search really ran before the empty final reply');
@@ -330,8 +343,16 @@ test('private Ask HTTP snapshots, durable model execution, events and confirmati
     f.db.prepare('UPDATE briefs SET deleted_at=? WHERE id=?').run(new Date().toISOString(),f.briefId);
     const conversation=`/api/v1/ask/conversations/${conversations.reader.id}`;
     for(const role of ['owner','reader','reader2']) assert.equal((await f.request(f.askPath,role)).status,404);
-    for(const path of [conversation,conversation+'/events',conversation+`/files/${toolsSnapshot.artifacts[0].id}`]) assert.equal((await f.request(path)).status,404);
-    await f.post(conversation+`/proposals/${toolsSnapshot.proposals[0].id}/decision`,{decision:'approve'},'reader',404);
+    for(const path of [conversation,conversation+'/events',conversation+`/files/${toolsSnapshot.artifacts[0].id}`]){
+      const denied=await f.json(path,'reader',{},403);assert.equal(denied.error.code,'source_access_revoked');
+      assert.equal((await f.request(path,'stranger')).status,404,'cross-user contexts remain undiscoverable');
+    }
+    const denied=await f.post(conversation+`/proposals/${toolsSnapshot.proposals[0].id}/decision`,{decision:'approve'},'reader',403);
+    assert.equal(denied.error.code,'source_access_revoked');
+    const main=await f.json('/api/v1/ask');assert.equal(main.agent.contextStatus,'restricted');assert.equal(main.context,null);
+    const agent=await f.json('/api/v1/ask/agent');assert.equal(agent.activeConversationId,conversations.reader.id);
+    const updated=await f.json('/api/v1/ask/agent','reader',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({prompt:'Personal instructions remain editable',expectedVersion:agent.promptVersion})});
+    assert.equal(updated.userPrompt,'Personal instructions remain editable');assert.equal(updated.contextStatus,'restricted');
     await f.post(f.askPath,{message:'cannot enqueue after delete',requestId:'after-delete'},'reader',404);
     assert.equal(f.db.prepare('SELECT count(*) n FROM ask_executions WHERE request_id=?').get('after-delete').n,0);
   });

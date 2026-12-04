@@ -1,6 +1,6 @@
 # 新会话从这里开始
 
-最后核实：2026-12-03（Asia/Shanghai）。
+最后核实：2026-12-04（Asia/Shanghai）。
 
 请先阅读 **[完整交接与避坑清单](<docs/session-handoff-2026-11-30.md>)** 与 **[12月1日集中环境变量发布增量](<docs/environment-variables-deployment.md>)**，以及 **[仅Shell入口发布增量](<docs/shell-entrypoint-deployment.md>)**，再核对当前状态；旧交接中的版本、登录待确认与环境变量取消状态以本页及增量为准，不要直接重启或重部署。
 
@@ -13,6 +13,7 @@
 - x-research于12月2日16:54按新ZIP更新，9附件（含MIT LICENSE）/hashecf056d9…，原ID/图标/绑定及query.sh/X_COOKIE范围不变，完整Cookie解析和环境代理等8项离线测试、编译通过，未执行真实X请求，见[X包替换记录](<docs/x-package-replacement-2026-12-02.md>)。
 - Ask私人后台Agent已于12月3日08:13**部署3ae16e0**，全量519/519通过：每user×brief独立会话、持久队列/事件/SSE恢复、取消、私人文件与需用户确认的channel/follow操作。用户最新明确Ask不携带任何连接器工具、不解密来源凭据；search明确未配置。旧共享sessions/asks不迁给个人，不再作为新接口fallback。新POST为202异步且需requestId，前端必须按[Ask后端API](<docs/ask-backend-api.md>)联动，UI参考[设计稿v1.1](<docs/ask-ui-design.md>)；固定release专项51/51通过，公网快照/事件通过，旧sessions10/asks4保留，未触发真实模型，见[Ask上线记录](<docs/ask-deployment-2026-12-03.md>)。
 - Ask审批v2与后台Ask提示词编辑已于12月3日18:07**部署82d3977**，全量554/554、固定release专项45/45通过；生产副本及正式迁移原43表数据保全、FK/integrity正常，公网protocol2与后台编辑器验证通过。新增waiting_approval持久暂停、202可信决定+稳定requestId/expectedVersion、原execution/toolCall恢复、本地动作与receipt同事务、紧凑summary/effects/warnings与失权后最小receipt；Ask业务提示词在后台agent页可覆盖/恢复，固定权限guard不可编辑。前端按[审批v2契约](<docs/ask-approval-v2-api.md>)、[完整Schema](<docs/ask-approval-v2.schema.json>)和[13组fixture](<docs/fixtures/ask-approval-v2.json>)联调，不能fallback v1直接apply。用户客户端交接只读，未改客户端；未触发模型或业务变更，1张旧legacy pending卡保留但不能v2授权，见[审批v2部署记录](<docs/ask-approval-v2-deployment-2026-12-03.md>)。
+- Ask用户Agent v3已在工作区开发完成，全量606/606通过，**未部署，生产仍82d3977/v2**。每用户唯一Agent；存档SAVE保存快照继续、CLEAR另行清空、ARCHIVE存档+清空、RESTORE先保全非空当前再复制到新上下文，不合并、不重跑旧工具审批。个人说明Agent级独立且enqueue冻结版本，不覆盖后台system/固定guard；消息按稳定ID/segmentSeq/isFinal分气泡，Agent状态epoch/revision与conversation事件cursor独立。无连接器工具/来源凭据/search仍不可用。旧brief入口汇主Agent，旧v2上下文不混史、只读并可取消但不可新决定；部署前需处理旧在途任务，不能擅自迁移grant。前端按[用户Agent v3](<docs/ask-agent-v3-api.md>)及[Schema](<docs/ask-agent-v3.schema.json>)/[fixture](<docs/fixtures/ask-agent-v3.json>)联调；存档含消息/已存安全上下文/文件，不含内部思维链或未持久化模型状态，模型窗口仍有预算。
 - 连接器是产品名，Skill是实现；会员只有admin/free/pro。
 - 用户12月1日重新选择并授权部署集中「环境变量」页，现已上线；按当前获批包版本显式授权，原连接器专用凭据兼容保留。后台统一限制admin档位，不让free/pro获得或使用后台会话；手机登录不受影响。
 - 运行记录/详情已有正式「终止运行」，采集工作目录允许read_file/write_file，stdout捕获与rednote-note正文入库闭环已补齐；取消跨服务持久化，取消后不得发布，自动失败最多3次重试。详见[终止与素材闭环修复发布](<docs/run-cancellation-and-collector-files.md>)。

@@ -100,7 +100,7 @@ async function fixture(t) {
 const create=(name='Authorized once')=>({name:'propose_action',args:{operation:'channel.create',payload:{name,enabled:false}}});
 const business=(f,name='Authorized once')=>f.db.prepare('SELECT * FROM channels WHERE name=?').all(name);
 
-test('approval v2 survives restart, releases slot, blocks same-conversation queue and resumes original tool chain once',{timeout:30000},async t=>{
+test('approval v3 via legacy brief alias survives restart, releases slot, blocks same-conversation queue and resumes original tool chain once',{timeout:30000},async t=>{
   const f=await fixture(t),marker='approve with earlier private file';
   const originalWrite=fs.writeFileSync;let privateWrites=0;
   fs.writeFileSync=(path,...args)=>{if(String(args[0])==='written exactly once')privateWrites++;return originalWrite(path,...args);};
@@ -112,7 +112,9 @@ test('approval v2 survives restart, releases slot, blocks same-conversation queu
   assert.ok(initialSystem.includes('CUSTOM ASK INITIAL CLAIM: be concise'));assert.ok(initialSystem.includes(ASK_RUNTIME_GUARD),'editable Ask prompt cannot remove fixed runtime guard');
   assert.equal(p.version,1);assert.equal(p.actionStatus,'not_started');assert.ok(p.summary);assert.ok(p.toolCallId);assert.ok(Array.isArray(p.effects));assert.ok(Array.isArray(p.warnings));
   const raw=f.row(accepted.execution.id);assert.equal(raw.worker_token,null);assert.equal(raw.lease_until,null);assert.equal(f.active,0);assert.equal(business(f).length,0);
-  let s=await f.snapshot();assert.equal(s.protocolVersion,2);assert.equal(s.capabilities.approvalContinuation,true);
+  let s=await f.snapshot();assert.equal(s.protocolVersion,3);assert.equal(s.capabilities.approvalContinuation,true);
+  assert.equal(s.conversation.kind,'agent');assert.equal(s.conversation.briefId,null);assert.equal(accepted.execution.sourceBriefId,f.briefId);
+  const main=await f.json('/api/v1/ask');assert.equal(main.agent.id,accepted.agent.id);assert.equal(main.context.conversation.id,s.conversation.id);
   const dto=s.executions.find(e=>e.id===accepted.execution.id);assert.equal(dto.waitingRequestId,p.id);assert.equal(dto.resumeReason,null);assert.equal('checkpointJson' in dto,false);assert.equal('workerToken' in dto,false);
   assert.equal(s.messages.some(m=>m.role==='assistant'),false);assert.equal(s.events.some(e=>e.type==='execution.completed'),false);
   const queued=await f.enqueue('同意');assert.equal(f.row(queued.execution.id).status,'queued');assert.equal(f.db.prepare('SELECT count(*) n FROM ask_decisions').get().n,0);
@@ -188,7 +190,7 @@ test('expiry, cancellation, revocation, quota and source-version changes fail cl
     if(boundary==='approval-revoked')f.db.prepare('DELETE FROM collector_skill_approvals WHERE skill_id=?').run(f.skillId);
     if(boundary==='busy-after')createRun(f.db,target);
     if(boundary==='timezone-after')f.db.prepare("INSERT INTO admin_settings(key,value,updated_at) VALUES('timeZone','UTC',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").run(now());
-    if(before){const receipt=await f.decide(p,'approve',{},boundary==='revoke-before'?404:202);if(boundary!=='revoke-before')assert.notEqual(receipt.proposal.actionStatus,'succeeded');}
+    if(before){const receipt=await f.decide(p,'approve',{},boundary==='revoke-before'?403:202);if(boundary==='revoke-before')assert.equal(receipt.error.code,'source_access_revoked');else assert.notEqual(receipt.proposal.actionStatus,'succeeded');}
     await f.restart();await f.terminal(run.execution);assert.equal(business(f,'Boundary business').length,0,'no partial business writes');
     const proposal=f.db.prepare('SELECT * FROM ask_proposals WHERE id=?').get(p.id);assert.notEqual(proposal.action_status,'succeeded');
     if(boundary.startsWith('revoke')||boundary.startsWith('cancel'))assert.equal(f.requests.filter(r=>r.marker===marker).length,1,'no further model access');
@@ -200,7 +202,10 @@ test('successful current-source unsubscribe ends access with minimal actor-only 
   const f=await fixture(t),marker='unsubscribe private current source';f.scripts.set(marker,[{name:'propose_action',args:{operation:'channel.unsubscribe',payload:{channelId:f.channelId}}}]);
   const run=await f.enqueue(marker),p=await f.waiting(run.execution);assert.ok(p.warnings.length>0);await f.pause();await f.decide(p);await f.restart();
   assert.equal((await f.terminal(run.execution)).status,'completed');assert.equal(f.requests.filter(r=>r.marker===marker).length,1,'no model after the action removes brief access');
-  assert.equal((await f.request(`/api/v1/briefs/${f.briefId}/ask`)).status,404);assert.equal((await f.request(`/api/v1/ask/conversations/${p.conversationId}`)).status,404);
+  assert.equal((await f.request(`/api/v1/briefs/${f.briefId}/ask`)).status,404);
+  const denied=await f.json(`/api/v1/ask/conversations/${p.conversationId}`,{},403);assert.equal(denied.error.code,'source_access_revoked');
+  const main=await f.json('/api/v1/ask');assert.equal(main.agent.contextStatus,'restricted');assert.equal(main.context,null);
+  const agent=await f.json('/api/v1/ask/agent');assert.equal(agent.id,run.agent.id);assert.equal(agent.contextStatus,'restricted');
   const path=`/api/v1/ask/conversations/${p.conversationId}/proposals/${p.id}/receipt`,receipt=await f.json(path);
   assert.equal(receipt.actionStatus,'succeeded');assert.equal(receipt.result.accessLost,true);assert.equal(receipt.result.result.subscribed,false);
   assert.doesNotMatch(JSON.stringify(receipt),/PRIVATE|payload|preview|summary|checkpoint|toolCall|approval-fixture-key/);

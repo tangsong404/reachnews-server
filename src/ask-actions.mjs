@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { id, now } from './db.mjs';
-import { ensureAskSchema, assertAskAccess, pauseAskExecution, askProposalDto, appendAskMessage } from './ask-store.mjs';
+import { ensureAskSchema, assertAskAccess, assertAskExecutionAccess, pauseAskExecution, askProposalDto, appendAskMessage } from './ask-store.mjs';
 import { createChannel, updateChannelCollection, softDeleteChannel, subscribeChannel, unsubscribeChannel, ownedChannelCount } from './domain.mjs';
 import { channelLimit } from './plans.mjs';
 import { collectorCapability, collectorSkillStatus } from './collector-skills.mjs';
@@ -146,6 +146,7 @@ function baseline(db, access, operation, payload, { checkQuota = true } = {}) {
   }
   let link = null;
   if (operation === 'follow.create') {
+    if(!brief) throw fail('source_brief_required',400);
     const actual = new Set(briefConnectors(db, brief).map(s => s.id));
     if (payload.collectorSkillIds.some(skillId => !actual.has(skillId))) throw fail('source_not_in_brief', 400);
     const key = payload.eventKey || `brief:${brief.id}:${digest(payload)}`;
@@ -162,13 +163,14 @@ function baseline(db, access, operation, payload, { checkQuota = true } = {}) {
   const sources = sourceVersions(db, ids);
   if ((payload.enabled === true || (operation === 'channel.edit' && target.enabled && payload.enabled !== false)) && !sources.length) throw fail('collector_skill_required');
   const snapshot = {
-    actorId: user.id, conversationId: conversation.id, briefId: brief.id,
-    briefHash: digest(brief), target, subscription,
+    actorId: user.id, conversationId: conversation.id, briefId: brief?.id ?? null,
+    briefHash: brief ? digest(brief) : null, target, subscription,
     // Also pin the source owner/config: transferring or reconfiguring the source
     // must not silently authorize a proposal under its earlier provenance.
-    sourceChannel: db.prepare('SELECT * FROM channels WHERE id=? AND deleted_at IS NULL').get(brief.channel_id) || null,
+    sourceChannel: brief ? db.prepare('SELECT * FROM channels WHERE id=? AND deleted_at IS NULL').get(brief.channel_id) || null : null,
     sources, followLink: link, followTarget, timeZone: currentTimeZone(db), payloadHash: digest({ operation, payload }),
   };
+  if(conversation.kind==='agent')snapshot.contextSourceChannels=db.prepare('SELECT DISTINCT b.channel_id FROM ask_context_sources s JOIN briefs b ON b.id=s.brief_id WHERE s.conversation_id=? ORDER BY b.channel_id').all(conversation.id).map(r=>r.channel_id);
   snapshot.preview = makePreview(db, access, operation, payload, snapshot);
   return snapshot;
 }
@@ -211,7 +213,7 @@ export function proposeAskAction(db, { userId, conversationId, executionId, oper
   ensure(db);
   const normalized = payloadFor(operation, payload);
   return transaction(db, () => {
-    const access = assertAskAccess(db, userId, conversationId);
+    const access = assertAskExecutionAccess(db, userId, conversationId, executionId);
     activeExecution(db, conversationId, executionId);
     const snapshot = baseline(db, access, operation, normalized);
     const stamp = now();
@@ -301,7 +303,7 @@ function event(db, row, type, payload) {
   db.prepare('INSERT INTO ask_events(conversation_id,execution_id,type,payload_json,created_at) VALUES(?,?,?,?,?)').run(row.conversation_id, row.execution_id, type, JSON.stringify(payload), now());
 }
 function executionDTO(row) {
-  const { worker_token, checkpoint_json, ...rest } = row;
+  const { worker_token, checkpoint_json, personal_prompt, ...rest } = row;
   return Object.fromEntries(Object.entries(rest).map(([k,v]) => [k.replace(/_([a-z])/g, (_, c) => c.toUpperCase()),v]));
 }
 function approvalPresentation(operation, snapshot) {
@@ -317,7 +319,7 @@ function approvalPresentation(operation, snapshot) {
   });
   const warnings = p.warnings.map((message, i) => ({ code: `operation_notice_${i+1}`, message }));
   if (['channel.delete','follow.cancel'].includes(operation)) warnings.push({ code:'history_retained', message:'已有运行和日报历史保留' });
-  if (['channel.unsubscribe','channel.delete'].includes(operation) && p.target.id === snapshot.sourceChannel?.id) warnings.push({ code:'brief_access_will_end', message:'操作成功后将无法访问本日报及其私人对话' });
+  if (['channel.unsubscribe','channel.delete'].includes(operation) && (p.target.id === snapshot.sourceChannel?.id || snapshot.contextSourceChannels?.includes(p.target.id))) warnings.push({ code:'brief_access_will_end', message:snapshot.contextSourceChannels?'操作成功后来源将失权，包含该来源的当前上下文及文件将不可访问；Agent仍保留，可另行清空上下文':'操作成功后将无法访问本日报及其私人对话' });
   return { summary:`${verbs[operation]}「${p.target.name}」，可以吗？`, effects, warnings };
 }
 function checkpointMatches(execution, row) {
@@ -343,7 +345,7 @@ export function requestAskApproval(db, { userId, conversationId, executionId, wo
   if (!Array.isArray(checkpoint) || Buffer.byteLength(JSON.stringify(checkpoint)) > 750000) throw fail('invalid_approval_checkpoint');
   const normalized = payloadFor(operation,payload);
   return transaction(db, () => {
-    const access = assertAskAccess(db,userId,conversationId);
+    const access = assertAskExecutionAccess(db,userId,conversationId,executionId);
     activeExecution(db,conversationId,executionId);
     const execution = db.prepare('SELECT * FROM ask_executions WHERE id=?').get(executionId);
     if (!workerToken || execution.worker_token !== workerToken) throw fail('execution_not_active',409);
@@ -370,9 +372,10 @@ export function decideAskAction(db, { userId, conversationId, proposalId, decisi
   if (typeof requestId !== 'string' || !requestId.trim() || requestId.length>128 || /[\u0000-\u001f\u007f]/u.test(requestId)) throw fail('invalid_request_id');
   if (!Number.isSafeInteger(expectedVersion) || expectedVersion<1) throw fail('invalid_expected_version');
   return transaction(db,()=>{
-    const access=assertAskAccess(db,userId,conversationId);
+    let access=assertAskAccess(db,userId,conversationId);
     let row=db.prepare('SELECT * FROM ask_proposals WHERE id=? AND conversation_id=?').get(proposalId,conversationId);
     if(!row || !row.tool_call_id) throw fail('not_found',404);
+    access=assertAskExecutionAccess(db,userId,conversationId,row.execution_id);
     const previous=db.prepare('SELECT * FROM ask_decisions WHERE actor=? AND conversation_id=? AND request_id=?').get(userId,conversationId,requestId);
     if(previous) {
       if(previous.proposal_id!==proposalId || previous.decision!==decision || previous.expected_version!==expectedVersion) throw fail('request_id_conflict',409);
@@ -443,7 +446,7 @@ export function applyAskApproval(db,{userId,conversationId,executionId,workerTok
     if(execution.status!=='running' || !workerToken || execution.worker_token!==workerToken || !Number.isFinite(Date.parse(execution.lease_until)) || Date.parse(execution.lease_until)<=Date.now() || execution.cancel_requested_at) throw fail('execution_not_active',409);
     let row=db.prepare('SELECT * FROM ask_proposals WHERE id=? AND execution_id=? AND conversation_id=?').get(execution.waiting_request_id,executionId,conversationId);
     if(!row || !checkpointMatches(execution,row)) throw fail('approval_scope_mismatch',404);
-    const access=assertAskAccess(db,userId,conversationId);
+    const access=assertAskExecutionAccess(db,userId,conversationId,executionId);
     if(row.applied_at) return {proposal:dto(row),toolCallId:row.tool_call_id,toolResult:parse(row.result_json),accessLost:parse(row.result_json)?.accessLost===true};
     let toolResult, accessLost=false;
     if(row.decision) {
@@ -463,6 +466,7 @@ export function applyAskApproval(db,{userId,conversationId,executionId,workerTok
         // before a validation/constraint failure. Receipt lives in the outer txn.
         const result=transaction(db,()=>apply(db,access,row,payload,snapshot));
         accessLost=['channel.unsubscribe','channel.delete'].includes(row.operation) && payload.channelId===snapshot.sourceChannel?.id;
+        if(access.conversation.kind==='agent') { try { assertAskAccess(db,userId,conversationId); } catch(error) { if(error.code==='source_access_revoked')accessLost=true;else throw error; } }
         toolResult={decision:'approve',status:'succeeded',result, ...(accessLost?{accessLost:true}:{})};
       } catch(error) {
         if(!error.code && !String(error.errcode||'').length) throw error;
