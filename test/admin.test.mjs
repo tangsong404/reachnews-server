@@ -297,3 +297,119 @@ test("time zone can be saved as a string and rejects invalid names", async () =>
   assert.match(html, /Asia\/Tokyo/, "设置页应显示当前时区");
   assert.doesNotMatch(html, /<dt>时区<\/dt><dd>Asia\/Shanghai<\/dd>/, "不应再硬编码 Asia/Shanghai");
 });
+
+/* --------------------------- Data Dense 改版（admin-data-dense） */
+
+test("channels/new redirects to the list and reopens the new-channel modal", async () => {
+  const { cookie } = await login();
+  const res = await get("/admin/channels/new", cookie);
+  assert.equal(res.status, 302);
+  assert.match(res.headers.get("location") || "", /^\/admin\/channels\?reopen=modal-channel-new/);
+});
+
+test("unknown admin URLs render an in-shell 404, not the login form", async () => {
+  const { cookie } = await login();
+  for (const path of ["/admin/agent", "/admin/channels/no-such-channel", "/admin/briefs/no-such-brief", "/admin/runs/no-such-run"]) {
+    const res = await get(path, cookie);
+    assert.equal(res.status, 404, `${path} should 404`);
+    const html = await res.text();
+    assert.match(html, /页面不存在|找不到/, `${path} should explain inside the shell`);
+    assert.match(html, /Reach News/, `${path} should keep the admin shell`);
+    assert.doesNotMatch(html, /name="password"/, `${path} must not show the login form to a logged-in admin`);
+  }
+});
+
+test("saving an unchanged tier reports honestly and writes no audit", async () => {
+  const { cookie } = await login();
+  const probe = openDatabase(dbFile);
+  const admin = probe.prepare("SELECT id, tier FROM users WHERE name=?").get(USERNAME);
+  const before = probe.prepare("SELECT count(*) c FROM audit_log WHERE action='user.tier.update'").get().c;
+  probe.close();
+  const res = await fetch(`${base}/admin/users/${admin.id}/tier`, {
+    method: "POST", redirect: "manual",
+    headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ tier: admin.tier || "free" }),
+  });
+  assert.equal(res.status, 303);
+  assert.match(decodeURIComponent(res.headers.get("location") || ""), /没有改动/);
+  const probe2 = openDatabase(dbFile);
+  assert.equal(probe2.prepare("SELECT count(*) c FROM audit_log WHERE action='user.tier.update'").get().c, before, "未改动不应写审计");
+  probe2.close();
+});
+
+test("settings page masks secrets fully and hides the database path", async () => {
+  const { cookie } = await login();
+  const html = await (await get("/admin/settings", cookie)).text();
+  assert.doesNotMatch(html, /<dt>数据库<\/dt>/, "运行环境卡片不应再输出数据库路径");
+  assert.doesNotMatch(html, /admin\.sqlite/, "设置页不应泄露数据库文件路径");
+  assert.doesNotMatch(html, /name="siteKey"[^>]*value="[^"]+"/, "Site Key 输入框不得带值回显");
+  assert.match(html, /name="siteKey"[^>]*type="password"/, "Site Key 应为密码框");
+});
+
+test("invites page shows the full code for unused codes and confirms revoke", async () => {
+  const { cookie } = await login();
+  const created = await fetch(`${base}/admin/invites`, {
+    method: "POST", redirect: "manual",
+    headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ tier: "free" }),
+  });
+  // 生成成功直接返回 200 与页面（不走重定向），新码在本次响应里完整显示。
+  assert.equal(created.status, 200);
+  const probe = openDatabase(dbFile);
+  const row = probe.prepare("SELECT id, code FROM invites ORDER BY rowid DESC LIMIT 1").get();
+  probe.close();
+  assert.ok(row && row.code, "应生成一个邀请码");
+  const html = await (await get("/admin/invites", cookie)).text();
+  assert.match(html, new RegExp(row.code), "未使用的码应在列表里显示完整码值");
+  assert.match(html, /data-copy="/, "应提供复制按钮");
+  assert.match(html, new RegExp(`data-modal-open="modal-invite-revoke-${row.id}"`), "作废应先弹确认弹窗");
+  assert.doesNotMatch(html, new RegExp(`action="/admin/invites/${row.id}/revoke"><button`), "作废不应是点一下就提交的表单");
+});
+
+test("users page blocks deleting the logged-in admin and edits tier in a modal", async () => {
+  const { cookie } = await login();
+  const html = await (await get("/admin/users", cookie)).text();
+  assert.match(html, /当前账号/, "当前登录账号应有标记");
+  assert.match(html, /不可删除/, "当前账号不可删除");
+  assert.match(html, /data-modal-open="modal-user-tier-/, "档位编辑应走弹窗");
+  assert.doesNotMatch(html, /class="tier-form"/, "行内 select+保存不应再出现");
+});
+
+test("runs page translates filter chips and reasons", async () => {
+  const { cookie } = await login();
+  const html = await (await get("/admin/runs", cookie)).text();
+  assert.match(html, /排队中/, "筛选芯片应为中文");
+  assert.match(html, /未产出/, "missed 应译成未产出");
+  assert.doesNotMatch(html, />queued</, "筛选区不应出现英文状态码");
+  assert.doesNotMatch(html, />missed</, "筛选区不应出现英文状态码");
+});
+
+test("briefs page supports title search and sort", async () => {
+  const { cookie } = await login();
+  const found = await (await get("/admin/briefs?q=AI%20前沿", cookie)).text();
+  assert.match(found, /AI 前沿第一期/);
+  assert.match(found, /最新在前/, "应有排序切换");
+  const none = await (await get("/admin/briefs?q=不存在的标题xyz", cookie)).text();
+  assert.doesNotMatch(none, /AI 前沿第一期/);
+  assert.match(none, /还没有日报/, "搜不到时应显示空状态");
+});
+
+test("channels page supports name search", async () => {
+  const { cookie } = await login();
+  const found = await (await get("/admin/channels?q=AI", cookie)).text();
+  assert.match(found, /AI 前沿/);
+  const none = await (await get("/admin/channels?q=不存在的频道xyz", cookie)).text();
+  assert.doesNotMatch(none, /AI 前沿/);
+});
+
+test("audit page shows the operator column", async () => {
+  const { cookie } = await login();
+  const probe = openDatabase(dbFile);
+  const admin = probe.prepare("SELECT id FROM users WHERE name=?").get(USERNAME);
+  probe.prepare("INSERT INTO audit_log(user_id,action,entity_type,entity_id,payload_json,created_at) VALUES(?,?,?,?,?,?)")
+    .run(admin.id, "test.action", "user", "u-1", "{}", new Date().toISOString());
+  probe.close();
+  const html = await (await get("/admin/audit", cookie)).text();
+  assert.match(html, /操作人/, "审计应显示操作人列");
+  assert.match(html, /test\.action/, "审计应列出该条记录");
+});

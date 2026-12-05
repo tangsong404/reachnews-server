@@ -818,7 +818,7 @@ async function adminPost(req, res, path, query) {
     return backWith(res, collector?"/admin/connectors":"/admin/skills", "ok", collector ? `已删除连接器「${skill.name}」，停止采集并保留历史图标和日报引用` : `已删除技能「${skill.name}」及其附属文件`);
   }
 
-  // 生成邀请码：码值只在这次响应里出现，列表随后只有前缀。
+  // 生成邀请码：新码在这次响应里完整显示；未使用的码随后也能在列表里查看完整码值。
   if (path === "/admin/invites") {
     const tier = String(input.tier || "").trim();
     try {
