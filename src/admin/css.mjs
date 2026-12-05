@@ -172,7 +172,7 @@ table.tbl{width:100%;border-collapse:collapse;table-layout:auto}
 .fchip:hover{border-color:#cbd5e1;color:var(--ink)}
 .fchip[aria-current="true"]{background:var(--accent);border-color:var(--accent);color:#fff}
 /* 行内复制按钮：ID / 邀请码 */
-.copy-btn{display:inline-flex;align-items:center;gap:4px;border:0;background:transparent;color:var(--muted);font-size:11px;padding:2px 4px;border-radius:4px;cursor:pointer;flex:none}
+.copy-btn{display:inline-flex;align-items:center;gap:4px;border:0;background:transparent;color:var(--muted);font-size:11px;height:24px;padding:0 6px;border-radius:4px;cursor:pointer;flex:none}
 .copy-btn:hover{background:var(--accent-soft);color:var(--accent-dark)}
 
 /* ---------- 技能页：上传区与只读正文 ---------- */
