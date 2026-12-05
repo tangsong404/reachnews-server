@@ -1,0 +1,4 @@
+capability: admin-console
+current_spec: docs/comet/specs/admin-console/spec.md
+current_hash: 8e3a71eb27a510f475e4b1a0b9e5bf3ea750fc7a384c4a63a64c74039c0bc0cd
+change: admin-data-dense
