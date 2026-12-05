@@ -10,7 +10,7 @@ const STATE_BADGE = {
   writing: ["live", "写作中"],
   queued: ["neutral", "排队中"],
   failed: ["bad", "失败"],
-  missed: ["warn", "Missed"],
+  missed: ["warn", "未产出"],
   cancelled: ["neutral", "已取消"],
 };
 export function stateBadge(state) {
@@ -45,25 +45,25 @@ const NAV = [
   {
     label: "数据",
     items: [
-      { href: "/admin/channels", key: "channels", label: "频道", count: "channels" },
-      { href: "/admin/briefs", key: "briefs", label: "日报", count: "briefs" },
-      { href: "/admin/runs", key: "runs", label: "运行记录", count: "runs" },
-      { href: "/admin/users", key: "users", label: "用户", count: "users" },
+      { href: "/admin/channels", key: "channels", label: "频道", icon: "▤", count: "channels" },
+      { href: "/admin/briefs", key: "briefs", label: "日报", icon: "▦", count: "briefs" },
+      { href: "/admin/runs", key: "runs", label: "运行记录", icon: "↻", count: "runs" },
+      { href: "/admin/users", key: "users", label: "用户", icon: "◍", count: "users" },
       // 邀请码放在「数据」组：它管的是谁能进来，和用户是同一件事的两个面。
-      { href: "/admin/invites", key: "invites", label: "邀请码" },
+      { href: "/admin/invites", key: "invites", label: "邀请码", icon: "✦" },
     ],
   },
   {
     label: "配置",
     items: [
-      { href: "/admin/agents", key: "agents", label: "Agent 配置" },
-      { href: "/admin/connectors", key: "connectors", label: "连接器" },
-      { href: "/admin/environment", key: "environment", label: "环境变量" },
-      { href: "/admin/skills", key: "skills", label: "技能" },
-      { href: "/admin/providers", key: "providers", label: "模型", count: "providers" },
-      { href: "/admin/settings", key: "settings", label: "设置" },
-      { href: "/admin/pending", key: "pending", label: "待确认", count: "pending" },
-      { href: "/admin/audit", key: "audit", label: "审计" },
+      { href: "/admin/agents", key: "agents", label: "Agent 配置", icon: "◆" },
+      { href: "/admin/connectors", key: "connectors", label: "连接器", icon: "⊞" },
+      { href: "/admin/environment", key: "environment", label: "环境变量", icon: "≡" },
+      { href: "/admin/skills", key: "skills", label: "技能", icon: "✧" },
+      { href: "/admin/providers", key: "providers", label: "模型", icon: "◈", count: "providers" },
+      { href: "/admin/settings", key: "settings", label: "设置", icon: "⚙" },
+      { href: "/admin/pending", key: "pending", label: "待确认", icon: "？", count: "pending" },
+      { href: "/admin/audit", key: "audit", label: "审计", icon: "≣" },
     ],
   },
 ];
@@ -467,20 +467,19 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
           ${group.items.map(item => {
             const c = item.count ? counts[item.count] : undefined;
             const current = item.key === active ? ' aria-current="page"' : "";
-            return `<a href="${item.href}"${current}><span>${esc(item.label)}</span>${c === undefined ? "" : `<span class="count">${c}</span>`}</a>`;
+            return `<a href="${item.href}"${current}><span class="nav-ico" aria-hidden="true">${esc(item.icon || "")}</span><span>${esc(item.label)}</span>${c === undefined ? "" : `<span class="count">${c}</span>`}</a>`;
           }).join("")}
         </div>
       </div>`).join("");
 
-  const activeLabel = NAV.flatMap(group => group.items).find(item => item.key === active)?.label || title;
-
+  // 标题只印一次：页面名只出现在下方的 h1 里，工具栏不再重复印。
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light">
-<meta name="theme-color" content="#111827">
+<meta name="theme-color" content="#ffffff">
 <title>${esc(title)} · Reach News</title>
 <style>${styles}</style>
 </head>
@@ -488,8 +487,7 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
 <div class="shell">
   <aside class="sidebar">
     <div class="side-brand">
-      <span class="mark">Reach News</span>
-      <span class="tag">Admin</span>
+      <a class="brand" href="/admin"><span class="brand-mark" aria-hidden="true">R</span><span class="brand-text"><span class="mark">Reach News</span><span class="tag">Admin</span></span></a>
       <button type="button" class="nav-toggle" data-nav-toggle aria-controls="admin-navigation" aria-expanded="false">展开导航</button>
     </div>
     <div class="nav-wrap" id="admin-navigation">${nav}</div>
@@ -500,7 +498,6 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
   </aside>
   <main class="main">
     <div class="toolbar">
-      <div class="tb-title">${esc(activeLabel)}</div>
       <div class="tb-right">
         <span class="tb-user"><span class="avatar">${esc(initials(user.name))}</span>${esc(user.name)}</span>
       </div>
@@ -509,7 +506,6 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
       ${crumbs ? `<div class="crumbs">${crumbs}</div>` : ""}
       <header class="page-head">
         <div>
-          ${eyebrow ? `<div class="eyebrow">${esc(eyebrow)}</div>` : ""}
           <h1>${esc(title)}</h1>
           ${description ? `<p>${esc(description)}</p>` : ""}
         </div>
@@ -531,6 +527,26 @@ ${MODAL_SCRIPT}
     button.textContent=expanded?'收起导航':'展开导航';
     sidebar.classList.toggle('nav-open',expanded);
   });
+})();
+</script>
+<script>
+(function(){
+  // 筛选状态在侧栏导航间保留：记住各列表页上次的筛选参数，切走再回来时恢复。
+  // reopen/draft/ok/error 是一次性参数，不保存，避免回来时又打开弹窗或重复提示。
+  try{
+    var KEY='rn-admin-filters';
+    var DROP=['reopen','draft','ok','error'];
+    var saved={};
+    try{ saved=JSON.parse(sessionStorage.getItem(KEY)||'{}')||{}; }catch(e){ saved={}; }
+    var params=new URLSearchParams(location.search);
+    DROP.forEach(function(k){ params.delete(k); });
+    if(params.toString()) saved[location.pathname]='?'+params.toString();
+    sessionStorage.setItem(KEY,JSON.stringify(saved));
+    document.querySelectorAll('.nav a').forEach(function(a){
+      var u=new URL(a.getAttribute('href'),location.origin);
+      if(!u.search && saved[u.pathname]) a.setAttribute('href',u.pathname+saved[u.pathname]);
+    });
+  }catch(e){}
 })();
 </script>
 ${reopen ? `<script>
@@ -621,13 +637,13 @@ export function loginPage(error = "", { needsBootstrap = false } = {}) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light">
-<meta name="theme-color" content="#111827">
+<meta name="theme-color" content="#ffffff">
 <title>登录 · Reach News 管理后台</title>
 <style>${styles}</style>
 </head>
 <body class="login-page">
   <main class="login-card">
-    <div class="login-brand"><span class="mark">Reach News</span><span class="tag">Admin</span></div>
+    <div class="login-brand"><span class="brand"><span class="brand-mark" aria-hidden="true">R</span><span class="brand-text"><span class="mark">Reach News</span><span class="tag">Admin</span></span></span></div>
     <div class="card card-pad">
       <h1>登录管理后台</h1>
       ${error ? `<div class="flash bad" role="alert">${esc(error)}</div>` : ""}

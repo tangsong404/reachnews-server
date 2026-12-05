@@ -52,7 +52,10 @@ input,select,textarea{font:inherit;color:inherit}
 /* ---------- 登录 ---------- */
 .login-page{min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--white)}
 .login-card{width:100%;max-width:392px}
-.login-brand{display:flex;align-items:baseline;gap:10px;margin-bottom:16px}
+.login-brand{display:flex;align-items:center;gap:10px;margin-bottom:16px}
+.brand{display:flex;align-items:center;gap:8px;min-width:0}
+.brand-mark{width:20px;height:20px;border-radius:4px;background:var(--accent);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex:none}
+.brand-text{display:block;min-width:0}
 .login-brand .mark{font-size:18px;font-weight:700;letter-spacing:-.02em;color:var(--ink)}
 .login-brand .tag{font-size:10px;font-weight:500;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-2)}
 .login-card .card{padding:16px}
@@ -84,8 +87,7 @@ input,select,textarea{font:inherit;color:inherit}
 /* ---------- 主区 ---------- */
 .main{min-width:0;display:flex;flex-direction:column;background:var(--white)}
 .toolbar{background:var(--white);border-bottom:1px solid var(--line);padding:8px 16px;display:flex;align-items:center;justify-content:space-between;gap:16px;position:sticky;top:0;z-index:20}
-.toolbar .tb-title{font-size:12px;font-weight:600;color:var(--ink)}
-.toolbar .tb-right{display:flex;align-items:center;gap:12px}
+.toolbar .tb-right{display:flex;align-items:center;gap:12px;margin-left:auto}
 .toolbar .tb-user{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:7px}
 .content{flex:1;padding:16px;max-width:var(--page-max);width:100%}
 .page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px}
@@ -518,7 +520,6 @@ select.inp.multi option{padding:2px 4px;border-radius:4px}
   .nav .count{display:none}
   .side-foot{margin-top:8px;padding:8px 4px 0;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
   .toolbar{padding:8px 12px;position:static}
-  .toolbar .tb-title{font-size:12px}
   .content{padding:12px 12px 32px;max-width:100%}
   .page-head{margin-bottom:12px}
   h1{font-size:18px}
