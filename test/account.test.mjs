@@ -283,10 +283,12 @@ test("SMTP：保存、读取、掩码、部分更新不覆盖密码", () => {
   const row = db.prepare("SELECT value_encrypted FROM app_settings_secret WHERE key='mailPassword'").get();
   assert.doesNotMatch(row.value_encrypted, /smtp-secret/);
 
-  // 页面视图只给掩码
+  // 页面视图只给全掩码：不含密码的任何片段（之前保留末 4 位的版本已改为全掩码，
+  // 与环境变量页「不回显明文或末尾字符」的做法一致）。
   const display = mailConfigForDisplay(db, { secret: SECRET });
   assert.equal(display.hasPassword, true);
-  assert.equal(display.passwordMask.includes("cret"), true);
+  assert.equal(display.passwordMask, "••••••••");
+  assert.equal(display.passwordMask.includes("cret"), false);
   assert.equal(display.password, undefined, "视图不得含明文密码");
 
   // 只改端口、密码留空 → 密码保持不变
