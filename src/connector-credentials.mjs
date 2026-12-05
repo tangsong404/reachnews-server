@@ -45,15 +45,15 @@ export function decryptValue(payload, secret) {
 }
 
 /**
- * 掩码显示：只保留末 4 位，其余用点填充。
+ * 掩码显示：不回显明文或末尾字符。
  *
- * 短于 8 位的值一律显示 `••••`：4 位 token 很容易被猜出全貌。
+ * 与环境变量页的做法一致——末 4 位也足以让截图泄露可用的凭证片段，
+ * 之前保留末 4 位的版本已改为全掩码。
  */
 export function maskValue(value) {
   const text = String(value || "");
   if (!text) return "";
-  if (text.length < 8) return "••••";
-  return `${"•".repeat(Math.min(8, text.length - 4))}${text.slice(-4)}`;
+  return "••••••••";
 }
 
 /* ------------------------------------------------------------------ 存储 */

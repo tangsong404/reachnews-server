@@ -107,12 +107,13 @@ async function main() {
     await mpage.goto(BASE + path, { waitUntil: "networkidle" });
     const overflow = await mpage.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     if (overflow > 0) problems.push(`${name} (mobile): 横向溢出 ${overflow}px`);
-    // 触控目标不小于 32px
+    // 触控目标不小于 24px：Data Dense 的按钮高就是 24px（见 docs/comet/changes/admin-data-dense），
+    // 检查保留，但阈值按设计高度走；低于 24px 才算过小。
     const tiny = await mpage.evaluate(() => {
       const out = [];
       for (const el of document.querySelectorAll("button, a.btn")) {
         const r = el.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0 && r.height < 30) out.push(`${el.tagName}:${(el.textContent || "").trim().slice(0, 12)} ${Math.round(r.height)}px`);
+        if (r.width > 0 && r.height > 0 && r.height < 24) out.push(`${el.tagName}:${(el.textContent || "").trim().slice(0, 12)} ${Math.round(r.height)}px`);
       }
       return out.slice(0, 5);
     });

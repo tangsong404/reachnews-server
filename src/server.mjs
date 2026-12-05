@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
 import { transferChannelOwnership, requestRunCancellation, updateChannelCollection, createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser, updateNickname, changePassword, clearAvatar, findAccountByIdentifier, hashPassword, PASSWORD_MIN_LENGTH } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
-import { loginPage } from "./admin/layout.mjs";
+import { loginPage, notFoundPage } from "./admin/layout.mjs";
 import { environmentPage } from "./admin/environment-page.mjs";
 import { briefConnectors } from "./brief-connectors.mjs";
 import { makeAskRuntime } from "./ask-runtime.mjs";
@@ -878,10 +878,13 @@ async function adminPost(req, res, path, query) {
   // 修改用户档位：立即生效，并同步把启用中的频道数收敛到新上限。
   const userTierRoute = path.match(/^\/admin\/users\/([^/]+)\/tier$/);
   if (userTierRoute) {
-    const target = db.prepare("SELECT id,name FROM users WHERE id=?").get(userTierRoute[1]);
+    const target = db.prepare("SELECT id,name,tier FROM users WHERE id=?").get(userTierRoute[1]);
     if (!target) return backWith(res, "/admin/users", "error", "用户不存在");
     const tier = String(input.tier || "").trim();
     if (!isTier(tier)) return backWith(res, "/admin/users", "error", `未知档位：${tier || "（空）"}`);
+    // 档位没变时诚实反馈，不写审计、不跑收敛：之前这里无论如何都报“已把 X 改为 Y”。
+    const currentTier = target.tier || "free";
+    if (currentTier === tier) return backWith(res, "/admin/users", "ok", `${target.name} 已是 ${plan(tier).label}，没有改动`);
     db.exec("BEGIN IMMEDIATE");
     let disabled = [];
     try {
@@ -1023,8 +1026,11 @@ async function adminGet(req, res, path, query) {
 
   const channelMatch = path.match(/^\/admin\/channels\/([^/]+)$/);
   if (channelMatch) {
+    // /admin/channels/new 不是一个频道：新建只在列表页以弹窗承载，
+    // 直接访问这个地址时回到列表并自动打开新建弹窗。
+    if (channelMatch[1] === "new") return redirect(res, "/admin/channels?reopen=modal-channel-new", {}, 302);
     const row = db.prepare("SELECT * FROM channels WHERE id=?").get(channelMatch[1]);
-    if (!row) return html(res, 404, loginPage("频道不存在").replace("登录管理后台", "找不到这个频道"));
+    if (!row) return html(res, 404, notFoundPage(ctx, { title: "找不到这个频道", message: "该频道不存在或已被删除，请从频道列表进入。" }));
     // 编辑失败后回到详情页时，编辑器弹窗要重开并回填，因此把草稿直接交给 channelDetailPage。
     ctx.reopen = query.searchParams.get("reopen") || null;
     return wrap(channelDetailPage(ctx, { channel: row, ok, bad, draft: takeFormDraft(query.searchParams.get("draft")) }));
@@ -1033,14 +1039,14 @@ async function adminGet(req, res, path, query) {
   const briefMatch = path.match(/^\/admin\/briefs\/([^/]+)$/);
   if (briefMatch) {
     const row = db.prepare("SELECT * FROM briefs WHERE id=? AND deleted_at IS NULL").get(briefMatch[1]);
-    if (!row) return html(res, 404, loginPage("日报不存在"));
+    if (!row) return html(res, 404, notFoundPage(ctx, { title: "找不到这期日报", message: "该日报不存在或已被删除，请从日报列表进入。" }));
     return wrap(briefDetailPage(ctx, { brief: row, ok, bad }));
   }
 
   const runMatch = path.match(/^\/admin\/runs\/([^/]+)$/);
   if (runMatch) {
     const row = db.prepare("SELECT * FROM runs WHERE id=?").get(runMatch[1]);
-    if (!row) return html(res, 404, loginPage("运行不存在"));
+    if (!row) return html(res, 404, notFoundPage(ctx, { title: "找不到这次运行", message: "该运行不存在，请从运行记录进入。" }));
     res.setHeader("cache-control", "no-store");
     return wrap(runDetailPage(ctx, { run: row, ok, bad }));
   }
@@ -1048,14 +1054,15 @@ async function adminGet(req, res, path, query) {
   const agentMatch = path.match(/^\/admin\/runs\/([^/]+)\/agents\/([^/]+)$/);
   if (agentMatch) {
     const runRow = db.prepare("SELECT * FROM runs WHERE id=?").get(agentMatch[1]);
-    if (!runRow) return html(res, 404, loginPage("运行不存在"));
+    if (!runRow) return html(res, 404, notFoundPage(ctx, { title: "找不到这次运行", message: "该运行不存在，请从运行记录进入。" }));
     const { trace, roots } = traceById(db, agentMatch[2]);
-    if (!trace || trace.runId !== runRow.id) return html(res, 404, loginPage("这个 agent 不存在"));
+    if (!trace || trace.runId !== runRow.id) return html(res, 404, notFoundPage(ctx, { title: "找不到这个 agent", message: "该 agent 轨迹不存在或不属于这次运行。" }));
     const channelRow = db.prepare("SELECT * FROM channels WHERE id=?").get(runRow.channel_id);
     return wrap(agentTracePage(ctx, { trace, run: runRow, channel: channelRow, roots }));
   }
 
-  return html(res, 404, loginPage("页面不存在"));
+  // 未知后台路径走壳内 404：已登录用户不应看到登录表单，更不应被登出。
+  return html(res, 404, notFoundPage(ctx));
 }
 
 /* ------------------------------------------------------------------- router */

@@ -26,9 +26,13 @@ export function ensureCaptchaTables(db) {
 
 export function saveCaptchaConfig(db, input = {}, { userId = null, secret } = {}) {
   ensureCaptchaTables(db);
+  // Site Key 留空表示不修改（与 secret 一致）：管理页的输入框不再回显完整值，
+  // 空值提交时若直接覆盖，会把已存的 Key 清空。
   const siteKey = String(input.siteKey || "").trim();
-  db.prepare("INSERT INTO admin_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at")
-    .run("captchaSiteKey", siteKey, now());
+  if (siteKey) {
+    db.prepare("INSERT INTO admin_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at")
+      .run("captchaSiteKey", siteKey, now());
+  }
 
   // secret 留空表示不修改。
   const secretValue = input.secret;
@@ -36,7 +40,8 @@ export function saveCaptchaConfig(db, input = {}, { userId = null, secret } = {}
     db.prepare("INSERT INTO app_settings_secret(key,value_encrypted,updated_at,updated_by) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value_encrypted=excluded.value_encrypted, updated_at=excluded.updated_at, updated_by=excluded.updated_by")
       .run(CAPTCHA_SECRET_KEY, encryptValue(secretValue, secret), now(), userId);
   }
-  return { siteKey };
+  const effectiveSiteKey = siteKey || db.prepare("SELECT value FROM admin_settings WHERE key='captchaSiteKey'").get()?.value || "";
+  return { siteKey: effectiveSiteKey };
 }
 
 export function readCaptchaConfig(db, { secret } = {}) {

@@ -113,7 +113,18 @@ export function modalView({ id, title, body }) {
 /** 所有页面共用：打开/关闭、遮罩点击、Esc、焦点回位。 */
 const MODAL_SCRIPT = `<script>
 (function(){
+  // 未保存改动保护：弹窗表单里改过内容后，点取消、点遮罩或按 Esc 关闭时先确认。
+  // 提交成功会清掉标记，正常提交不受影响。
+  document.querySelectorAll("dialog.modal form").forEach(function(form){
+    form.addEventListener("input", function(){ form.__dirty = true; });
+    form.addEventListener("change", function(){ form.__dirty = true; });
+    form.addEventListener("submit", function(){ form.__dirty = false; });
+  });
   function closeDialog(dialog){
+    var form = dialog.querySelector("form");
+    if (form && form.__dirty && !window.confirm("有未保存的改动，确定要关闭吗？")) return;
+    // 确认关闭后清掉标记，否则离开页面时 beforeunload 还会再问一次。
+    if (form) form.__dirty = false;
     if (dialog.open) dialog.close();
     var trigger = dialog.__trigger;
     if (trigger) { trigger.focus(); dialog.__trigger = null; }
@@ -242,6 +253,9 @@ const MODAL_SCRIPT = `<script>
       var list = alarm.querySelector("[data-alarm-list]");
       list.appendChild(row);
       syncEmptyState(alarm);
+      // 闹钟条目是 JS 生成的隐藏字段，不触发 input 事件，这里直接标记改动。
+      var alarmForm = alarm.closest("form");
+      if (alarmForm) alarmForm.__dirty = true;
 
       // 重置输入：清空时间、取消星期选择，方便连续添加下一条。
       timeInput.value = "";
@@ -321,6 +335,8 @@ const MODAL_SCRIPT = `<script>
       item.classList.add("is-picked");
       syncConnectorEmpty(picker);
       closeMenu();
+      var pickerForm = picker.closest("form");
+      if (pickerForm) pickerForm.__dirty = true;
     });
   });
 
@@ -340,6 +356,8 @@ const MODAL_SCRIPT = `<script>
       var alarm = rmReminder.closest(".alarm");
       if (row) row.remove();
       if (alarm) syncEmptyState(alarm);
+      var alarmForm = rmReminder.closest("form");
+      if (alarmForm) alarmForm.__dirty = true;
       return;
     }
     var rmTime = e.target.closest("[data-remove-time]");
@@ -355,6 +373,8 @@ const MODAL_SCRIPT = `<script>
       var picker = rmConn.closest("[data-connector-picker]");
       var tag = rmConn.closest(".connector-tag");
       if (tag) tag.remove();
+      var connForm = rmConn.closest("form");
+      if (connForm) connForm.__dirty = true;
       if (picker) {
         var hiddenWrap = picker.querySelector("[data-connector-hidden]");
         if (hiddenWrap) {
@@ -392,6 +412,7 @@ const MODAL_SCRIPT = `<script>
         var next = !on;
         btn.setAttribute("aria-pressed", next ? "true" : "false");
         btn.classList.toggle("is-on", next);
+        form.__dirty = true;
         if (next) {
           if (!hidden.querySelector('input[value="' + role + '"]')) {
             var input = document.createElement("input");
@@ -560,6 +581,20 @@ ${MODAL_SCRIPT}
       setTimeout(function(){ btn.textContent = old; }, 1200);
     });
   });
+  // 非弹窗表单（设置页等）：填了内容没保存就离开页面时，浏览器提示确认。
+  // 搜索框是 GET 表单，不参与；弹窗里的表单走 closeDialog 的确认。
+  document.querySelectorAll("form").forEach(function(form){
+    if (form.closest("dialog")) return;
+    if ((form.method || "get").toLowerCase() === "get") return;
+    form.addEventListener("input", function(){ form.__dirty = true; });
+    form.addEventListener("change", function(){ form.__dirty = true; });
+    form.addEventListener("submit", function(){ form.__dirty = false; });
+  });
+  window.addEventListener("beforeunload", function(e){
+    var anyDirty = false;
+    document.querySelectorAll("form").forEach(function(form){ if (form.__dirty) anyDirty = true; });
+    if (anyDirty) e.preventDefault();
+  });
   // 筛选状态在侧栏导航间保留：记住各列表页上次的筛选参数，切走再回来时恢复。
   // reopen/draft/ok/error 是一次性参数，不保存，避免回来时又打开弹窗或重复提示。
   try{
@@ -591,6 +626,19 @@ ${reopen ? `<script>
 </script>` : ""}
 </body>
 </html>`;
+}
+
+/** 壳内 404：已登录用户访问不存在的后台地址时，留在导航壳里说明情况，
+ *  而不是看到登录表单（更不会因此丢会话）。 */
+export function notFoundPage(ctx, { title = "页面不存在", message = "这个地址没有对应的后台页面，请检查链接或从左侧导航进入。" } = {}) {
+  return layout({
+    user: ctx.user,
+    counts: ctx.counts || {},
+    active: "",
+    title,
+    description: "",
+    body: `<div class="empty"><span class="em">${esc(title)}</span>${esc(message)}</div>`,
+  });
 }
 
 export function flashes(ok, bad) {
