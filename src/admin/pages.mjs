@@ -1,5 +1,5 @@
 import MarkdownIt from "markdown-it";
-import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtTime, shortId, initials, dataTable, modal, modalButton } from "./layout.mjs";
+import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtTime, shortId, initials, dataTable, modal, modalView, modalButton } from "./layout.mjs";
 import { listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, collectorCredentialDisplay, isCollectorEntrypoint } from "../collector-skills.mjs";
 import { listInvites, inviteStats } from "../invites.mjs";
 import { CHANNEL_KINDS, CHANNEL_KIND_LABEL } from "../domain.mjs";
@@ -19,7 +19,8 @@ export function buildContext(db, extras = {}) {
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const counts = {
-    channels: get("SELECT count(*) c FROM channels").c,
+    // 频道计数与列表同口径：只算未删除的；之前这里算了全部，侧栏数字总比列表多。
+    channels: get("SELECT count(*) c FROM channels WHERE deleted_at IS NULL").c,
     briefs: get("SELECT count(*) c FROM briefs WHERE deleted_at IS NULL").c,
     subscriptions: get("SELECT count(*) c FROM channel_subscriptions").c,
     runs: get("SELECT count(*) c FROM runs").c,
@@ -38,6 +39,57 @@ function pageShell(ctx, opts) {
 /** 从查询参数取出需要自动重开的弹窗 id。 */
 function reopenFrom(ctx) {
   return ctx.reopen || null;
+}
+
+/** 触发方式的人话标签；未知值原样显示。 */
+const TRIGGER_LABEL = { manual: "手动", schedule: "定时", retry: "失败重试", resume: "续跑" };
+export function triggerLabel(trigger) {
+  return TRIGGER_LABEL[trigger] || trigger || "—";
+}
+
+/** 运行失败/未产出原因的人话映射（已知编码才翻译）。 */
+const REASON_LABEL = {
+  "no-material": "无素材：采集结束时没有可用素材",
+  "queue-timeout": "排队超时：40 分钟内未开始执行",
+  "resume-writing": "续跑写作",
+};
+export function reasonLabel(reason) {
+  if (!reason) return "—";
+  return REASON_LABEL[reason] || reason;
+}
+/** 表格里的原因格：已知编码显示人话；原始错误只显示前 60 字，完整内容进 title。 */
+export function reasonCell(reason) {
+  if (!reason) return `<span class="meta">—</span>`;
+  if (REASON_LABEL[reason]) return esc(REASON_LABEL[reason]);
+  const short = reason.length > 60 ? reason.slice(0, 60) + "…" : reason;
+  return `<span title="${esc(reason)}">${esc(short)}</span>`;
+}
+
+/** 偏移分页（?page=N，每页 50 条）：上一页/下一页 + 页码说明。 */
+function pageNav({ page, total, perPage, basePath, params = {} }) {
+  const pages = Math.max(1, Math.ceil(total / perPage));
+  if (pages <= 1) return "";
+  const href = p => {
+    const s = new URLSearchParams(params);
+    if (p > 1) s.set("page", String(p));
+    else s.delete("page");
+    const t = s.toString();
+    return `${basePath}${t ? `?${t}` : ""}`;
+  };
+  return `<div class="pager"><span>第 ${page} / ${pages} 页 · 共 ${total} 条</span><span style="display:flex;gap:8px">
+    ${page > 1 ? `<a class="btn sm" href="${esc(href(page - 1))}">上一页</a>` : ""}
+    ${page < pages ? `<a class="btn sm" href="${esc(href(page + 1))}">下一页</a>` : ""}
+  </span></div>`;
+}
+function pageFromQuery(query) {
+  const p = Number.parseInt(query.page, 10);
+  return Number.isFinite(p) && p > 0 ? p : 1;
+}
+
+/** 截断 ID + 复制按钮：列表里只显示前几位，需要时一键复制完整值。 */
+export function idCell(id, head = 12) {
+  if (!id) return "—";
+  return `<span class="cell-id">${shortId(id, head)}<button type="button" class="copy-btn" data-copy="${esc(id)}" aria-label="复制完整 ID">复制</button></span>`;
 }
 
 /* ---------------------------------------------------------------- overview */
@@ -66,6 +118,9 @@ export function overviewPage(ctx) {
     ['新建频道 · 24h',metric('channels','deleted_at IS NULL')],
     ['新增配置建议 · 24h',metric('pending_changes')],
   ];
+  const failedReasons = all(`SELECT missed_reason AS reason, count(*) c FROM runs WHERE state='failed' AND missed_reason IS NOT NULL AND missed_reason != '' GROUP BY missed_reason ORDER BY c DESC LIMIT 3`);
+  const missedReasons = all(`SELECT missed_reason AS reason, count(*) c FROM runs WHERE state='missed' AND missed_reason IS NOT NULL AND missed_reason != '' GROUP BY missed_reason ORDER BY c DESC LIMIT 3`);
+
   const body = `
     <div class="metrics">
       ${metrics.map(([label,m])=>`<div class="metric">
@@ -82,7 +137,7 @@ export function overviewPage(ctx) {
           columns: [
             { label: "状态", cell: r => stateBadge(r.state) },
             { label: "频道", cell: r => `<a class="cell-link truncate" href="/admin/channels/${esc(r.channel_id)}" title="${esc(r.channel_name)}">${esc(r.channel_name)}</a>` },
-            { label: "触发", cell: r => `<span class="pill">${esc(r.trigger)}</span>` },
+            { label: "触发", cell: r => `<span class="pill">${esc(triggerLabel(r.trigger))}</span>` },
             { label: "开始", cls: "nowrap", cell: r => fmtTime(r.started_at || r.created_at) },
             { label: "操作", cls: "nowrap", cell: r => `<a class="btn sm quiet" href="/admin/runs/${esc(r.id)}">查看</a>` },
           ],
@@ -116,6 +171,12 @@ export function overviewPage(ctx) {
               })
               .join("")}
           </div>
+          ${failedReasons.length || missedReasons.length ? `
+          <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line-2)">
+            <div class="meta" style="margin-bottom:6px">失败与未产出原因（按出现次数）</div>
+            ${failedReasons.map(r => `<div class="status-cell"><span class="truncate" title="${esc(r.reason)}">${esc(reasonLabel(r.reason))}</span><b>${r.c}</b></div>`).join("")}
+            ${missedReasons.map(r => `<div class="status-cell"><span class="truncate" title="${esc(r.reason)}">${esc(reasonLabel(r.reason))}</span><b>${r.c}</b></div>`).join("")}
+          </div>` : ""}
           <div class="quick-links">
             <a class="btn sm" href="/admin/channels">管理频道</a>
             <a class="btn sm" href="/admin/connectors">配置连接器</a>
@@ -140,11 +201,20 @@ export function overviewPage(ctx) {
 export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} } = {}) {
   // 筛选改为按公开状态：预设类型已取消，订阅是关系而不是类型。
   const publishedFilter = ["published", "private"].includes(query.published) ? query.published : "";
+  const q = String(query.q || "").trim();
+  const chipHref = published => {
+    const s = new URLSearchParams();
+    if (published) s.set("published", published);
+    if (q) s.set("q", q);
+    const t = s.toString();
+    return `/admin/channels${t ? `?${t}` : ""}`;
+  };
   const rows = ctx.all(`SELECT c.*, (SELECT count(*) FROM briefs b WHERE b.channel_id=c.id AND b.deleted_at IS NULL) AS brief_count,
       (SELECT count(*) FROM runs r WHERE r.channel_id=c.id) AS run_count,
       (SELECT count(*) FROM channel_subscriptions s WHERE s.channel_id=c.id) AS subscriber_count
-    FROM channels c WHERE c.deleted_at IS NULL ${publishedFilter ? "AND c.published=?" : ""} ORDER BY c.created_at DESC`,
-    ...(publishedFilter ? [publishedFilter === "published" ? 1 : 0] : []));
+    FROM channels c WHERE c.deleted_at IS NULL ${publishedFilter ? "AND c.published=?" : ""} ${q ? "AND c.name LIKE ?" : ""} ORDER BY c.created_at DESC`,
+    ...(publishedFilter ? [publishedFilter === "published" ? 1 : 0] : []),
+    ...(q ? [`%${q}%`] : []));
   const users = ctx.all("SELECT id,name FROM users WHERE password_hash IS NOT NULL AND deleted_at IS NULL ORDER BY created_at");
   // 只列出「可用」连接器（未移除且已启用）：下拉里出现一个选了就会被拒的选项，
   // 等于把服务端校验错误变成用户看不见的陷阱。
@@ -154,11 +224,15 @@ export function channelsPage(ctx, { ok = "", bad = "", draft = null, query = {} 
 
   const body = `
     ${flashes(ok, bad)}
-    <div class="searchbar">
-      <a class="btn sm${publishedFilter === "" ? " primary" : ""}" href="/admin/channels">全部</a>
-      ${[["published", "已公开"], ["private", "私有"]]
-        .map(([k, label]) => `<a class="btn sm${publishedFilter === k ? " primary" : ""}" href="/admin/channels?published=${k}">${label}</a>`).join("")}
-    </div>
+    <form method="get" action="/admin/channels" class="list-tools" role="search">
+      <input class="inp" type="search" name="q" value="${esc(q)}" placeholder="按名称搜索频道" aria-label="按名称搜索频道">
+      <button class="btn">搜索</button>
+      <span class="filter-chips">
+        <a class="fchip" href="${chipHref("")}"${publishedFilter === "" ? ' aria-current="true"' : ""}>全部</a>
+        <a class="fchip" href="${chipHref("published")}"${publishedFilter === "published" ? ' aria-current="true"' : ""}>已公开</a>
+        <a class="fchip" href="${chipHref("private")}"${publishedFilter === "private" ? ' aria-current="true"' : ""}>私有</a>
+      </span>
+    </form>
     <section class="card">
       <div class="card-head"><h2>频道列表</h2><span class="meta">${rows.length} 个</span></div>
       ${
@@ -246,7 +320,7 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
       </div>
       <div class="modal-body">
         <div class="field-row">
-          <div class="field"><label for="${esc(id)}-name">名称</label><input class="inp" id="${esc(id)}-name" name="name" required value="${esc(valueOf("name", isNew ? "" : channel.name))}" placeholder="安全频道"></div>
+          <div class="field"><label for="${esc(id)}-name">名称 <span class="req" aria-hidden="true">*</span></label><input class="inp" id="${esc(id)}-name" name="name" required value="${esc(valueOf("name", isNew ? "" : channel.name))}" placeholder="安全频道"></div>
           <div class="field"><label for="${esc(id)}-kind">类型</label>
             <select class="inp" id="${esc(id)}-kind" name="kind">
               ${CHANNEL_KINDS.map(k => `<option value="${k}"${kind === k ? " selected" : ""}>${CHANNEL_KIND_LABEL[k]}</option>`).join("")}
@@ -259,7 +333,7 @@ export function channelEditorModal({ id, users, connectors, channel = null, time
           </select>
           <span class="hint">保存后归属将实际转移，原归属者立即失去编辑和删除权限；不会自动订阅原归属者。公开频道可另行订阅，订阅者只能取消订阅，不能删除频道本身。</span>
         </div>
-        <div class="field"><label for="${esc(id)}-prompt">提示词</label><textarea class="inp" id="${esc(id)}-prompt" name="prompt" required placeholder="希望追踪什么信息？">${esc(valueOf("prompt", isNew ? "" : channel.prompt))}</textarea></div>
+        <div class="field"><label for="${esc(id)}-prompt">提示词 <span class="req" aria-hidden="true">*</span></label><textarea class="inp" id="${esc(id)}-prompt" name="prompt" required placeholder="希望追踪什么信息？">${esc(valueOf("prompt", isNew ? "" : channel.prompt))}</textarea></div>
         <div class="field"><label for="${esc(id)}-tone">口吻（可选）</label><input class="inp" id="${esc(id)}-tone" name="tone" value="${esc(valueOf("tone", isNew ? "" : channel.tone))}" placeholder="冷静、具体"></div>
         <div class="field"><label for="${esc(id)}-published">公开状态</label>
           <select class="inp" id="${esc(id)}-published" name="published">
@@ -421,7 +495,9 @@ function deleteBriefModal(b) {
   </dialog>`;
 }
 
-/** 订阅者列表：公开频道产出一份日报，订阅者只是读，不改任何配置。 */
+/** 订阅者列表：公开频道产出一份日报，订阅者只是读，不改任何配置。
+ *  只读弹窗，不放任何提交按钮——公开状态的切换只在频道详情页经确认执行，
+ *  不放在查看弹窗里当主按钮。 */
 export function subscribersModal(ctx, c) {
   const subs = ctx.all(
     `SELECT s.*, u.name FROM channel_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.channel_id=? ORDER BY s.created_at`,
@@ -433,12 +509,10 @@ export function subscribersModal(ctx, c) {
         ${s.color ? `<span class="pill"><span class="dot" style="background:${esc(s.color)}"></span>${esc(s.color)}</span>` : `<span class="badge neutral">无颜色</span>`}
       </div>`).join("")}</div>`
     : emptyBlock("还没有订阅者", c.published ? "把频道公开后，其他用户就能订阅。" : "该频道当前是私有的，对非创建者不可见。");
-  return modal({
+  return modalView({
     id: `modal-subs-${c.id}`,
     title: `订阅者 · ${c.name}`,
-    formAction: `/admin/channels/${c.id}/publish`,
-    submitLabel: c.published ? "取消公开" : "设为公开",
-    body: `<input type="hidden" name="published" value="${c.published ? "0" : "1"}">
+    body: `
       <div class="note" style="margin-bottom:12px">${c.published ? "该频道已公开：服务端按创建者的时间表统一产出一期日报，全部订阅者读同一份。" : "该频道未公开：只有创建者可见，也不会出现在可订阅列表中。"}</div>
       <dl class="kv" style="margin-bottom:12px"><dt>订阅人数</dt><dd>${subs.length}</dd></dl>
       ${list}`,
@@ -465,8 +539,9 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
 
   const editModalId = channelModalId(channel.id);
   const subscriberCount = ctx.get("SELECT count(*) AS c FROM channel_subscriptions WHERE channel_id=?", channel.id).c;
-  // 公开状态只由管理员切换；订阅者数量不影响调度。
-  const publishForm = `<form method="post" action="/admin/channels/${esc(channel.id)}/publish" style="display:inline">
+  // 公开状态只由管理员切换；订阅者数量不影响调度。切换前二次确认：
+  // 取消公开会让全部订阅者立即看不到这个频道。
+  const publishForm = `<form method="post" action="/admin/channels/${esc(channel.id)}/publish" style="display:inline" onsubmit="return confirm('${channel.published ? "确定要取消公开吗？订阅者将立即看不到这个频道。" : "确定要公开吗？其他用户将可以订阅这个频道。"}')">
       <input type="hidden" name="published" value="${channel.published ? "0" : "1"}">
       <button class="btn sm">${channel.published ? "取消公开" : "设为公开"}</button>
     </form>`;
@@ -481,7 +556,7 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
             dataTable({
               columns: [
                 { label: "状态", cell: r => stateBadge(r.state) },
-                { label: "触发", cell: r => `<span class="pill">${esc(r.trigger)}</span>` },
+                { label: "触发", cell: r => `<span class="pill">${esc(triggerLabel(r.trigger))}</span>` },
                 { label: "开始", cls: "nowrap", cell: r => fmtTime(r.started_at) },
                 { label: "结束", cls: "nowrap", cell: r => fmtTime(r.finished_at) },
                 { label: "操作", cell: r => `<a class="btn sm quiet" href="/admin/runs/${esc(r.id)}">详情</a>` },
@@ -510,7 +585,7 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
           <div class="card-head"><h2>配置</h2><span class="row-actions"><button type="button" class="btn sm" data-modal-open="${esc(editModalId)}"${busy ? " disabled" : ""}>编辑</button>${publishForm}</span></div>
           <div class="card-body">
             <dl class="kv">
-              <dt>频道 ID</dt><dd>${shortId(channel.id, 12)}</dd>
+              <dt>频道 ID</dt><dd>${idCell(channel.id, 12)}</dd>
               <dt>类型</dt><dd><span class="pill">${esc(CHANNEL_KIND_LABEL[channel.kind] || channel.kind)}</span></dd>
               <dt>公开</dt><dd>${channel.published ? `<span class="badge ok">已公开</span>` : `<span class="badge neutral">私有</span>`}</dd>
               <dt>订阅者</dt><dd>${subscriberCount} 人</dd>
@@ -565,8 +640,9 @@ export function channelDetailPage(ctx, { channel, ok = "", bad = "", draft = nul
 /**
  * 邀请码页。
  *
- * 新生成的码只在本次响应里完整显示一次（`freshCode`），
- * 列表永远只有前缀——截图、录屏、日志聚合都不会带出可用的码。
+ * 未使用的码可以在列表里随时查看完整码值并复制（2026-12-03 上线 blocker 第 7 项的决定，
+ * 覆盖 capability spec 里“完整码只显示一次、列表只给前缀”的原规则）；
+ * 已使用 / 已作废的仍只显示前缀；审计日志仍只记前缀。
  */
 export function invitesPage(ctx, { ok = "", bad = "", freshCode = null, tiers = [] } = {}) {
   const rows = listInvites(ctx.db);
@@ -578,14 +654,18 @@ export function invitesPage(ctx, { ok = "", bad = "", freshCode = null, tiers = 
     return `<span class="badge live">未使用</span>`;
   };
 
+  // 完整码值只对未使用的码返回；已使用/已作废的查不到（也不该查到）。
+  const fullCodeOf = i => (i.status === "unused" ? ctx.get("SELECT code FROM invites WHERE id=?", i.id)?.code || "" : "");
+
   const body = `
     ${flashes(ok, bad)}
     ${freshCode
-      ? `<section class="card" style="margin-bottom:16px;border-color:#cfe6da">
-          <div class="card-head" style="background:var(--ok-soft);border-color:#cfe6da"><h2>新邀请码 · 只显示这一次</h2></div>
+      ? `<section class="card" style="margin-bottom:16px;border-color:#bbf7d0">
+          <div class="card-head" style="background:var(--positive-soft);border-color:#bbf7d0"><h2>新邀请码 · 只显示这一次</h2></div>
           <div class="card-pad">
             <div class="invite-code mono" data-fresh-code>${esc(freshCode)}</div>
-            <div class="note" style="margin-top:12px">把它发给要注册的人。严格一次性、永久有效；使用后立即失效。离开本页后将无法再看到完整码值。</div>
+            <div style="margin-top:8px"><button type="button" class="btn sm" data-copy="${esc(freshCode)}">复制完整码值</button></div>
+            <div class="note" style="margin-top:12px">把它发给要注册的人。严格一次性、永久有效；使用后立即失效。未使用的码也可以随时在下面列表里查看完整码值。</div>
           </div>
         </section>`
       : ""}
@@ -595,20 +675,34 @@ export function invitesPage(ctx, { ok = "", bad = "", freshCode = null, tiers = 
         <div class="card-head"><h2>邀请码</h2><span class="meta">${stats.total} 个 · 未使用 ${stats.unused}</span></div>
         ${dataTable({
           columns: [
-            { label: "前缀", cls: "mono", cell: i => `<span title="只显示前缀">${esc(i.prefix)}…</span>` },
+            { label: "码值", cls: "mono", cell: i => {
+                if (i.status !== "unused") return `<span title="已使用/已作废的码只显示前缀">${esc(i.prefix)}…</span>`;
+                const code = fullCodeOf(i);
+                return code ? `<span class="cell-id"><span>${esc(code)}</span><button type="button" class="copy-btn" data-copy="${esc(code)}" aria-label="复制完整码值">复制</button></span>` : `<span>${esc(i.prefix)}…</span>`;
+              } },
             { label: "档位", cell: i => `<span class="pill">${esc(i.tierLabel || i.tier)}</span>` },
             { label: "状态", cell: i => statusBadge(i.status) },
             { label: "使用者", optional: true, cell: i => (i.usedBy ? esc(i.usedBy) : `<span class="meta">—</span>`) },
             { label: "使用时间", cls: "nowrap", optional: true, cell: i => (i.usedAt ? fmtTime(i.usedAt) : `<span class="meta">—</span>`) },
             { label: "创建", cls: "nowrap", optional: true, cell: i => fmtTime(i.createdAt, { short: true }) },
             { label: "操作", cls: "nowrap", cell: i => (i.status === "unused"
-                ? `<form method="post" action="/admin/invites/${esc(i.id)}/revoke"><button class="btn sm danger">作废</button></form>`
+                ? `<button type="button" class="btn sm danger" data-modal-open="modal-invite-revoke-${esc(i.id)}">作废</button>`
                 : `<span class="meta">—</span>`) },
           ],
           rows,
           empty: emptyBlock("还没有邀请码", "点右上角「生成邀请码」，选一个档位。"),
         })}
       </section>
+
+      ${rows.filter(i => i.status === "unused").map(i => modal({
+        id: `modal-invite-revoke-${i.id}`,
+        title: "作废邀请码",
+        submitLabel: "确认作废",
+        submitVariant: "danger",
+        formAction: `/admin/invites/${i.id}/revoke`,
+        body: `<p style="margin:0">确定要作废邀请码 <b class="mono">${esc(i.prefix)}…</b>（${esc(i.tierLabel || i.tier)}档）吗？</p>
+          <div class="note">作废后这个码无法恢复，用它注册会被拒绝；审计日志会留下一条记录。</div>`,
+      })).join("")}
 
       ${modal({
         id: "modal-invite",
@@ -622,31 +716,37 @@ export function invitesPage(ctx, { ok = "", bad = "", freshCode = null, tiers = 
             <span class="hint">用这个码注册的账号会得到所选档位。不能生成管理员码。</span>
           </div>
           <div class="field"><label for="inv-note">备注（可选）</label><input class="inp" id="inv-note" name="note" placeholder="例如：给老王"></div>
-          <div class="note">邀请码严格一次性、永久有效；码值只在生成后显示一次。</div>`,
+          <div class="note">邀请码严格一次性、永久有效；未使用的码可以在列表里随时查看完整码值并复制。</div>`,
       })}
     </div>`;
   return pageShell(ctx, {
     active: "invites",
     title: "邀请码",
     eyebrow: "Access",
-    description: "邀请码用于客户端自助注册。每个码严格一次性、永久有效，并绑定一个档位。",
+    description: "邀请码用于客户端自助注册。每个码严格一次性、永久有效，并绑定一个档位；未使用的码可在列表里查看完整码值。",
     actions: tiers.length ? modalButton({ id: "modal-invite", label: "生成邀请码" }) : "",
     body,
   });
 }
 
-export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null, tiers = [] } = {}) {
+export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null, tiers = [], query = {} } = {}) {
+  const q = String(query.q || "").trim();
   // 频道数按配额口径统计：只算未删除的自有频道，与 plans.mjs 的判定保持一致。
   const rows = ctx.all(`SELECT u.id, u.name, u.email, u.tier, u.created_at, u.last_login_at, u.deleted_at,
       (u.password_hash IS NOT NULL) AS has_password,
       (SELECT count(*) FROM channels c WHERE c.user_id=u.id AND c.deleted_at IS NULL) AS channel_count
-    FROM users u ORDER BY (u.deleted_at IS NOT NULL), u.created_at DESC`);
+    FROM users u ${q ? "WHERE (u.name LIKE ? OR u.email LIKE ?)" : ""} ORDER BY (u.deleted_at IS NOT NULL), u.created_at DESC`,
+    ...(q ? [`%${q}%`, `%${q}%`] : []));
+  // 最后一个管理员不可删除（服务端 softDeleteUser 同样会拦，这里先在界面上说明）。
+  const adminCount = ctx.get("SELECT count(*) c FROM users WHERE tier='admin' AND deleted_at IS NULL").c;
+  const isSelf = u => ctx.user && ctx.user.id === u.id;
+  const isLastAdmin = u => u.tier === "admin" && adminCount <= 1;
   const body = `
     ${flashes(ok, bad)}
     ${
       created
-        ? `<section class="card" style="margin-bottom:16px;border-color:#cfe6da">
-            <div class="card-head" style="background:var(--ok-soft);border-color:#cfe6da"><h2>新用户已创建 · Token 只显示一次</h2></div>
+        ? `<section class="card" style="margin-bottom:16px;border-color:#bbf7d0">
+            <div class="card-head" style="background:var(--positive-soft);border-color:#bbf7d0"><h2>新用户已创建 · Token 只显示一次</h2></div>
             <div class="card-pad">
               <dl class="kv"><dt>用户</dt><dd>${esc(created.name)}</dd></dl>
               <div class="note" style="margin-top:12px">手机端用同一套账号密码登录 <code>POST /api/v1/login</code> 换取会话凭证，无需另外分发 Token。密码已用 bcrypt 哈希保存，创建后无法查看。</div>
@@ -654,24 +754,22 @@ export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null
           </section>`
         : ""
     }
+    <form method="get" action="/admin/users" class="list-tools" role="search">
+      <input class="inp" type="search" name="q" value="${esc(q)}" placeholder="按用户名或邮箱搜索" aria-label="按用户名或邮箱搜索">
+      <button class="btn">搜索</button>
+    </form>
     <div class="stack">
       <section class="card">
         <div class="card-head"><h2>用户</h2><span class="meta">${rows.length} 个</span></div>
         ${dataTable({
           columns: [
-            { label: "用户", cell: u => `<span class="cell-id"><span class="avatar">${initials(u.name)}</span><b title="${esc(u.name)}">${esc(u.name)}</b></span>${u.deleted_at ? ` <span class="badge bad">已删除</span>` : ""}` },
+            { label: "用户", cell: u => `<span class="cell-id"><span class="avatar">${initials(u.name)}</span><b title="${esc(u.name)}"${u.deleted_at ? ' style="color:var(--muted-2)"' : ""}>${esc(u.name)}</b></span>${u.deleted_at ? ` <span class="badge bad">已删除</span>` : ""}${isSelf(u) ? ` <span class="badge live">当前账号</span>` : ""}` },
             { label: "邮箱", cls: "mono", optional: true, cell: u => (u.email ? esc(u.email) : `<span class="meta">—</span>`) },
             { label: "档位", cell: u => {
                 const tier = u.tier || "free";
                 const cls = tier === "admin" ? "live" : (tier === "pro" ? "ok" : "neutral");
                 return `<span class="badge ${cls}">${esc(tier)}</span>`;
               } },
-            { label: "改档位", cls: "nowrap", cell: u => `<form method="post" action="/admin/users/${esc(u.id)}/tier" class="tier-form">
-                <select class="inp sm" name="tier" aria-label="修改 ${esc(u.name)} 的档位">
-                  ${tiers.map(t => `<option value="${esc(t.id)}"${(u.tier || "free") === t.id ? " selected" : ""}>${esc(t.label)}（${t.channelLimit === null ? "不限" : t.channelLimit + " 条"}）</option>`).join("")}
-                </select>
-                <button class="btn sm">保存</button>
-              </form>` },
             { label: "后台登录", cell: u => (u.has_password ? `<span class="badge ok">已设置密码</span>` : `<span class="badge neutral">未设密码</span>`) },
             { label: "最近登录", cls: "nowrap", optional: true, cell: u => (u.last_login_at ? fmtTime(u.last_login_at) : "—") },
             { label: "频道", cls: "num", cell: u => String(u.channel_count) },
@@ -680,24 +778,44 @@ export function usersPage(ctx, { ok = "", bad = "", created = null, draft = null
                 ? `<form method="post" action="/admin/users/${esc(u.id)}/restore" style="display:inline">
                      <button class="btn sm">恢复</button>
                    </form>`
-                : `<button type="button" class="btn sm danger" data-modal-open="modal-user-del-${esc(u.id)}">删除</button>`) },
+                : `<span class="row-actions">
+                     <button type="button" class="btn sm" data-modal-open="modal-user-tier-${esc(u.id)}">编辑档位</button>
+                     ${isSelf(u)
+                       ? `<span class="meta" title="不能删除当前登录的账号">不可删除</span>`
+                       : isLastAdmin(u)
+                         ? `<span class="meta" title="最后一个管理员，不可删除">不可删除</span>`
+                         : `<button type="button" class="btn sm danger" data-modal-open="modal-user-del-${esc(u.id)}">删除</button>`}
+                   </span>`) },
           ],
           rows,
           empty: emptyBlock("还没有用户"),
         })}
       </section>
 
+      ${rows.filter(u => !u.deleted_at).map(u => modal({
+        id: `modal-user-tier-${u.id}`,
+        title: `编辑档位 · ${u.name}`,
+        submitLabel: "保存",
+        formAction: `/admin/users/${u.id}/tier`,
+        body: `<div class="field"><label for="tier-${esc(u.id)}">档位</label>
+            <select class="inp" id="tier-${esc(u.id)}" name="tier">
+              ${tiers.map(t => `<option value="${esc(t.id)}"${(u.tier || "free") === t.id ? " selected" : ""}>${esc(t.label)}（${t.channelLimit === null ? "不限" : t.channelLimit + " 条"}）</option>`).join("")}
+            </select>
+            <span class="hint">改动立即生效，无需对方重新登录，并记入审计。档位决定自建频道上限、Ask 与日报配图；admin 不限。</span>
+          </div>`,
+      })).join("")}
+
       ${modal({
         id: "modal-user",
         title: "创建用户",
         submitLabel: "创建账号",
         formAction: "/admin/users",
-        body: `<div class="field"><label for="u-name">用户名</label><input class="inp" id="u-name" name="name" required placeholder="例如：admin" value="${esc(draft?.values?.name || "")}"></div>
-          <div class="field"><label for="u-pass">初始密码</label><input class="inp" id="u-pass" name="password" type="password" minlength="8" required autocomplete="new-password" placeholder="至少 8 位"><span class="hint">密码以 bcrypt 哈希保存，创建后无法查看。</span></div>
+        body: `<div class="field"><label for="u-name">用户名 <span class="req" aria-hidden="true">*</span></label><input class="inp" id="u-name" name="name" required placeholder="例如：admin" value="${esc(draft?.values?.name || "")}"></div>
+          <div class="field"><label for="u-pass">初始密码 <span class="req" aria-hidden="true">*</span></label><input class="inp" id="u-pass" name="password" type="password" minlength="8" required autocomplete="new-password" placeholder="至少 8 位"><span class="hint">密码以 bcrypt 哈希保存，创建后无法查看。</span></div>
           <div class="note">只有设置了密码的用户才能登录管理后台。</div>`,
       })}
 
-      ${rows.filter(u => !u.deleted_at).map(u => `<dialog class="modal" id="modal-user-del-${esc(u.id)}" aria-labelledby="modal-user-del-${esc(u.id)}-title">
+      ${rows.filter(u => !u.deleted_at && !isSelf(u) && !isLastAdmin(u)).map(u => `<dialog class="modal" id="modal-user-del-${esc(u.id)}" aria-labelledby="modal-user-del-${esc(u.id)}-title">
         <form method="post" action="/admin/users/${esc(u.id)}/delete" class="modal-form">
           <div class="modal-head">
             <h2 id="modal-user-del-${esc(u.id)}-title">删除用户</h2>
@@ -754,13 +872,14 @@ export function pendingPage(ctx, { ok = "", bad = "" } = {}) {
         rows.length
           ? `<div class="rows">${rows.map(p => {
               const channel = ctx.get("SELECT name FROM channels WHERE id=?", p.channel_id);
+              const statusLabel = { pending: "待确认", applied: "已应用", rejected: "已拒绝" }[p.status] || p.status;
               return `<div class="row">
                 <div class="t">
                   <b>${esc(channel?.name || p.channel_id)}</b>
                   <small class="mono">${esc(p.patch_json.slice(0, 120))}</small>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center">
-                  <span class="badge ${p.status === "pending" ? "warn" : p.status === "applied" ? "ok" : "neutral"}">${esc(p.status)}</span>
+                  <span class="badge ${p.status === "pending" ? "warn" : p.status === "applied" ? "ok" : "neutral"}">${esc(statusLabel)}</span>
                   ${p.status === "pending"
                     ? `<form method="post" action="/admin/pending/${esc(p.id)}/approve"><button class="btn sm">批准</button></form>
                        <form method="post" action="/admin/pending/${esc(p.id)}/reject"><button class="btn sm danger">拒绝</button></form>`
@@ -782,21 +901,32 @@ export function pendingPage(ctx, { ok = "", bad = "" } = {}) {
 
 /* -------------------------------------------------------------------- audit */
 
-export function auditPage(ctx) {
-  const rows = ctx.all("SELECT * FROM audit_log ORDER BY id DESC LIMIT 200");
+export function auditPage(ctx, { query = {} } = {}) {
+  const q = String(query.q || "").trim();
+  const page = pageFromQuery(query);
+  const perPage = 50;
+  const where = q ? `WHERE (a.action LIKE ? OR a.entity_type LIKE ? OR a.entity_id LIKE ?)` : "";
+  const args = q ? [`%${q}%`, `%${q}%`, `%${q}%`] : [];
+  const total = ctx.get(`SELECT count(*) c FROM audit_log a ${where}`, ...args).c;
+  const rows = ctx.all(`SELECT a.*, u.name AS user_name FROM audit_log a LEFT JOIN users u ON u.id=a.user_id ${where} ORDER BY a.id DESC LIMIT ? OFFSET ?`, ...args, perPage, (page - 1) * perPage);
   const body = `
+    <form method="get" action="/admin/audit" class="list-tools" role="search">
+      <input class="inp" type="search" name="q" value="${esc(q)}" placeholder="按动作、实体或 ID 搜索" aria-label="搜索审计日志">
+      <button class="btn">搜索</button>
+    </form>
     <section class="card">
-      <div class="card-head"><h2>审计日志</h2><span class="meta">最近 ${rows.length} 条</span></div>
+      <div class="card-head"><h2>审计日志</h2><span class="meta">共 ${total} 条</span></div>
       ${dataTable({
         columns: [
           { label: "动作", cell: a => `<b>${esc(a.action)}</b>` },
+          { label: "操作人", cell: a => (a.user_name ? esc(a.user_name) : `<span class="meta">系统</span>`) },
           { label: "实体", cell: a => `<span class="pill">${esc(a.entity_type)}</span>` },
-          { label: "实体 ID", cell: a => (a.entity_id ? shortId(a.entity_id, 12) : "—") },
+          { label: "实体 ID", cell: a => (a.entity_id ? idCell(a.entity_id, 12) : "—") },
           { label: "时间", cls: "nowrap", cell: a => fmtTime(a.created_at) },
         ],
         rows,
         empty: emptyBlock("还没有审计记录"),
-      })}
+      }) + pageNav({ page, total, perPage, basePath: "/admin/audit", params: q ? { q } : {} })}
     </section>`;
   return pageShell(ctx, {
     active: "audit",
@@ -819,6 +949,8 @@ export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = nu
   const maxTotal = get("maxTotal", 8);
   const maxCollectors = get("maxCollectors", 4);
   const timeZone = ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai";
+  const tzOptions = ["Asia/Shanghai", "Asia/Tokyo", "Asia/Hong_Kong", "Asia/Taipei", "Asia/Singapore", "UTC", "Europe/London", "Europe/Paris", "America/New_York", "America/Los_Angeles", "Australia/Sydney"];
+  const tzSelect = [...new Set([timeZone, ...tzOptions])].map(z => `<option value="${esc(z)}"${z === timeZone ? " selected" : ""}>${esc(z)}</option>`).join("");
   const body = `
     ${flashes(ok, bad)}
     ${secretMissing ? `<section class="card" style="margin-bottom:16px;border-color:#fecaca">
@@ -839,7 +971,7 @@ export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = nu
             </div>
             <div class="field">
               <label for="st-tz">时区</label>
-              <input class="inp" id="st-tz" name="timeZone" value="${esc(timeZone)}" placeholder="Asia/Shanghai">
+              <select class="inp" id="st-tz" name="timeZone">${tzSelect}</select>
               <span class="hint">IANA 时区名；决定采集时间表里的 HH:MM 按哪个时区解释。保存后调度下一轮即生效，无需重启。</span>
             </div>
             <div class="note">并发上限保存在数据库中，服务重启后生效；时区即时生效。都不会中断正在进行的运行。</div>
@@ -912,7 +1044,7 @@ export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = nu
             ? `<div class="note">已配置。注册与找回密码会要求通过图形验证。</div>`
             : `<div class="note warn">未配置。此时不要求图形验证——注册接口没有防脚本能力。填好 site key 与 secret 后自动启用。</div>`}
           <form method="post" action="/admin/captcha" class="form" style="margin-top:14px">
-            <div class="field"><label for="c-site">Site Key</label><input class="inp mono" id="c-site" name="siteKey" value="${esc(captcha?.siteKey || "")}" placeholder="10000000-ffff-ffff-ffff-000000000001"></div>
+            <div class="field"><label for="c-site">Site Key</label><input class="inp mono" id="c-site" name="siteKey" type="password" autocomplete="off" value="" placeholder="${captcha?.siteKey ? "已配置，留空表示不修改" : "hCaptcha site key"}"><span class="hint">${captcha?.siteKey ? "当前已配置，留空即保持不变；不会回显完整值。" : "保存后只显示掩码。"}</span></div>
             <div class="field">
               <label for="c-secret">Secret</label>
               <input class="inp mono" id="c-secret" name="secret" type="password" autocomplete="off" value="" placeholder="${captcha?.hasSecret ? "已配置，留空表示不修改" : "hCaptcha secret"}">
@@ -931,7 +1063,6 @@ export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = nu
             <dt>时区</dt><dd>${esc(ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai")}</dd>
             <dt>模型协议</dt><dd><span class="pill">${esc(process.env.LLM_PROTOCOL === "anthropic" ? "anthropic" : "openai-compatible")}</span></dd>
             <dt>模型</dt><dd class="mono">${esc(process.env.LLM_MODEL || "—")}</dd>
-            <dt>数据库</dt><dd class="mono">${esc(process.env.DB_PATH || "data/reach-news.sqlite")}</dd>
           </dl>
         </div>
       </section>
@@ -1245,34 +1376,39 @@ function terminateRunForm(ctx, run, { list = false } = {}) {
 
 export function runsPage(ctx, { query = {}, ok = "", bad = "" } = {}) {
   const state = query.state || "";
+  const page = pageFromQuery(query);
+  const perPage = 50;
+  const where = state ? "WHERE r.state=?" : "";
+  const args = state ? [state] : [];
+  const total = ctx.get(`SELECT count(*) c FROM runs r JOIN channels c ON c.id=r.channel_id ${where}`, ...args).c;
   const rows = ctx.all(
     `SELECT r.*, c.name AS channel_name FROM runs r JOIN channels c ON c.id=r.channel_id
-      ${state ? "WHERE r.state=?" : ""} ORDER BY r.created_at DESC`,
-    ...(state ? [state] : [])
+      ${where} ORDER BY r.created_at DESC LIMIT ? OFFSET ?`,
+    ...args, perPage, (page - 1) * perPage
   );
-  const page = pager({ items: rows, nextCursor: null }, "/admin/runs", state ? { state } : {});
-  const states = ["", "queued", "collecting", "writing", "published", "failed", "missed", "cancelled"];
+  const states = [["", "全部"], ["queued", "排队中"], ["collecting", "采集中"], ["writing", "写作中"], ["published", "已发布"], ["failed", "失败"], ["missed", "未产出"], ["cancelled", "已取消"]];
+  const chipHref = s => s ? `/admin/runs?state=${s}` : "/admin/runs";
   const body = `
     ${flashes(ok, bad)}
-    <div class="searchbar">
-      ${states.map(s => `<a class="btn sm${s === state ? " primary" : ""}" href="/admin/runs${s ? `?state=${s}` : ""}">${s ? esc(s) : "全部"}</a>`).join("")}
+    <div class="filter-chips" style="margin-bottom:12px" role="group" aria-label="按状态筛选">
+      ${states.map(([s, label]) => `<a class="fchip" href="${chipHref(s)}"${s === state ? ' aria-current="true"' : ""}>${label}</a>`).join("")}
     </div>
     <section class="card">
-      <div class="card-head"><h2>运行记录</h2><span class="meta">${rows.length} 条</span></div>
+      <div class="card-head"><h2>运行记录</h2><span class="meta">共 ${total} 条</span></div>
       ${
         dataTable({
           columns: [
             { label: "状态", cell: r => stateBadge(r.state) },
             { label: "频道", cell: r => `<a class="cell-link" href="/admin/channels/${esc(r.channel_id)}">${esc(r.channel_name)}</a>` },
-            { label: "触发", cell: r => `<span class="pill">${esc(r.trigger)}</span>` },
+            { label: "触发", cell: r => `<span class="pill">${esc(triggerLabel(r.trigger))}</span>` },
             { label: "开始", cls: "nowrap", cell: r => fmtTime(r.started_at) },
             { label: "结束", cls: "nowrap", cell: r => fmtTime(r.finished_at) },
-            { label: "备注", cls: "mono", optional: true, cell: r => esc(r.missed_reason || "") },
+            { label: "备注", cls: "mono", optional: true, cell: r => reasonCell(r.missed_reason) },
             { label: "操作", cell: r => `<span class="row-actions"><a class="btn sm quiet" href="/admin/runs/${esc(r.id)}">详情</a>${terminateRunForm(ctx, r, { list: true })}</span>` },
           ],
           rows,
           empty: emptyBlock("没有匹配的运行记录"),
-        }) + page
+        }) + pageNav({ page, total, perPage, basePath: "/admin/runs", params: state ? { state } : {} })
       }
     </section>`;
   return pageShell(ctx, {
@@ -1343,11 +1479,11 @@ export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
             <dl class="kv">
               <dt>状态</dt><dd>${stateBadge(run.state)}</dd>
               <dt>频道</dt><dd><a href="/admin/channels/${esc(run.channel_id)}">${esc(channel?.name || "—")}</a></dd>
-              <dt>触发</dt><dd><span class="pill">${esc(run.trigger)}</span></dd>
+              <dt>触发</dt><dd><span class="pill">${esc(triggerLabel(run.trigger))}</span></dd>
               <dt>开始</dt><dd>${fmtTime(run.started_at)}</dd>
               <dt>结束</dt><dd>${fmtTime(run.finished_at)}</dd>
               <dt>续跑次数</dt><dd>${run.resume_count}</dd>
-              <dt>原因</dt><dd>${esc(run.missed_reason || "—")}</dd>
+              <dt>原因</dt><dd>${esc(reasonLabel(run.missed_reason))}${run.missed_reason && !REASON_LABEL[run.missed_reason] ? `<details style="margin-top:4px"><summary>原始错误</summary><pre class="skill-readonly">${esc(run.missed_reason)}</pre></details>` : ""}</dd>
             </dl>
             ${
               briefRow
@@ -1377,18 +1513,41 @@ export function runDetailPage(ctx, { run, ok = "", bad = "" } = {}) {
 /* -------------------------------------------------------------- connectors */
 
 
-export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
+export function briefsPage(ctx, { ok = "", bad = "", query = {} } = {}) {
+  const q = String(query.q || "").trim();
+  const sort = query.sort === "old" ? "old" : "new";
+  const page = pageFromQuery(query);
+  const perPage = 50;
+  const where = `WHERE b.deleted_at IS NULL ${q ? "AND b.title LIKE ?" : ""}`;
+  const args = q ? [`%${q}%`] : [];
+  const total = ctx.get(`SELECT count(*) c FROM briefs b ${where}`, ...args).c;
   // 管理员看全部历史：频道被软删后，它产出的日报仍要能读，只标注「频道已删除」。
   const rows = ctx.all(`SELECT b.*, c.name AS channel_name, c.deleted_at AS channel_deleted_at
-    FROM briefs b JOIN channels c ON c.id=b.channel_id WHERE b.deleted_at IS NULL ORDER BY b.created_at DESC`);
+    FROM briefs b JOIN channels c ON c.id=b.channel_id ${where} ORDER BY b.created_at ${sort === "old" ? "ASC" : "DESC"} LIMIT ? OFFSET ?`,
+    ...args, perPage, (page - 1) * perPage);
+  const sortHref = s => {
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (s === "old") params.set("sort", "old");
+    const t = params.toString();
+    return `/admin/briefs${t ? `?${t}` : ""}`;
+  };
   const body = `
     ${flashes(ok, bad)}
+    <form method="get" action="/admin/briefs" class="list-tools" role="search">
+      <input class="inp" type="search" name="q" value="${esc(q)}" placeholder="按标题搜索日报" aria-label="按标题搜索日报">
+      <button class="btn">搜索</button>
+      <span class="filter-chips">
+        <a class="fchip" href="${sortHref("new")}"${sort === "new" ? ' aria-current="true"' : ""}>最新在前</a>
+        <a class="fchip" href="${sortHref("old")}"${sort === "old" ? ' aria-current="true"' : ""}>最早在前</a>
+      </span>
+    </form>
     <section class="card">
-      <div class="card-head"><h2>全部日报</h2><span class="meta">${rows.length} 份</span></div>
+      <div class="card-head"><h2>全部日报</h2><span class="meta">共 ${total} 份</span></div>
       ${
         dataTable({
           columns: [
-            { label: "标题", cell: b => `<a class="cell-link" href="/admin/briefs/${esc(b.id)}">${esc(b.title)}</a>${b.summary ? `<div class="meta" style="margin-top:2px;max-width:62ch;white-space:normal">${esc(b.summary)}</div>` : ""}` },
+            { label: "标题", cell: b => `<a class="cell-link" href="/admin/briefs/${esc(b.id)}">${esc(b.title)}</a>${b.summary ? `<div class="meta clamp-2" style="margin-top:2px;max-width:62ch">${esc(b.summary)}</div>` : ""}` },
             { label: "频道", cell: b => (b.channel_deleted_at
               ? `<span class="truncate" title="${esc(b.channel_name)}">${esc(b.channel_name)}</span> <span class="badge bad">频道已删除</span>`
               : `<a href="/admin/channels/${esc(b.channel_id)}">${esc(b.channel_name)}</a>`) },
@@ -1405,7 +1564,7 @@ export function briefsPage(ctx, { ok = "", bad = "" } = {}) {
           ],
           rows,
           empty: emptyBlock("还没有日报", "完成一次成功运行后会出现。"),
-        })
+        }) + pageNav({ page, total, perPage, basePath: "/admin/briefs", params: { ...(q ? { q } : {}), ...(sort === "old" ? { sort: "old" } : {}) } })
       }
     </section>
     ${rows.map(deleteBriefModal).join("")}`;

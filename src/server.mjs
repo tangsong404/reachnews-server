@@ -985,7 +985,7 @@ async function adminGet(req, res, path, query) {
     ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
     return wrap(channelsPage(ctx, { ok, bad, draft, query: Object.fromEntries(query.searchParams) }));
   }
-  if (path === "/admin/briefs") return wrap(briefsPage(ctx, { ok, bad }));
+  if (path === "/admin/briefs") return wrap(briefsPage(ctx, { ok, bad, query: Object.fromEntries(query.searchParams) }));
   if (path === "/admin/runs") { res.setHeader("cache-control", "no-store"); return wrap(runsPage(ctx, { query: Object.fromEntries(query.searchParams), ok, bad })); }
   if(path==="/admin/connectors"){
     const viewId=query.searchParams.get('view');const detail=viewId?getSkill(db,viewId):null;
@@ -999,12 +999,12 @@ async function adminGet(req, res, path, query) {
   if (path === "/admin/users") {
     const draft = takeFormDraft(query.searchParams.get("draft"));
     ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
-    return wrap(usersPage(ctx, { ok, bad, draft, tiers: tierOptions() }));
+    return wrap(usersPage(ctx, { ok, bad, draft, tiers: tierOptions(), query: Object.fromEntries(query.searchParams) }));
   }
   // 预设已并入频道（kind=preset），旧入口重定向到频道页。
   if (path === "/admin/presets") return redirect(res, "/admin/channels", {}, 302);
   if (path === "/admin/pending") return wrap(pendingPage(ctx, { ok, bad }));
-  if (path === "/admin/audit") return wrap(auditPage(ctx));
+  if (path === "/admin/audit") return wrap(auditPage(ctx, { query: Object.fromEntries(query.searchParams) }));
   if (path === "/admin/invites") {
     return wrap(invitesPage(ctx, { ok, bad, tiers: tierOptions({ includeAdmin: false }) }));
   }

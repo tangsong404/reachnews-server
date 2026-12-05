@@ -76,7 +76,7 @@ export function modalButton({ id, label, variant = "primary" }) {
   return `<button type="button" class="btn ${variant}" data-modal-open="${esc(id)}">${esc(label)}</button>`;
 }
 
-export function modal({ id, title, body, submitLabel = "保存", formAction, formMethod = "post" }) {
+export function modal({ id, title, body, submitLabel = "保存", submitVariant = "primary", formAction, formMethod = "post" }) {
   return `<dialog class="modal" id="${esc(id)}" aria-labelledby="${esc(id)}-title">
     <form method="${esc(formMethod)}" action="${esc(formAction)}" class="modal-form">
       <div class="modal-head">
@@ -86,9 +86,27 @@ export function modal({ id, title, body, submitLabel = "保存", formAction, for
       <div class="modal-body">${body}</div>
       <div class="modal-foot">
         <button type="button" class="btn" data-modal-close>取消</button>
-        <button class="btn primary">${esc(submitLabel)}</button>
+        <button class="btn ${esc(submitVariant)}">${esc(submitLabel)}</button>
       </div>
     </form>
+  </dialog>`;
+}
+
+/**
+ * 只读弹窗：没有表单、没有提交按钮，只展示内容 + 关闭。
+ * 用于订阅者列表这类「看看就好」的地方，避免在查看弹窗里放一个
+ * 容易误点的 destructive 主按钮。
+ */
+export function modalView({ id, title, body }) {
+  return `<dialog class="modal" id="${esc(id)}" aria-labelledby="${esc(id)}-title">
+    <div class="modal-head">
+      <h2 id="${esc(id)}-title">${esc(title)}</h2>
+      <button type="button" class="modal-close" data-modal-close aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">${body}</div>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-modal-close>关闭</button>
+    </div>
   </dialog>`;
 }
 
@@ -531,6 +549,17 @@ ${MODAL_SCRIPT}
 </script>
 <script>
 (function(){
+  // 一键复制：[data-copy] 按钮把完整值写进剪贴板，成功后短暂显示“已复制”。
+  document.addEventListener("click", function(e){
+    var btn = e.target.closest("[data-copy]");
+    if (!btn || !navigator.clipboard) return;
+    var value = btn.getAttribute("data-copy");
+    navigator.clipboard.writeText(value).then(function(){
+      var old = btn.textContent;
+      btn.textContent = "已复制";
+      setTimeout(function(){ btn.textContent = old; }, 1200);
+    });
+  });
   // 筛选状态在侧栏导航间保留：记住各列表页上次的筛选参数，切走再回来时恢复。
   // reopen/draft/ok/error 是一次性参数，不保存，避免回来时又打开弹窗或重复提示。
   try{
