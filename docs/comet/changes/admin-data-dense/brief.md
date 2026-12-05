@@ -78,6 +78,8 @@ Layout 视觉体系（深色侧栏、Indigo 强调色、12px 圆角、阴影）�
 
 - 分支 `feat/admin-data-dense`（自 master 快照 `4743cd58`），提交分支 + PR 到 `master`，
   PR 标题 “Admin console: Data Dense restyle”。不合并、不部署。
+- PR 已提交：#1（https://github.com/tangsong404/reachnews-server/pull/1，由父代理提交），
+  验收 A1–A23 已全部标为 passed（见 comet-state.yaml）。
 - 推送只走 `~/workspace/reachnews-server-push-server.py`（Git Data API），
   一次逻辑提交推一次，推完验证。
 - 验收：`npm test` 保持通过（admin 两文件 31 项基线全绿；全量基线 526 通过、
