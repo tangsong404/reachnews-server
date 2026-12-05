@@ -276,7 +276,7 @@ textarea.inp{min-height:72px;height:auto;resize:vertical}
 .kv dd{margin:0;min-width:0;color:var(--ink-2)}
 .kv dd.mono{overflow-wrap:anywhere}
 /* grid 项默认 min-width:auto，会被长文本撑开；这里强制可收缩，否则操作按钮被挤出可视区 */
-.rows{display:grid;grid-template-columns:minmax(0,1fr)}
+.rows{display:grid;grid-template-columns:minmax(0,1fr);align-content:start}
 .rows > .row{min-width:0}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 12px;border-bottom:1px solid var(--line-2);min-height:32px}
 .row:last-child{border-bottom:0}
