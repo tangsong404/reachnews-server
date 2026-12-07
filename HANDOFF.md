@@ -1,12 +1,12 @@
 # 新会话从这里开始
 
-最后核实：2026-12-04（Asia/Shanghai）。
+最后核实：2026-12-07（Asia/Shanghai）。
 
 请先阅读 **[完整交接与避坑清单](<docs/session-handoff-2026-11-30.md>)** 与 **[12月1日集中环境变量发布增量](<docs/environment-variables-deployment.md>)**，以及 **[仅Shell入口发布增量](<docs/shell-entrypoint-deployment.md>)**，再核对当前状态；旧交接中的版本、登录待确认与环境变量取消状态以本页及增量为准，不要直接重启或重部署。
 
 关键事项：
 
-- 生产固定发布为`23acfbd`，不是仅文档更新后的主工作区HEAD；systemd绝对ExecStart通过名为login-hotfix.conf的drop-in指定。三个服务以dsh运行。采集入口仍仅批准.sh；有Go源码模块的包可启用管理员准备的离线Go内部依赖，不开放Go工具入口，见[Go环境修复与上线结果](<docs/go-collector-runtime.md>)。旧8f53404/3990a2c保留。
+- 生产固定发布为`aa13804`，不是仅文档更新后的主工作区HEAD；systemd绝对ExecStart通过名为login-hotfix.conf的drop-in指定。三个服务以dsh运行。采集入口仍仅批准.sh；有Go源码模块的包可启用管理员准备的离线Go内部依赖，不开放Go工具入口，见[Go环境修复与上线结果](<docs/go-collector-runtime.md>)。旧8f53404/3990a2c保留。
 - 频道编辑userId漏存已修：归属与配置同事务保存，新owner清自身订阅，旧owner不自动订阅且不能凭旧缓存改/删；全量468/468、固定release专项22/22通过。游戏视界12月2日13:26被用户手机端软删，原归属转移当时未成功；用户明确要求后于13:58已恢复，仅解除软删并保持暂停/原tangsong404归属，未转admin，原5次运行保留，见[归属修复发布](<docs/channel-ownership-transfer-fix.md>)。
 - heybox-research于12月2日14:10按用户新ZIP替换，14附件（含原MIT LICENSE），hash4ef0bc69…，ProxyFromEnvironment已修；原query.sh/HEYBOX_COOKIE范围不变，离线代理/TLS测试和编译通过，未触发真实采集。见[小黑盒包替换记录](<docs/heybox-package-replacement-2026-12-02.md>)。
 - public-news于12月2日16:28按用户确认原ID更名替换为dev-news，12附件/hash02c99f87…，原图标/绑定/启用状态与query.sh无凭据授权保持，新增Linux.do RSS，离线test/build通过、未启动采集，见[dev-news替换记录](<docs/dev-news-package-replacement-2026-12-02.md>)。
@@ -14,6 +14,7 @@
 - Ask私人后台Agent已于12月3日08:13**部署3ae16e0**，全量519/519通过：每user×brief独立会话、持久队列/事件/SSE恢复、取消、私人文件与需用户确认的channel/follow操作。用户最新明确Ask不携带任何连接器工具、不解密来源凭据；search明确未配置。旧共享sessions/asks不迁给个人，不再作为新接口fallback。新POST为202异步且需requestId，前端必须按[Ask后端API](<docs/ask-backend-api.md>)联动，UI参考[设计稿v1.1](<docs/ask-ui-design.md>)；固定release专项51/51通过，公网快照/事件通过，旧sessions10/asks4保留，未触发真实模型，见[Ask上线记录](<docs/ask-deployment-2026-12-03.md>)。
 - Ask审批v2与后台Ask提示词编辑已于12月3日18:07**部署82d3977**，全量554/554、固定release专项45/45通过；生产副本及正式迁移原43表数据保全、FK/integrity正常，公网protocol2与后台编辑器验证通过。新增waiting_approval持久暂停、202可信决定+稳定requestId/expectedVersion、原execution/toolCall恢复、本地动作与receipt同事务、紧凑summary/effects/warnings与失权后最小receipt；Ask业务提示词在后台agent页可覆盖/恢复，固定权限guard不可编辑。前端按[审批v2契约](<docs/ask-approval-v2-api.md>)、[完整Schema](<docs/ask-approval-v2.schema.json>)和[13组fixture](<docs/fixtures/ask-approval-v2.json>)联调，不能fallback v1直接apply。用户客户端交接只读，未改客户端；未触发模型或业务变更，1张旧legacy pending卡保留但不能v2授权，见[审批v2部署记录](<docs/ask-approval-v2-deployment-2026-12-03.md>)。
 - Ask用户Agent v3已于12月4日20:05**部署23acfbd**，全量606/606、固定release专项52/52通过；副本及正式迁移原44表保全、FK/integrity正常，旧3个日报私人会话保留不混史；公网protocol3、用户Agent、state/events/存档列表及旧入口同Agent核验通过，见[用户Agent v3上线记录](<docs/ask-agent-v3-deployment-2026-12-04.md>)。每用户唯一Agent；存档SAVE保存快照继续、CLEAR另行清空、ARCHIVE存档+清空、RESTORE先保全非空当前再复制到新上下文，不合并、不重跑旧工具审批。个人说明Agent级独立且enqueue冻结版本，不覆盖后台system/固定guard；消息按稳定ID/segmentSeq/isFinal分气泡，Agent状态epoch/revision与conversation事件cursor独立。无连接器工具/来源凭据/search仍不可用。旧brief入口汇主Agent，旧v2上下文不混史、只读并可取消但不可新决定；部署前需处理旧在途任务，不能擅自迁移grant。前端按[用户Agent v3](<docs/ask-agent-v3-api.md>)及[Schema](<docs/ask-agent-v3.schema.json>)/[fixture](<docs/fixtures/ask-agent-v3.json>)联调；存档含消息/已存安全上下文/文件，不含内部思维链或未持久化模型状态，模型窗口仍有预算。
+- GitHub origin已配置为tangsong404/reachnews-server（仓库专用SSH Deploy Key，私钥仅在.git本地，不入库）；master已推送。PR #1 Data Dense后台已merge并于2026-12-07T02:49:45Z发布aa13804：全量641/641、固定release专项89/89、隔离Chromium 196项/41截图通过。4处交互补修、captcha真实noop零审计与全掩码；53表逐行摘要不变、Ask仍protocol3、服务active/NRestarts0。PR无效人工Comet元数据经用户授权以master恢复，原4份资料byte-for-byte保留普通docs/reviews目录，Hook未关闭、无活跃Comet。见[PR集成审查](<docs/reviews/pr-1-integration.md>)与[发布记录](<docs/pr-1-data-dense-deployment-2026-12-07.md>)。
 - 连接器是产品名，Skill是实现；会员只有admin/free/pro。
 - 用户12月1日重新选择并授权部署集中「环境变量」页，现已上线；按当前获批包版本显式授权，原连接器专用凭据兼容保留。后台统一限制admin档位，不让free/pro获得或使用后台会话；手机登录不受影响。
 - 运行记录/详情已有正式「终止运行」，采集工作目录允许read_file/write_file，stdout捕获与rednote-note正文入库闭环已补齐；取消跨服务持久化，取消后不得发布，自动失败最多3次重试。详见[终止与素材闭环修复发布](<docs/run-cancellation-and-collector-files.md>)。
