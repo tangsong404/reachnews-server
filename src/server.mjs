@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { openDatabase, parseJson, now } from "./db.mjs";
 import { transferChannelOwnership, requestRunCancellation, updateChannelCollection, createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser, updateNickname, changePassword, clearAvatar, findAccountByIdentifier, hashPassword, PASSWORD_MIN_LENGTH } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
-import { loginPage } from "./admin/layout.mjs";
+import { loginPage, notFoundPage } from "./admin/layout.mjs";
 import { environmentPage } from "./admin/environment-page.mjs";
 import { briefConnectors } from "./brief-connectors.mjs";
 import { makeAskRuntime } from "./ask-runtime.mjs";
@@ -818,7 +818,7 @@ async function adminPost(req, res, path, query) {
     return backWith(res, collector?"/admin/connectors":"/admin/skills", "ok", collector ? `已删除连接器「${skill.name}」，停止采集并保留历史图标和日报引用` : `已删除技能「${skill.name}」及其附属文件`);
   }
 
-  // 生成邀请码：码值只在这次响应里出现，列表随后只有前缀。
+  // 生成邀请码：新码在这次响应里完整显示；未使用的码随后也能在列表里查看完整码值。
   if (path === "/admin/invites") {
     const tier = String(input.tier || "").trim();
     try {
@@ -878,10 +878,13 @@ async function adminPost(req, res, path, query) {
   // 修改用户档位：立即生效，并同步把启用中的频道数收敛到新上限。
   const userTierRoute = path.match(/^\/admin\/users\/([^/]+)\/tier$/);
   if (userTierRoute) {
-    const target = db.prepare("SELECT id,name FROM users WHERE id=?").get(userTierRoute[1]);
+    const target = db.prepare("SELECT id,name,tier FROM users WHERE id=?").get(userTierRoute[1]);
     if (!target) return backWith(res, "/admin/users", "error", "用户不存在");
     const tier = String(input.tier || "").trim();
     if (!isTier(tier)) return backWith(res, "/admin/users", "error", `未知档位：${tier || "（空）"}`);
+    // 档位没变时诚实反馈，不写审计、不跑收敛：之前这里无论如何都报“已把 X 改为 Y”。
+    const currentTier = target.tier || "free";
+    if (currentTier === tier) return backWith(res, "/admin/users", "ok", `${target.name} 已是 ${plan(tier).label}，没有改动`);
     db.exec("BEGIN IMMEDIATE");
     let disabled = [];
     try {
@@ -927,8 +930,9 @@ async function adminPost(req, res, path, query) {
   // 保存 hCaptcha 配置。secret 加密存储，留空表示不修改。
   if (path === "/admin/captcha") {
     try {
-      saveCaptchaConfig(db, input, { userId: user.id, secret: credentialSecret() });
-      audit(user.id, "captcha.config.save", "setting", "hcaptcha");
+      const result = saveCaptchaConfig(db, input, { userId: user.id, secret: credentialSecret() });
+      if (!result.changed) return backWith(res, "/admin/settings", "ok", "没有改动");
+      audit(user.id, "captcha.config.save", "setting", "hcaptcha", { configured: captchaConfigured(db) });
       return backWith(res, "/admin/settings", "ok", "人机验证配置已保存");
     } catch (configError) {
       return backWith(res, "/admin/settings", "error", `保存失败：${configError.message}`);
@@ -985,7 +989,7 @@ async function adminGet(req, res, path, query) {
     ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
     return wrap(channelsPage(ctx, { ok, bad, draft, query: Object.fromEntries(query.searchParams) }));
   }
-  if (path === "/admin/briefs") return wrap(briefsPage(ctx, { ok, bad }));
+  if (path === "/admin/briefs") return wrap(briefsPage(ctx, { ok, bad, query: Object.fromEntries(query.searchParams) }));
   if (path === "/admin/runs") { res.setHeader("cache-control", "no-store"); return wrap(runsPage(ctx, { query: Object.fromEntries(query.searchParams), ok, bad })); }
   if(path==="/admin/connectors"){
     const viewId=query.searchParams.get('view');const detail=viewId?getSkill(db,viewId):null;
@@ -999,12 +1003,12 @@ async function adminGet(req, res, path, query) {
   if (path === "/admin/users") {
     const draft = takeFormDraft(query.searchParams.get("draft"));
     ctx.reopen = query.searchParams.get("reopen") || draft?.modalId || null;
-    return wrap(usersPage(ctx, { ok, bad, draft, tiers: tierOptions() }));
+    return wrap(usersPage(ctx, { ok, bad, draft, tiers: tierOptions(), query: Object.fromEntries(query.searchParams) }));
   }
   // 预设已并入频道（kind=preset），旧入口重定向到频道页。
   if (path === "/admin/presets") return redirect(res, "/admin/channels", {}, 302);
   if (path === "/admin/pending") return wrap(pendingPage(ctx, { ok, bad }));
-  if (path === "/admin/audit") return wrap(auditPage(ctx));
+  if (path === "/admin/audit") return wrap(auditPage(ctx, { query: Object.fromEntries(query.searchParams) }));
   if (path === "/admin/invites") {
     return wrap(invitesPage(ctx, { ok, bad, tiers: tierOptions({ includeAdmin: false }) }));
   }
@@ -1023,8 +1027,11 @@ async function adminGet(req, res, path, query) {
 
   const channelMatch = path.match(/^\/admin\/channels\/([^/]+)$/);
   if (channelMatch) {
+    // /admin/channels/new 不是一个频道：新建只在列表页以弹窗承载，
+    // 直接访问这个地址时回到列表并自动打开新建弹窗。
+    if (channelMatch[1] === "new") return redirect(res, "/admin/channels?reopen=modal-channel-new", {}, 302);
     const row = db.prepare("SELECT * FROM channels WHERE id=?").get(channelMatch[1]);
-    if (!row) return html(res, 404, loginPage("频道不存在").replace("登录管理后台", "找不到这个频道"));
+    if (!row) return html(res, 404, notFoundPage(ctx, { title: "找不到这个频道", message: "该频道不存在或已被删除，请从频道列表进入。" }));
     // 编辑失败后回到详情页时，编辑器弹窗要重开并回填，因此把草稿直接交给 channelDetailPage。
     ctx.reopen = query.searchParams.get("reopen") || null;
     return wrap(channelDetailPage(ctx, { channel: row, ok, bad, draft: takeFormDraft(query.searchParams.get("draft")) }));
@@ -1033,14 +1040,14 @@ async function adminGet(req, res, path, query) {
   const briefMatch = path.match(/^\/admin\/briefs\/([^/]+)$/);
   if (briefMatch) {
     const row = db.prepare("SELECT * FROM briefs WHERE id=? AND deleted_at IS NULL").get(briefMatch[1]);
-    if (!row) return html(res, 404, loginPage("日报不存在"));
+    if (!row) return html(res, 404, notFoundPage(ctx, { title: "找不到这期日报", message: "该日报不存在或已被删除，请从日报列表进入。" }));
     return wrap(briefDetailPage(ctx, { brief: row, ok, bad }));
   }
 
   const runMatch = path.match(/^\/admin\/runs\/([^/]+)$/);
   if (runMatch) {
     const row = db.prepare("SELECT * FROM runs WHERE id=?").get(runMatch[1]);
-    if (!row) return html(res, 404, loginPage("运行不存在"));
+    if (!row) return html(res, 404, notFoundPage(ctx, { title: "找不到这次运行", message: "该运行不存在，请从运行记录进入。" }));
     res.setHeader("cache-control", "no-store");
     return wrap(runDetailPage(ctx, { run: row, ok, bad }));
   }
@@ -1048,14 +1055,15 @@ async function adminGet(req, res, path, query) {
   const agentMatch = path.match(/^\/admin\/runs\/([^/]+)\/agents\/([^/]+)$/);
   if (agentMatch) {
     const runRow = db.prepare("SELECT * FROM runs WHERE id=?").get(agentMatch[1]);
-    if (!runRow) return html(res, 404, loginPage("运行不存在"));
+    if (!runRow) return html(res, 404, notFoundPage(ctx, { title: "找不到这次运行", message: "该运行不存在，请从运行记录进入。" }));
     const { trace, roots } = traceById(db, agentMatch[2]);
-    if (!trace || trace.runId !== runRow.id) return html(res, 404, loginPage("这个 agent 不存在"));
+    if (!trace || trace.runId !== runRow.id) return html(res, 404, notFoundPage(ctx, { title: "找不到这个 agent", message: "该 agent 轨迹不存在或不属于这次运行。" }));
     const channelRow = db.prepare("SELECT * FROM channels WHERE id=?").get(runRow.channel_id);
     return wrap(agentTracePage(ctx, { trace, run: runRow, channel: channelRow, roots }));
   }
 
-  return html(res, 404, loginPage("页面不存在"));
+  // 未知后台路径走壳内 404：已登录用户不应看到登录表单，更不应被登出。
+  return html(res, 404, notFoundPage(ctx));
 }
 
 /* ------------------------------------------------------------------- router */

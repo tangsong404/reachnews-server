@@ -26,17 +26,41 @@ export function ensureCaptchaTables(db) {
 
 export function saveCaptchaConfig(db, input = {}, { userId = null, secret } = {}) {
   ensureCaptchaTables(db);
+  // 两个密码框留空均表示不修改；只对真实变化写入，保留原密文和更新时间。
   const siteKey = String(input.siteKey || "").trim();
-  db.prepare("INSERT INTO admin_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at")
-    .run("captchaSiteKey", siteKey, now());
-
-  // secret 留空表示不修改。
-  const secretValue = input.secret;
-  if (typeof secretValue === "string" && secretValue.length) {
-    db.prepare("INSERT INTO app_settings_secret(key,value_encrypted,updated_at,updated_by) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value_encrypted=excluded.value_encrypted, updated_at=excluded.updated_at, updated_by=excluded.updated_by")
-      .run(CAPTCHA_SECRET_KEY, encryptValue(secretValue, secret), now(), userId);
+  const secretValue = typeof input.secret === "string" ? input.secret : "";
+  db.exec("SAVEPOINT captcha_config_save");
+  try {
+    const currentSiteKey = db.prepare("SELECT value FROM admin_settings WHERE key='captchaSiteKey'").get()?.value || "";
+    const siteKeyChanged = Boolean(siteKey && siteKey !== currentSiteKey);
+    let secretChanged = false;
+    let encryptedSecret;
+    if (secretValue.length) {
+      const masterKey = secret === undefined ? process.env.REACH_CREDENTIAL_KEY : secret;
+      if (typeof masterKey !== "string" || !masterKey.trim()) throw new Error("未配置 REACH_CREDENTIAL_KEY，无法加密保存凭据");
+      const currentSecret = db.prepare("SELECT value_encrypted FROM app_settings_secret WHERE key=?").get(CAPTCHA_SECRET_KEY);
+      // 不吞解密错误：无法确认旧值时必须失败关闭，不能谎报没有改动或覆盖旧密文。
+      secretChanged = !currentSecret || decryptValue(currentSecret.value_encrypted, masterKey) !== secretValue;
+      if (secretChanged) encryptedSecret = encryptValue(secretValue, masterKey);
+    }
+    const changed = siteKeyChanged || secretChanged;
+    if (changed) {
+      const updatedAt = now();
+      if (siteKeyChanged) {
+        db.prepare("INSERT INTO admin_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at")
+          .run("captchaSiteKey", siteKey, updatedAt);
+      }
+      if (secretChanged) {
+        db.prepare("INSERT INTO app_settings_secret(key,value_encrypted,updated_at,updated_by) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value_encrypted=excluded.value_encrypted, updated_at=excluded.updated_at, updated_by=excluded.updated_by")
+          .run(CAPTCHA_SECRET_KEY, encryptedSecret, updatedAt, userId);
+      }
+    }
+    db.exec("RELEASE captcha_config_save");
+    return { siteKey: siteKey || currentSiteKey, changed };
+  } catch (error) {
+    db.exec("ROLLBACK TO captcha_config_save; RELEASE captcha_config_save");
+    throw error;
   }
-  return { siteKey };
 }
 
 export function readCaptchaConfig(db, { secret } = {}) {

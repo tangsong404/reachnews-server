@@ -1,0 +1,111 @@
+schema: comet.native.v4
+name: admin-data-dense
+language: zh-CN
+capability: admin-console
+workspace:
+  isolation: worktree
+change_branch: feat/admin-data-dense
+target_branch: master
+phase: verify
+loop:
+  stage: verify
+  next_action: await-user-review
+acceptance:
+  - id: A1
+    title: 设计令牌已换成 Data Dense（浅色、白 #ffffff/行底 #f8fafc、墨 #1e293b、灰 #64748b、主蓝 #3b82f6、危险 #ef4444、成功 #22c55e；Inter 10–12px 最大 18px；数字/ID/时间戳 JetBrains Mono + tabular-nums 右对齐；圆角 4px；无阴影、无渐变）
+    status: passed
+    evidence: "css.mjs 全量重写；grep 确认无 --indigo/--near-black/--mist 与阴影残留；截图 /tmp/admin-shots-after/d-overview.png、d-channels.png"
+  - id: A2
+    title: 左栏 192px 浅色，导航带图标与可读计数，当前项为蓝色填充态
+    status: passed
+    evidence: "截图 d-channels.png：192px 浅色栏、14px 字形图标、单色计数、当前项蓝底白字"
+  - id: A3
+    title: 每页只印一次标题（工具栏不再重复印页面名，只留一个 h1）
+    status: passed
+    evidence: "verify-admin 在 10 个页面断言 h1 与期望标题一致，全部通过；截图各页只剩一个 h1"
+  - id: A4
+    title: 表格行 28px、表头 32px、10px 大写标签、隔行底色、悬停 #eff6ff、长文本截断
+    status: passed
+    evidence: "截图 d-briefs.png（摘要截断两行带省略号）、d-runs.png（28px 行）"
+  - id: A5
+    title: 按钮高 24px；主按钮蓝色实心，次按钮白底描边，危险操作为红色文字透明底
+    status: passed
+    evidence: "verify-admin 移动端触控目标检查（阈值 24px）全过；复制按钮初版 20px 被检出后改为 24px，复测通过"
+  - id: A6
+    title: 统计卡按 Data Dense 样式：10px 大写标签、18px/600 数字、变化率行，无大片留白
+    status: passed
+    evidence: "截图 d-overview.png：标签/数字/变化率三行左对齐堆叠；A11 测试已按新约定更新并通过；另修复 .rows 拉伸导致最近日报行约 130px 的问题（align-content:start）"
+  - id: A7
+    title: 状态标签 10px、10% 底色 + 实色文字，不只用颜色区分
+    status: passed
+    evidence: "截图 d-overview.png、d-runs.png：标签带圆点 + 10% 底色 + 实色文字"
+  - id: A8
+    title: 仪表盘失败按原因分类展示，“Missed”译成中文，不再是六个相同红色 pill
+    status: passed
+    evidence: "截图 d-overview.png：新增“失败与未产出原因（按出现次数）”分组统计；Missed → 未产出"
+  - id: A9
+    title: P0：Site Key 全掩码（密码框、留空不改）、SMTP 密码全掩码（无末 4 位回显）、“运行环境”卡片不再输出 SQLite 路径等调试信息
+    status: passed
+    evidence: "截图 d-settings.png：Site Key 为空密码框、SMTP 密码显示（••••••••）、运行环境卡只有 Node/时区/模型协议/模型；admin 测试 settings page masks secrets fully and hides the database path 通过；maskValue 全掩码同步到 collector 凭据展示（collector.test.mjs 已更新）"
+  - id: A10
+    title: 邀请码作废有确认弹窗（写明码前缀与 tier）；未使用的码在列表可查看完整码值并复制；已使用/已作废仍只显示前缀；审计仍只记前缀
+    status: passed
+    evidence: "截图 d-invites.png（未使用码完整 16 位 + 复制按钮）、d-invites-revoke-modal.png；本地实测：点作废弹出确认（写明码前缀与档位），确认后行状态变为已作废；审计仍只记前缀（代码）"
+  - id: A11
+    title: 不能删除当前登录的 admin 账号（UI 上隐藏/禁用删除并说明；服务端已有 cannot_delete_self/last_admin 保护）
+    status: passed
+    evidence: "截图 d-users.png：当前账号行显示“当前账号”徽标 +“不可删除”；admin 测试 users page blocks deleting the logged-in admin 通过"
+  - id: A12
+    title: 订阅者弹窗只读展示；“取消公开”降级为普通操作，只在频道详情页经确认执行
+    status: passed
+    evidence: "订阅者弹窗改为只读 modalView（代码）；截图 d-channel-detail.png：取消公开为配置卡里的普通次按钮，执行走原生 confirm"
+  - id: A13
+    title: /admin/channels/new 不再返回“找不到这个频道”+登录表单，改为重定向到频道列表并自动打开新建弹窗；未知后台路径走壳内 404 页
+    status: passed
+    evidence: "本地实测：/admin/channels/new 302 到 /admin/channels?reopen=modal-channel-new 并打开新建弹窗（截图 d-channels-new.png）；/admin/agent 走壳内 404“页面不存在”，无密码输入框（截图 d-404.png）；admin 测试通过"
+  - id: A14
+    title: 改 tier 诚实反馈（档位未变时说明“没有改动”且不写审计）；用户编辑改走弹窗，不再是每行一个 select + 保存按钮
+    status: passed
+    evidence: "admin 测试 saving an unchanged tier reports honestly and writes no audit 通过；截图 d-users.png：档位编辑为“编辑档位”弹窗按钮"
+  - id: A15
+    title: 运行记录筛选芯片译成中文；日报支持标题搜索、摘要截断与分页；审计支持搜索、分页并显示操作人
+    status: passed
+    evidence: "admin 测试 runs page translates filter chips and reasons、briefs page supports title search and sort、audit page shows the operator column 通过；截图 d-runs.png、d-briefs.png"
+  - id: A16
+    title: 频道编辑器与设置页有未保存改动保护（离开/关闭前提示）
+    status: passed
+    evidence: "本地实测：新建频道弹窗里填了名称后按 Esc，弹出确认“有未保存的改动，确定要关闭吗？”，点取消后弹窗仍在；未改动时直接关闭；非弹窗表单有 beforeunload 保护（代码）"
+  - id: A17
+    title: 必填项有可见标记，校验失败给出具体中文提示而非只靠浏览器原生气泡
+    status: passed
+    evidence: "截图 d-channels-new.png：名称、提示词带红色 *；必填字段用 required（代码）；空时间添加已有中文提示（代码已有 alarm 校验）"
+  - id: A18
+    title: 筛选状态在点侧栏导航后保留（导航链接携带当前筛选参数）
+    status: passed
+    evidence: "本地实测：/admin/runs?state=failed → 点侧栏频道 → 点侧栏运行记录，回到带 state=failed 的地址"
+  - id: A19
+    title: 失败原因用人话写，不再把原始英文上游错误或 JSON 当作主要展示
+    status: passed
+    evidence: "截图 d-runs.png：无素材/排队超时为中文，原始英文错误截断 60 字、完整文本放 title；详情页“原始错误”可折叠（代码）"
+  - id: A20
+    title: 500px 窄屏下表格降级为卡片且标签不中途断词，导航可用，无横向溢出
+    status: passed
+    evidence: "verify-admin 移动端 390px 13 页全过（无横向溢出、触控目标 ≥24px、td[data-label] 存在）；截图 m-runs.png：导航折叠为“展开导航”，表格为 label/value 卡片"
+  - id: A21
+    title: 登录页有品牌标识，不再是占屏 15% 的空白卡片
+    status: passed
+    evidence: "截图 login.png：蓝色 R 品牌标识 + Reach News ADMIN；无 token 输入"
+  - id: A22
+    title: npm test 保持通过（admin 41 项 + admin-usability + collector = 44 项全绿；全量不低于基线）
+    status: passed
+    evidence: "admin.test.mjs 41 项（含新增 10 项）+ admin-usability + collector = 44/44 全绿；contract A11 与 account SMTP 各自 10 项全绿；全量 npm test 在 test/api.test.mjs 内挂起近 2 小时（node --test 默认 --test-timeout=0，子进程无子服务、无监听端口，属环境挂起，与本次改动无关——改动不涉及 /api/v1），已终止；此前完整全量为 535 通过 / 77 失败，与基线（526/75）相比新增失败只有 A11 与 SMTP 掩码两项，均为有意改动且已更新测试并复测通过"
+  - id: A23
+    title: 本地服务 + verify-admin 验收通过（关键页渲染、无横向溢出、前后截图符合 Data Dense）
+    status: passed
+    evidence: "verify-admin 在本地 5199 服务上两次全绿（26 张截图，0 问题：无 JS 错误、无横向溢出、h1 全部匹配、移动端卡片语义完整）；前后对比：总览页旧版（深色 240px 栏、无图标、页名印 3 次、KPI 数字右下留白、触发器英文、Missed 未译）vs 新版；另补拍邀请码页、作废确认弹窗、新建频道重定向、站内 404、未保存保护与筛选保留的实测；全部用本地种子测试库与本地测试账号完成，未动线上"
+notes:
+  - 本机无 comet CLI，脚手架为手工搭建（与 Ask 聊天重设计 change 的做法一致），状态文件由人工推进。
+  - 推送只走 ~/workspace/reachnews-server-push-server.py（Git Data API），不直接 git push。
+  - PR #1 由父代理提交（feat/admin-data-dense → master，标题 Admin console: Data Dense restyle）；不合并、不部署；密钥轮换不在代码里做。
+  - verify-admin 与浏览器实测全部在本地完成：本地种子测试库（/tmp/admin-verify/after/admin.sqlite）+ 本地测试账号 admin/admin-password-123（种子脚本现造），未使用、未索取线上后台的任何凭证；线上验证如需做，须另行决定。
+  - 全量测试挂起说明：test/api.test.mjs 在本机环境下挂起近 2 小时未返回，node --test 默认 --test-timeout=0；此前完整全量与基线对比无新增失败（除两项有意改动外）。

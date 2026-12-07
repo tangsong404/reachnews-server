@@ -227,7 +227,10 @@ test("rows container can shrink so long descriptions do not push actions out", a
   const { readFileSync } = await import("node:fs");
   const css = readFileSync("src/admin/css.mjs", "utf8");
   // grid 项默认 min-width:auto 会被长文本撑开，必须显式约束
-  assert.match(css, /\.rows\{display:grid;grid-template-columns:minmax\(0,1fr\)\}/, "grid 列可收缩");
+  const rowsRule = /^\.rows\{([^}]*)\}/m.exec(css)?.[1] || "";
+  assert.match(rowsRule, /(?:^|;)display:grid(?:;|$)/, "容器仍使用 grid");
+  assert.match(rowsRule, /(?:^|;)grid-template-columns:minmax\(0,1fr\)(?:;|$)/, "grid 列可收缩");
+  assert.match(rowsRule, /(?:^|;)align-content:start(?:;|$)/, "稀疏列表顶部对齐，不拉伸填满卡片");
   assert.match(css, /\.rows > \.row\{min-width:0\}/, "行可收缩");
   assert.match(css, /\.row \.t\{[^}]*overflow:hidden/, "文本区裁剪溢出");
   assert.match(css, /\.row \.row-actions\{flex:none/, "操作区不参与压缩");

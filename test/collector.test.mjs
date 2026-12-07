@@ -15,8 +15,10 @@ test("凭据加密往返、掩码与清除", () => {
   assert.equal(decryptValue(encrypted, secret), "ghp_token_value_1234");
   assert.throws(() => decryptValue(encrypted, "wrong-secret"), /unable to authenticate|bad decrypt|Unsupported state/i);
 
-  assert.equal(maskValue("ghp_token_value_1234"), "••••••••1234");
-  assert.equal(maskValue("short"), "••••", "短值整体打码");
+  // 掩码不再保留末 4 位：末尾字符也会让截图泄露可用的凭证片段。
+  // 与环境变量页「不回显明文或末尾字符」的做法一致。
+  assert.equal(maskValue("ghp_token_value_1234"), "••••••••");
+  assert.equal(maskValue("short"), "••••••••", "短值也整体打码");
   assert.equal(maskValue(""), "");
 });
 

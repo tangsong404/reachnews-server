@@ -10,7 +10,7 @@ const STATE_BADGE = {
   writing: ["live", "写作中"],
   queued: ["neutral", "排队中"],
   failed: ["bad", "失败"],
-  missed: ["warn", "Missed"],
+  missed: ["warn", "未产出"],
   cancelled: ["neutral", "已取消"],
 };
 export function stateBadge(state) {
@@ -45,25 +45,25 @@ const NAV = [
   {
     label: "数据",
     items: [
-      { href: "/admin/channels", key: "channels", label: "频道", count: "channels" },
-      { href: "/admin/briefs", key: "briefs", label: "日报", count: "briefs" },
-      { href: "/admin/runs", key: "runs", label: "运行记录", count: "runs" },
-      { href: "/admin/users", key: "users", label: "用户", count: "users" },
+      { href: "/admin/channels", key: "channels", label: "频道", icon: "▤", count: "channels" },
+      { href: "/admin/briefs", key: "briefs", label: "日报", icon: "▦", count: "briefs" },
+      { href: "/admin/runs", key: "runs", label: "运行记录", icon: "↻", count: "runs" },
+      { href: "/admin/users", key: "users", label: "用户", icon: "◍", count: "users" },
       // 邀请码放在「数据」组：它管的是谁能进来，和用户是同一件事的两个面。
-      { href: "/admin/invites", key: "invites", label: "邀请码" },
+      { href: "/admin/invites", key: "invites", label: "邀请码", icon: "✦" },
     ],
   },
   {
     label: "配置",
     items: [
-      { href: "/admin/agents", key: "agents", label: "Agent 配置" },
-      { href: "/admin/connectors", key: "connectors", label: "连接器" },
-      { href: "/admin/environment", key: "environment", label: "环境变量" },
-      { href: "/admin/skills", key: "skills", label: "技能" },
-      { href: "/admin/providers", key: "providers", label: "模型", count: "providers" },
-      { href: "/admin/settings", key: "settings", label: "设置" },
-      { href: "/admin/pending", key: "pending", label: "待确认", count: "pending" },
-      { href: "/admin/audit", key: "audit", label: "审计" },
+      { href: "/admin/agents", key: "agents", label: "Agent 配置", icon: "◆" },
+      { href: "/admin/connectors", key: "connectors", label: "连接器", icon: "⊞" },
+      { href: "/admin/environment", key: "environment", label: "环境变量", icon: "≡" },
+      { href: "/admin/skills", key: "skills", label: "技能", icon: "✧" },
+      { href: "/admin/providers", key: "providers", label: "模型", icon: "◈", count: "providers" },
+      { href: "/admin/settings", key: "settings", label: "设置", icon: "⚙" },
+      { href: "/admin/pending", key: "pending", label: "待确认", icon: "？", count: "pending" },
+      { href: "/admin/audit", key: "audit", label: "审计", icon: "≣" },
     ],
   },
 ];
@@ -76,7 +76,7 @@ export function modalButton({ id, label, variant = "primary" }) {
   return `<button type="button" class="btn ${variant}" data-modal-open="${esc(id)}">${esc(label)}</button>`;
 }
 
-export function modal({ id, title, body, submitLabel = "保存", formAction, formMethod = "post" }) {
+export function modal({ id, title, body, submitLabel = "保存", submitVariant = "primary", formAction, formMethod = "post" }) {
   return `<dialog class="modal" id="${esc(id)}" aria-labelledby="${esc(id)}-title">
     <form method="${esc(formMethod)}" action="${esc(formAction)}" class="modal-form">
       <div class="modal-head">
@@ -86,16 +86,45 @@ export function modal({ id, title, body, submitLabel = "保存", formAction, for
       <div class="modal-body">${body}</div>
       <div class="modal-foot">
         <button type="button" class="btn" data-modal-close>取消</button>
-        <button class="btn primary">${esc(submitLabel)}</button>
+        <button class="btn ${esc(submitVariant)}">${esc(submitLabel)}</button>
       </div>
     </form>
+  </dialog>`;
+}
+
+/**
+ * 只读弹窗：没有表单、没有提交按钮，只展示内容 + 关闭。
+ * 用于订阅者列表这类「看看就好」的地方，避免在查看弹窗里放一个
+ * 容易误点的 destructive 主按钮。
+ */
+export function modalView({ id, title, body }) {
+  return `<dialog class="modal" id="${esc(id)}" aria-labelledby="${esc(id)}-title">
+    <div class="modal-head">
+      <h2 id="${esc(id)}-title">${esc(title)}</h2>
+      <button type="button" class="modal-close" data-modal-close aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">${body}</div>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-modal-close>关闭</button>
+    </div>
   </dialog>`;
 }
 
 /** 所有页面共用：打开/关闭、遮罩点击、Esc、焦点回位。 */
 const MODAL_SCRIPT = `<script>
 (function(){
+  // 未保存改动保护：弹窗表单里改过内容后，点取消、点遮罩或按 Esc 关闭时先确认。
+  // 提交成功会清掉标记，正常提交不受影响。
+  document.querySelectorAll("dialog.modal form").forEach(function(form){
+    form.addEventListener("input", function(){ form.__dirty = true; });
+    form.addEventListener("change", function(){ form.__dirty = true; });
+    form.addEventListener("submit", function(){ form.__dirty = false; });
+  });
   function closeDialog(dialog){
+    var form = dialog.querySelector("form");
+    if (form && form.__dirty && !window.confirm("有未保存的改动，确定要关闭吗？")) return;
+    // 确认关闭后清掉标记，否则离开页面时 beforeunload 还会再问一次。
+    if (form) form.__dirty = false;
     if (dialog.open) dialog.close();
     var trigger = dialog.__trigger;
     if (trigger) { trigger.focus(); dialog.__trigger = null; }
@@ -224,6 +253,9 @@ const MODAL_SCRIPT = `<script>
       var list = alarm.querySelector("[data-alarm-list]");
       list.appendChild(row);
       syncEmptyState(alarm);
+      // 闹钟条目是 JS 生成的隐藏字段，不触发 input 事件，这里直接标记改动。
+      var alarmForm = alarm.closest("form");
+      if (alarmForm) alarmForm.__dirty = true;
 
       // 重置输入：清空时间、取消星期选择，方便连续添加下一条。
       timeInput.value = "";
@@ -303,6 +335,8 @@ const MODAL_SCRIPT = `<script>
       item.classList.add("is-picked");
       syncConnectorEmpty(picker);
       closeMenu();
+      var pickerForm = picker.closest("form");
+      if (pickerForm) pickerForm.__dirty = true;
     });
   });
 
@@ -320,8 +354,10 @@ const MODAL_SCRIPT = `<script>
     if (rmReminder) {
       var row = rmReminder.closest("[data-alarm-row]");
       var alarm = rmReminder.closest(".alarm");
+      var alarmForm = rmReminder.closest("form");
       if (row) row.remove();
       if (alarm) syncEmptyState(alarm);
+      if (alarmForm) alarmForm.__dirty = true;
       return;
     }
     var rmTime = e.target.closest("[data-remove-time]");
@@ -336,7 +372,10 @@ const MODAL_SCRIPT = `<script>
       var connectorId = rmConn.getAttribute("data-remove-connector");
       var picker = rmConn.closest("[data-connector-picker]");
       var tag = rmConn.closest(".connector-tag");
+      var connForm = rmConn.closest("form");
+      var dialog = rmConn.closest("dialog");
       if (tag) tag.remove();
+      if (connForm) connForm.__dirty = true;
       if (picker) {
         var hiddenWrap = picker.querySelector("[data-connector-hidden]");
         if (hiddenWrap) {
@@ -349,7 +388,6 @@ const MODAL_SCRIPT = `<script>
         syncConnectorEmpty(picker);
       } else {
         // 兼容旧结构（原生 select）。
-        var dialog = rmConn.closest("dialog");
         var select = dialog ? dialog.querySelector('select[name="collectorSkillIds"]') : null;
         if (select) {
           var opt = select.querySelector('option[value="' + connectorId + '"]');
@@ -374,6 +412,7 @@ const MODAL_SCRIPT = `<script>
         var next = !on;
         btn.setAttribute("aria-pressed", next ? "true" : "false");
         btn.classList.toggle("is-on", next);
+        form.__dirty = true;
         if (next) {
           if (!hidden.querySelector('input[value="' + role + '"]')) {
             var input = document.createElement("input");
@@ -467,20 +506,19 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
           ${group.items.map(item => {
             const c = item.count ? counts[item.count] : undefined;
             const current = item.key === active ? ' aria-current="page"' : "";
-            return `<a href="${item.href}"${current}><span>${esc(item.label)}</span>${c === undefined ? "" : `<span class="count">${c}</span>`}</a>`;
+            return `<a href="${item.href}"${current}><span class="nav-ico" aria-hidden="true">${esc(item.icon || "")}</span><span>${esc(item.label)}</span>${c === undefined ? "" : `<span class="count">${c}</span>`}</a>`;
           }).join("")}
         </div>
       </div>`).join("");
 
-  const activeLabel = NAV.flatMap(group => group.items).find(item => item.key === active)?.label || title;
-
+  // 标题只印一次：页面名只出现在下方的 h1 里，工具栏不再重复印。
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light">
-<meta name="theme-color" content="#111827">
+<meta name="theme-color" content="#ffffff">
 <title>${esc(title)} · Reach News</title>
 <style>${styles}</style>
 </head>
@@ -488,8 +526,7 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
 <div class="shell">
   <aside class="sidebar">
     <div class="side-brand">
-      <span class="mark">Reach News</span>
-      <span class="tag">Admin</span>
+      <a class="brand" href="/admin"><span class="brand-mark" aria-hidden="true">R</span><span class="brand-text"><span class="mark">Reach News</span><span class="tag">Admin</span></span></a>
       <button type="button" class="nav-toggle" data-nav-toggle aria-controls="admin-navigation" aria-expanded="false">展开导航</button>
     </div>
     <div class="nav-wrap" id="admin-navigation">${nav}</div>
@@ -500,7 +537,6 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
   </aside>
   <main class="main">
     <div class="toolbar">
-      <div class="tb-title">${esc(activeLabel)}</div>
       <div class="tb-right">
         <span class="tb-user"><span class="avatar">${esc(initials(user.name))}</span>${esc(user.name)}</span>
       </div>
@@ -509,7 +545,6 @@ export function layout({ user, active, title, eyebrow = "", description = "", ac
       ${crumbs ? `<div class="crumbs">${crumbs}</div>` : ""}
       <header class="page-head">
         <div>
-          ${eyebrow ? `<div class="eyebrow">${esc(eyebrow)}</div>` : ""}
           <h1>${esc(title)}</h1>
           ${description ? `<p>${esc(description)}</p>` : ""}
         </div>
@@ -533,6 +568,59 @@ ${MODAL_SCRIPT}
   });
 })();
 </script>
+<script>
+(function(){
+  // 一键复制：[data-copy] 按钮把完整值写进剪贴板，成功后短暂显示“已复制”。
+  document.addEventListener("click", function(e){
+    var btn = e.target.closest("[data-copy]");
+    if (!btn || !navigator.clipboard) return;
+    var value = btn.getAttribute("data-copy");
+    navigator.clipboard.writeText(value).then(function(){
+      var old = btn.textContent;
+      btn.textContent = "已复制";
+      setTimeout(function(){ btn.textContent = old; }, 1200);
+    });
+  });
+  // 非弹窗表单（设置页等）：填了内容没保存就离开页面时，浏览器提示确认。
+  // 搜索框是 GET 表单，不参与；弹窗里的表单走 closeDialog 的确认。
+  document.querySelectorAll("form").forEach(function(form){
+    if (form.closest("dialog")) return;
+    if ((form.method || "get").toLowerCase() === "get") return;
+    form.addEventListener("input", function(){ form.__dirty = true; });
+    form.addEventListener("change", function(){ form.__dirty = true; });
+    form.addEventListener("submit", function(){ form.__dirty = false; });
+  });
+  window.addEventListener("beforeunload", function(e){
+    var anyDirty = false;
+    document.querySelectorAll("form").forEach(function(form){ if (form.__dirty) anyDirty = true; });
+    if (anyDirty) e.preventDefault();
+  });
+  // 筛选状态在侧栏导航间保留：记住各列表页上次的筛选参数，切走再回来时恢复。
+  // reopen/draft/ok/error 是一次性参数，不保存，避免回来时又打开弹窗或重复提示。
+  try{
+    var KEY='rn-admin-filters:'+${JSON.stringify(String(user.id ?? "")).replace(/</g, "\\u003c")};
+    // 旧版共享缓存不继承，避免同一标签页换账号后泄漏筛选。
+    sessionStorage.removeItem('rn-admin-filters');
+    var logout=document.querySelector('form[action="/admin/logout"]');
+    if(logout) logout.addEventListener('submit',function(){
+      try{ sessionStorage.removeItem(KEY); }catch(e){}
+    });
+    var DROP=['reopen','draft','ok','error'];
+    var saved={};
+    try{ saved=JSON.parse(sessionStorage.getItem(KEY)||'{}')||{}; }catch(e){ saved={}; }
+    if(typeof saved!=='object'||Array.isArray(saved)) saved={};
+    var params=new URLSearchParams(location.search);
+    DROP.forEach(function(k){ params.delete(k); });
+    if(params.toString()) saved[location.pathname]='?'+params.toString();
+    else delete saved[location.pathname];
+    sessionStorage.setItem(KEY,JSON.stringify(saved));
+    document.querySelectorAll('.nav a').forEach(function(a){
+      var u=new URL(a.getAttribute('href'),location.origin);
+      if(!u.search && saved[u.pathname]) a.setAttribute('href',u.pathname+saved[u.pathname]);
+    });
+  }catch(e){}
+})();
+</script>
 ${reopen ? `<script>
 (function(){
   // 表单提交失败后带回 reopen 参数：重新打开对应弹窗并聚焦第一个输入框。
@@ -546,6 +634,19 @@ ${reopen ? `<script>
 </script>` : ""}
 </body>
 </html>`;
+}
+
+/** 壳内 404：已登录用户访问不存在的后台地址时，留在导航壳里说明情况，
+ *  而不是看到登录表单（更不会因此丢会话）。 */
+export function notFoundPage(ctx, { title = "页面不存在", message = "这个地址没有对应的后台页面，请检查链接或从左侧导航进入。" } = {}) {
+  return layout({
+    user: ctx.user,
+    counts: ctx.counts || {},
+    active: "",
+    title,
+    description: "",
+    body: `<div class="empty"><span class="em">${esc(title)}</span>${esc(message)}</div>`,
+  });
 }
 
 export function flashes(ok, bad) {
@@ -621,13 +722,13 @@ export function loginPage(error = "", { needsBootstrap = false } = {}) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light">
-<meta name="theme-color" content="#111827">
+<meta name="theme-color" content="#ffffff">
 <title>登录 · Reach News 管理后台</title>
 <style>${styles}</style>
 </head>
 <body class="login-page">
   <main class="login-card">
-    <div class="login-brand"><span class="mark">Reach News</span><span class="tag">Admin</span></div>
+    <div class="login-brand"><span class="brand"><span class="brand-mark" aria-hidden="true">R</span><span class="brand-text"><span class="mark">Reach News</span><span class="tag">Admin</span></span></span></div>
     <div class="card card-pad">
       <h1>登录管理后台</h1>
       ${error ? `<div class="flash bad" role="alert">${esc(error)}</div>` : ""}

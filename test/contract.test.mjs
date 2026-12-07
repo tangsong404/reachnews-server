@@ -954,15 +954,18 @@ test("A49 settings exposes current time zone only", async () => {
 
 /* --------------------------- 最终验收发现的 4 项缺陷回归 */
 
-test("A11 numeric columns use tabular-nums and right alignment", async () => {
+test("A11 numeric columns use tabular-nums; KPI numbers follow the Data Dense stat card", async () => {
   const css = (await import("../src/admin/css.mjs")).styles;
   // 数值列样式存在
   assert.match(css, /\.tbl\s*(td|\.num)/, "应有数值列样式");
   assert.match(css, /font-variant-numeric:tabular-nums/, "数值应等宽");
-  // KPI 数字右对齐
+  // KPI 数字：Data Dense 统计卡（admin-data-dense 取代 Dashboard Layout 的右对齐大字）——
+  // 标签、数字、变化率三行左对齐堆叠，数字 18px/600 等宽；原来标签左上、数字右下
+  // 的排布会在卡片里留下一大片空白（2026-12-03 评审的问题）。
   const metricRule = css.match(/\.metric \.v\{[^}]*\}/)?.[0] || "";
   assert.match(metricRule, /tabular-nums/, "KPI 数字应等宽");
-  assert.match(metricRule, /text-align:right/, "KPI 数字应右对齐");
+  assert.match(metricRule, /font-size:18px/, "KPI 数字应为 18px");
+  assert.match(metricRule, /font-family:var\(--mono\)/, "KPI 数字应用等宽字体");
 
   // 页面里数值列真的带 num 类
   const pages = (await import("node:fs")).readFileSync("src/admin/pages.mjs", "utf8");
