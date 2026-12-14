@@ -17,6 +17,10 @@
 - 默认 `DEFAULT_PROMPTS.writer` 同步该结构要求（生产当前使用后台自定义提示词，默认值供新部署/重置使用）。
 - `findBodyStructureDefects` 只检查标题过长或标题含多句；一个小标题下多个正文段是合法结构，已加回归用例。
 
+## 发布
+
+2026-12-14 13:38 部署 `7447338`（固定 release `/opt/reach-news/releases/7447338`，由 `2616be0` 切换）。全量 652/652、固定 release 专项 48/48 通过；53 张表数据不变，三服务 active/NRestarts 0，error 日志无新增。后台提示词已在库中生效，代码同步了 JSON 示例与默认提示词。备份 `/var/backups/reach-news/writer-structure-2026-12-14T05-38-41Z`。
+
 ## 验证
 
 - 多段正文经 `normalizeBody` 与 Markdown 渲染：1 个 `<h2>`、3 个 `<p>`，结构检查无缺陷。
