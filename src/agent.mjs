@@ -648,6 +648,7 @@ async function runWriterAgent({ db, runId, channel, items, recorder, parentTrace
         "为下面这一期写日报，只输出 JSON（不要代码块、不要解释），形如：",
         WRITER_JSON_SHAPE,
         "只需要 title、summary、body 三个字段；全量条目由发布方按真实素材整理，你不要重复输出条目清单。",
+        "body.paragraphs 里，每个小标题单独一段，后面跟 2–4 个正文短段；不要把小标题和正文写进同一段。",
         "body 里的 link 必须原样使用给定素材的 url。",
         "",
         JSON.stringify(payload),
@@ -700,7 +701,7 @@ async function runWriterAgent({ db, runId, channel, items, recorder, parentTrace
 }
 
 /** 写作 agent 期望的 JSON 形状，集中一处便于提示词与解析保持一致。 */
-const WRITER_JSON_SHAPE = '{"title":"本期标题","summary":"一到两句本期描述","body":{"paragraphs":[{"segments":[{"type":"text","text":"正文…"},{"type":"link","text":"原文","url":"素材里的 url"}]}]}}';
+const WRITER_JSON_SHAPE = '{"title":"本期标题","summary":"一到两句本期描述","body":{"paragraphs":[{"segments":[{"type":"text","text":"## 小标题：一句话结论"}]},{"segments":[{"type":"text","text":"先给结论或变化的短段…"}]},{"segments":[{"type":"text","text":"关键事实与代价的短段…"},{"type":"link","text":"官方基准测试","url":"素材里的 url"}]}]}}';
 
 /**
  * 检查正文结构缺陷。返回问题描述数组，空数组表示合格。

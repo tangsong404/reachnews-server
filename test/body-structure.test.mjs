@@ -36,3 +36,13 @@ test("正文为空会被检出", () => {
   assert.ok(findBodyStructureDefects(null).length > 0);
   assert.ok(findBodyStructureDefects({ paragraphs: [] }).length > 0);
 });
+
+test("一个小标题下允许多个正文短段", () => {
+  const body = { paragraphs: [
+    { segments: [{ type: "text", text: "## 开源项目 Acme 新增流式输出" }] },
+    { segments: [{ type: "text", text: "Acme 把长文档切块后并行推理，可以直接替换现有的串行调用。" }] },
+    { segments: [{ type: "text", text: "新版本把首字延迟从 1.2 秒降到 200 毫秒，代价是显存占用增加约 30%。" }] },
+    { segments: [{ type: "text", text: "适合交互式场景，批处理收益不明显。" }] },
+  ]};
+  assert.deepEqual(findBodyStructureDefects(body), [], "多段是合法结构，不应被判成缺陷");
+});
