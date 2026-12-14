@@ -7,6 +7,7 @@ import { readCollectorFile, writeCollectorFile } from './collector-files.mjs';
 import { addItem, assertRunNotCancelled } from './domain.mjs';
 import { saveCollectorCapture, collectorOutputItems, validateCollectorCapture } from './collector-output.mjs';
 import { assertCollectorCapability, collectorCredentials } from './collector-skills.mjs';
+import { egressOptionsForSkill } from './collector-egress-routes.mjs';
 import { runCollectorShell, readCollectorOutput } from './collector-shell.mjs';
 export function redactCollectorText(value, secrets) {
   const redact=value=>{
@@ -29,6 +30,8 @@ export function redactCollectorText(value, secrets) {
   return typeof cleaned==='string'?cleaned:JSON.stringify(cleaned);
 }
 export function collectorTools({db,runId,cap,workspace,recorder,traceId,signal,saved,secret,egressOptions}){
+  // 调用方未显式指定时，按连接器名选择是否走专用出口；未配置则直连。
+  const route=egressOptions??egressOptionsForSkill(cap);
   const secrets=collectorCredentials(db,cap,{secret});
   const redact=value=>redactCollectorText(value,secrets);
   let shellSucceeded=false, read=false, shellCalls=0;
@@ -65,7 +68,7 @@ export function collectorTools({db,runId,cap,workspace,recorder,traceId,signal,s
     tool('shell','用 command=sh、args=[已批准的 scripts/*.sh, 数据参数] 执行采集，或使用安全查看命令。禁止 sh -c、任意命令文本或其他语言入口。用outputFile把脚本成功返回的完整JSON保存到工作区，再submit_items；不用Shell重定向。',Type.Object({command:Type.String(),args:Type.Array(Type.String()),outputFile:Type.Optional(Type.String())}),async p=>{
       if(!read)throw new Error('请先读取绑定 Skill 正文');if(++shellCalls>20)throw new Error('本任务 Shell 调用次数已达上限');
       if(p.outputFile!==undefined){if(p.command!=='sh')throw new Error('outputFile 仅供批准脚本使用');validateCollectorCapture(workspace,p.outputFile);}
-      const r=await runCollectorShell(cap,workspace,{...p,env:secrets,signal,egressOptions});
+      const r=await runCollectorShell(cap,workspace,{...p,env:secrets,signal,egressOptions:route});
       assertCollectorCapability(db,cap);assertRunNotCancelled(db,runId);
       if(r.ok&&p.command==='sh'){shellSucceeded=true;refreshScriptEvidence();}
       else if(!r.ok)failures.push(redact(r.error||r.stderr||`退出码 ${r.exitCode}`));

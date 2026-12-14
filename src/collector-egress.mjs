@@ -2,6 +2,7 @@
 import http from 'node:http';
 import net from 'node:net';
 import { lookup as dnsLookup } from 'node:dns/promises';
+import { allowedEgressHost } from './collector-egress-routes.mjs';
 
 export function publicAddress(address) {
   if (net.isIP(address) === 4) {
@@ -39,17 +40,37 @@ export async function startCollectorEgress(socketPath, options={}) {
   let transferred=0; let closed=false;
   const track=s=>{if(sockets.size>=32){s.destroy();return s;}sockets.add(s);s.on('error',()=>{});s.once('close',()=>sockets.delete(s));s.setTimeout(30000,()=>s.destroy());return s;};
   const count=(chunk,s)=>{transferred+=chunk.length;if(transferred>maxBytes){closed=true;s.destroy();for(const c of clients)c.destroy();for(const socket of sockets)socket.destroy();}};
+  // 只有显式允许的连接器域名才能走上游代理；白名单按后缀匹配，避免 evilx.com。
+  function allowHost(host) {
+    if (!options.allowedHosts?.length) return true;
+    if (!allowedEgressHost(host, options.allowedHosts)) throw new Error('该连接器不允许访问此目标');
+    return true;
+  }
+  function proxyHeaders(extra={}) {
+    const headers={...extra};
+    if(options.upstream?.authorization) headers['proxy-authorization']=options.upstream.authorization;
+    return headers;
+  }
   const server=http.createServer(async(req,res)=>{
     let upstream;
     try {
       if (closed) throw new Error('采集出口已关闭');
       const url=new URL(req.url);
       if (url.protocol!=='http:' || url.username || url.password) throw new Error('代理仅支持公网 HTTP 或 HTTPS CONNECT');
-      const target=await resolvePublicTarget(url.hostname,url.port||80,options);
+      allowHost(url.hostname);
+      const testingHttp = options.allowTestTarget?.(url.hostname, Number(url.port||80)) === true;
+      if (!testingHttp && ![80,443].includes(Number(url.port||80))) throw new Error('采集出口只允许 HTTP/HTTPS 标准端口');
       if(closed || req.destroyed) return;
       const headers={...req.headers,host:url.host};
       for(const key of ['proxy-authorization','proxy-connection','connection','upgrade','keep-alive','transfer-encoding','trailer','te']) delete headers[key];
-      upstream=http.request({hostname:target.address,family:target.family,port:target.port,path:url.pathname+url.search,method:req.method,headers,agent:false,timeout:30000},response=>{
+      let destination;
+      if (options.upstream) {
+        destination={hostname:options.upstream.host,port:options.upstream.port,path:url.href,headers:proxyHeaders(headers)};
+      } else {
+        const target=await resolvePublicTarget(url.hostname,url.port||80,options);
+        destination={hostname:target.address,family:target.family,port:target.port,path:url.pathname+url.search,headers};
+      }
+      upstream=http.request({...destination,method:req.method,agent:false,timeout:30000},response=>{
         res.writeHead(response.statusCode,response.headers);
         response.on('error',()=>res.destroy());response.on('aborted',()=>res.destroy());
         response.on('data',b=>count(b,response));response.pipe(res);
@@ -69,16 +90,45 @@ export async function startCollectorEgress(socketPath, options={}) {
     try {
       if(closed || !/^(?:\[[0-9a-f:]+\]|[a-z0-9._-]+):\d{1,5}$/i.test(req.url)) throw new Error('CONNECT 目标无效');
       const url=new URL('https://'+req.url);
-      const target=await resolvePublicTarget(url.hostname,url.port||443,options);
+      allowHost(url.hostname);
+      const testingConnect = options.allowTestTarget?.(url.hostname, Number(url.port||443)) === true;
+      if (!testingConnect && ![80,443].includes(Number(url.port||443))) throw new Error('采集出口只允许 HTTP/HTTPS 标准端口');
       if(closed || client.destroyed)return;
-      upstream=track(net.connect({host:target.address,family:target.family,port:target.port}));
-      upstream.once('connect',()=>{
-        client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-        if(head.length){count(head,upstream);if(!upstream.destroyed)upstream.write(head);}
-        client.on('data',b=>count(b,client));upstream.on('data',b=>count(b,upstream));
-        client.pipe(upstream);upstream.pipe(client);
-      });
-      upstream.once('error',()=>client.destroy());client.once('close',()=>upstream.destroy());upstream.once('close',()=>client.destroy());
+      if (options.upstream) {
+        upstream=track(net.connect({host:options.upstream.host,port:options.upstream.port}));
+        upstream.once('connect',()=>{
+          upstream.write(`CONNECT ${url.hostname}:${url.port||443} HTTP/1.1\r\nHost: ${url.hostname}:${url.port||443}\r\n${options.upstream.authorization?`Proxy-Authorization: ${options.upstream.authorization}\r\n`:''}\r\n`);
+          let buffer=Buffer.alloc(0), established=false;
+          const onData=chunk=>{
+            if(established){count(chunk,upstream);if(!client.destroyed)client.write(chunk);return;}
+            buffer=Buffer.concat([buffer,chunk]);
+            const end=buffer.indexOf('\r\n\r\n');
+            if(end<0){if(buffer.length>8192)throw new Error('上游代理响应过大');return;}
+            const statusLine=buffer.slice(0,end).toString('latin1').split('\r\n')[0];
+            if(!/^HTTP\/1\.[01] 200/.test(statusLine)){client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');upstream.destroy();return;}
+            established=true;
+            upstream.off('data', onData);
+            client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            const rest=buffer.slice(end+4);
+            if(head.length){count(head,upstream);upstream.write(head);}
+            if(rest.length){count(rest,upstream);upstream.write(rest);}
+            client.on('data',b=>count(b,client));
+            client.pipe(upstream);upstream.pipe(client);
+          };
+          upstream.on('data',onData);
+          upstream.once('error',()=>client.destroy());client.once('close',()=>upstream.destroy());upstream.once('close',()=>client.destroy());
+        });
+      } else {
+        const target=await resolvePublicTarget(url.hostname,url.port||443,options);
+        upstream=track(net.connect({host:target.address,family:target.family,port:target.port}));
+        upstream.once('connect',()=>{
+          client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          if(head.length){count(head,upstream);if(!upstream.destroyed)upstream.write(head);}
+          client.on('data',b=>count(b,client));upstream.on('data',b=>count(b,upstream));
+          client.pipe(upstream);upstream.pipe(client);
+        });
+        upstream.once('error',()=>client.destroy());client.once('close',()=>upstream.destroy());upstream.once('close',()=>client.destroy());
+      }
     } catch { client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); }
   });
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(socketPath,resolve);});
