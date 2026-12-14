@@ -7,6 +7,7 @@ import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage, notFoundPage } from "./admin/layout.mjs";
 import { environmentPage } from "./admin/environment-page.mjs";
 import { briefConnectors } from "./brief-connectors.mjs";
+import { saveModelConfig, clearModelConfig } from "./model-config.mjs";
 import { makeAskRuntime } from "./ask-runtime.mjs";
 import { makeAskHttp } from "./ask-http.mjs";
 import { saveEnvironmentVariable, deleteEnvironmentVariable, setEnvironmentGrants } from "./environment-variables.mjs";
@@ -699,6 +700,30 @@ async function adminPost(req, res, path, query) {
   }
 
   if(path.startsWith("/admin/connectors/"))return backWith(res,"/admin/skills","error","内置连接器已下线，请配置连接器");
+
+  if (path === "/admin/model") {
+    try {
+      const outcome = saveModelConfig(db, {
+        baseUrl: input.baseUrl, model: input.model, protocol: input.protocol, apiKey: input.apiKey,
+      }, { userId: user.id, secret: credentialSecret() });
+      if (!outcome.changed) return backWith(res, "/admin/providers", "ok", "模型配置没有变化，未写入");
+      audit(user.id, "model.config.save", "model", null, { source: "admin", model: outcome.model, host: new URL(outcome.baseUrl).host, hasKey: outcome.hasKey });
+      return backWith(res, "/admin/providers", "ok", "模型配置已保存；下一次运行起生效");
+    } catch (error) {
+      return backWith(res, "/admin/providers", "error", error.message);
+    }
+  }
+
+  if (path === "/admin/model/clear") {
+    try {
+      const outcome = clearModelConfig(db);
+      if (!outcome.changed) return backWith(res, "/admin/providers", "ok", "后台本来就没有模型配置");
+      audit(user.id, "model.config.clear", "model", null, { source: "admin" });
+      return backWith(res, "/admin/providers", "ok", "已清除后台模型配置，回退到系统环境变量");
+    } catch (error) {
+      return backWith(res, "/admin/providers", "error", error.message);
+    }
+  }
 
   if (path === "/admin/providers") {
     if (!input.name) return backWithDraft(res, "/admin/providers", "error", "名称必填", user.id, "modal-provider", { name: "", baseUrl: input.baseUrl || "", kind: input.kind || "" });

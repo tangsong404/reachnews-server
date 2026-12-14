@@ -7,6 +7,7 @@ import { loadTraces, traceById } from "../trace.mjs";
 import { getAllAgentPrompts, AGENT_ROLES } from "../agent-config.mjs";
 import { listSkills, normalizeAgents } from "../skills.mjs";
 import { collectorIconUrl } from "../collector-icons.mjs";
+import { modelConfigForDisplay } from "../model-config.mjs";
 
 
 
@@ -940,6 +941,9 @@ export function auditPage(ctx, { query = {} } = {}) {
 /* ----------------------------------------------------------------- settings */
 
 export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = null, requireInvite = true } = {}) {
+  const settingsModel = ctx.db
+    ? modelConfigForDisplay(ctx.db)
+    : { protocol: process.env.LLM_PROTOCOL === "anthropic" ? "anthropic" : "openai-compatible", model: process.env.LLM_MODEL || "—", source: "env" };
   // 密钥缺失时两个表单都存不了：与其让用户填完一整张表才失败，不如一进页面就说清楚。
   const secretMissing = !process.env.REACH_CREDENTIAL_KEY;
   const get = (key, fallback) => {
@@ -1062,8 +1066,9 @@ export function settingsPage(ctx, { ok = "", bad = "", mail = null, captcha = nu
           <dl class="kv">
             <dt>Node</dt><dd class="mono">${esc(process.version)}</dd>
             <dt>时区</dt><dd>${esc(ctx.get("SELECT value FROM admin_settings WHERE key='timeZone'")?.value || "Asia/Shanghai")}</dd>
-            <dt>模型协议</dt><dd><span class="pill">${esc(process.env.LLM_PROTOCOL === "anthropic" ? "anthropic" : "openai-compatible")}</span></dd>
-            <dt>模型</dt><dd class="mono">${esc(process.env.LLM_MODEL || "—")}</dd>
+            <dt>模型协议</dt><dd><span class="pill">${esc(settingsModel.protocol)}</span></dd>
+            <dt>模型</dt><dd class="mono">${esc(settingsModel.model)}</dd>
+            <dt>模型配置来源</dt><dd>${settingsModel.source === "admin" ? "后台配置" : "系统环境变量"}</dd>
           </dl>
         </div>
       </section>
@@ -1305,22 +1310,42 @@ function uploadSkillModal(connectorsOnly=false) {
 
 export function providersPage(ctx, { ok = "", bad = "", draft = null } = {}) {
   const rows = ctx.all("SELECT * FROM model_providers ORDER BY created_at DESC");
-  const envReady = Boolean(process.env.LLM_BASE_URL && process.env.LLM_API_KEY);
-  const protocol = process.env.LLM_PROTOCOL === "anthropic" ? "anthropic" : "openai-compatible";
-  const model = process.env.LLM_MODEL || "—";
+  const cfg = modelConfigForDisplay(ctx.db);
+  const fromAdmin = cfg.source === "admin";
   const body = `
     ${flashes(ok, bad)}
     <div class="stack">
       <section class="card">
-        <div class="card-head"><h2>运行环境模型</h2><span class="meta">来自 systemd 环境</span></div>
+        <div class="card-head"><h2>模型配置</h2><span class="meta">${fromAdmin ? "后台配置（优先使用）" : "系统环境变量（回退）"}</span></div>
         <div class="card-body">
-          <dl class="kv">
-            <dt>状态</dt><dd>${envReady ? `<span class="badge ok">已配置</span>` : `<span class="badge warn">未配置</span>`}</dd>
-            <dt>协议</dt><dd><span class="pill">${esc(protocol)}</span></dd>
-            <dt>模型</dt><dd class="mono">${esc(model)}</dd>
-            <dt>API Key</dt><dd>${envReady ? "•••••••• 已隐藏" : "—"}</dd>
-          </dl>
-          <div class="note" style="margin-top:16px">生产模型直接从服务环境读取；后台不保存、不回显、不落库 API Key。</div>
+          <form method="post" action="/admin/model" class="form">
+            <div class="field">
+              <label for="m-base">基础地址 <span class="req">*</span></label>
+              <input class="inp mono" id="m-base" name="baseUrl" type="url" required placeholder="https://provider.example/v1" value="${esc(cfg.baseUrl)}">
+              <span class="hint">已经包含 API 前缀（例如 /v1）；公网必须使用 HTTPS。</span>
+            </div>
+            <div class="field">
+              <label for="m-name">模型名称 <span class="req">*</span></label>
+              <input class="inp mono" id="m-name" name="model" required placeholder="deepseek/deepseek-v4.1-flash" value="${esc(cfg.model)}">
+            </div>
+            <div class="field">
+              <label for="m-protocol">协议</label>
+              <select class="inp" id="m-protocol" name="protocol">
+                <option value="openai-compatible"${cfg.protocol === "openai-compatible" ? " selected" : ""}>OpenAI 兼容</option>
+                <option value="anthropic"${cfg.protocol === "anthropic" ? " selected" : ""}>Anthropic</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="m-key">API Key</label>
+              <input class="inp mono" id="m-key" name="apiKey" type="password" autocomplete="new-password" value="" placeholder="${cfg.hasKey ? "已配置，留空表示不修改" : "填写模型 API Key"}">
+              <span class="hint">${cfg.hasKey ? "当前已配置（不回显）。留空即保持不变。" : "加密保存，保存后只显示“已配置”。"}</span>
+            </div>
+            <div class="form-actions" style="justify-content:flex-start;gap:8px">
+              <button class="btn primary">保存模型配置</button>
+            </div>
+          </form>
+          ${fromAdmin ? `<form method="post" action="/admin/model/clear" style="margin-top:12px" onsubmit="return confirm('清除后台模型配置并回退到系统环境变量？')"><button class="btn danger">清除后台配置（回退环境变量）</button></form>` : `<div class="note" style="margin-top:12px">当前使用系统环境变量；保存上方配置后将改为优先使用后台设置。</div>`}
+          <div class="note" style="margin-top:12px">状态：${cfg.configured ? '<span class="badge ok">已配置</span>' : '<span class="badge warn">未配置</span>'} · 来源：${fromAdmin ? "后台" : "环境变量"} · Key：${cfg.hasKey ? "•••••••• 已隐藏" : "—"}</div>
         </div>
       </section>
 
@@ -1332,14 +1357,14 @@ export function providersPage(ctx, { ok = "", bad = "", draft = null } = {}) {
                 { label: "名称", cell: p => `<b class="truncate" title="${esc(p.name)}">${esc(p.name)}</b>` },
                 { label: "协议", cell: p => `<span class="pill">${esc(p.kind)}</span>` },
                 { label: "配置", cls: "mono", optional: true, cell: p => {
-                    const cfg = JSON.parse(p.config_json || "{}");
-                    const safe = Object.fromEntries(Object.entries(cfg).filter(([k]) => !/key|token|secret|password/i.test(k)));
+                    const cfgJson = JSON.parse(p.config_json || "{}");
+                    const safe = Object.fromEntries(Object.entries(cfgJson).filter(([k]) => !/key|token|secret|password/i.test(k)));
                     return Object.keys(safe).length ? esc(JSON.stringify(safe)) : "—";
                   } },
                 { label: "状态", cell: p => enabledBadge(p.enabled) },
               ],
               rows,
-              empty: emptyBlock("还没有登记 Provider", "运行环境已配置时不会影响生产写作。"),
+              empty: emptyBlock("还没有登记 Provider", "上面的模型配置才是实际运行来源。"),
             })
           }
       </section>
@@ -1352,14 +1377,14 @@ export function providersPage(ctx, { ok = "", bad = "", draft = null } = {}) {
         body: `<div class="field"><label for="pv-name">名称</label><input class="inp" id="pv-name" name="name" required placeholder="CommandCode" value="${esc(draft?.modalId === "modal-provider" ? (draft.values?.name || "") : "")}"></div>
           <div class="field"><label for="pv-kind">协议</label><select class="inp" id="pv-kind" name="kind"><option>openai-compatible</option><option>anthropic</option></select></div>
           <div class="field"><label for="pv-url">Base URL</label><input class="inp" id="pv-url" name="baseUrl" type="url" placeholder="https://provider.example/v1" value="${esc(draft?.modalId === "modal-provider" ? (draft.values?.baseUrl || "") : "")}"></div>
-          <div class="note">不要在后台填写 API Key；生产 Key 由服务环境注入。</div>`,
+          <div class="note">这里是登记用的历史列表；实际调用以上方“模型配置”为准，API Key 请在上方填写。</div>`,
       })}
     </div>`;
   return pageShell(ctx, {
     active: "providers",
     title: "模型",
     eyebrow: "Infrastructure",
-    description: "生产写作使用服务环境中的模型凭证；此页只做登记与状态核对。",
+    description: "在后台填写模型地址、模型与 API Key；运行时优先使用这里的配置。",
     actions: modalButton({ id: "modal-provider", label: "登记 Provider" }),
     reopen: ctx.reopen || null,
     body,

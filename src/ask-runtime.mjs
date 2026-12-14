@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { Type } from 'typebox';
 import { Agent } from '@mariozechner/pi-agent-core';
-import { buildModel, streamFn } from './agent.mjs';
+import { makeModelRuntime } from './agent.mjs';
 import { getAgentPrompt, ASK_RUNTIME_GUARD } from './agent-config.mjs';
 import { ensureAskSchema, assertAskAccess, assertAskExecutionAccess, appendAskEvent, claimAskExecution, heartbeatAskExecution, finishAskExecution } from './ask-store.mjs';
 import { buildAskTools } from './ask-tools.mjs';
@@ -126,7 +126,7 @@ export function makeAskRuntime(db, { pollMs=300, leaseMs=30000, timeoutMs=5*60*1
         history.push(current);let budget=60000;messages=[];
         for(const m of history.reverse()){if(!m||typeof m.text!=='string')continue;if(m.text.length>budget)break;messages.unshift(m.role==='user'?{role:'user',content:m.text,timestamp:Date.now()}:assistantMessage([{type:'text',text:m.text}]));budget-=m.text.length;}
       }
-      const model=buildModel();
+      const {model,streamFn}=makeModelRuntime(db);
       const restoredContext=isUserAgent?readRestoredAskContext(db,execution.user_id,conversationId):null;
       const recentEvidence=isUserAgent?db.prepare("SELECT t.messages_json FROM ask_transcripts t JOIN ask_executions e ON e.id=t.execution_id WHERE e.conversation_id=? AND e.status='completed' ORDER BY e.rowid DESC LIMIT 3").all(conversationId).map(r=>{try{return JSON.parse(r.messages_json).filter(m=>m.role==='toolResult').map(m=>({toolName:m.toolName,content:m.content,isError:m.isError}));}catch{return [];}}):[];
       const personal=typeof execution.personal_prompt==='string'?execution.personal_prompt:'';

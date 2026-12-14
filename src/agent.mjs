@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import { normalizeBody, bodyItemIds } from "./brief-body.mjs";
 import { getAgentPrompt, renderPromptTemplate } from "./agent-config.mjs";
+import { resolveModelConfig } from "./model-config.mjs";
 import { renderSkillIndex, skillIndexFor, skillContent } from "./skills.mjs";
 import { runSkillCommand } from "./skill-exec.mjs";
 import { collectorCapability, assertCollectorCapability, sourceSnapshot } from "./collector-skills.mjs";
@@ -17,41 +18,27 @@ export function agentRuntimeAvailable() {
   return Boolean(piCore?.Agent && piAi?.streamSimple);
 }
 
-function providerConfig() {
-  const base = (process.env.LLM_BASE_URL || "").replace(/\/$/, "");
-  return {
-    base,
-    key: process.env.LLM_API_KEY || "",
-    model: process.env.LLM_MODEL || "deepseek/deepseek-v4.1-flash",
-    anthropic: process.env.LLM_PROTOCOL === "anthropic",
-  };
-}
-
-export function buildModel() {
-  const { base, key, model, anthropic } = providerConfig();
-  if (!base || !key) throw new Error("LLM provider is not configured");
-  return {
-    id: model,
-    name: model,
-    api: anthropic ? "anthropic-messages" : "openai-completions",
-    provider: anthropic ? "anthropic" : "openai",
-    // LLM_BASE_URL 已经带上 API 前缀（如 https://host/provider/v1），不再重复追加 /v1。
-    baseUrl: base,
+/** 每次运行解析一次后台配置，并把该次运行的 Key 封闭在 streamFn 里，
+ * 避免并发运行之间互相覆盖，也不把 Key 放进 Agent 状态或日志。 */
+export function makeModelRuntime(db) {
+  const config = resolveModelConfig(db, { secret: process.env.REACH_CREDENTIAL_KEY });
+  const model = {
+    id: config.model,
+    name: config.model,
+    api: config.anthropic ? "anthropic-messages" : "openai-completions",
+    provider: config.anthropic ? "anthropic" : "openai",
+    // 基础地址已经带 API 前缀（如 https://host/provider/v1），不再重复追加 /v1。
+    baseUrl: config.baseUrl,
     reasoning: false,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128000,
     // 输出上限交给模型自己决定（不设硬顶），避免长正文/长 JSON 被截断成不可解析的部分输出。
-    // 若 provider 强制要求 max_tokens，由它自己兜底；这里不主动设限。
   };
-}
-
-export function streamFn(model, context, options) {
-  const { key } = providerConfig();
-  if (model.api === "anthropic-messages") {
-    return piAi.streamAnthropic(model, context, { ...options, apiKey: key });
-  }
-  return piAi.streamSimple(model, context, { ...options, apiKey: key });
+  const streamFn = (current, context, options) => config.anthropic
+    ? piAi.streamAnthropic(current, context, { ...options, apiKey: config.key })
+    : piAi.streamSimple(current, context, { ...options, apiKey: config.key });
+  return { model, streamFn, config };
 }
 
 const truncate = (value, max = 4000) => {
@@ -68,7 +55,7 @@ const truncate = (value, max = 4000) => {
  */
 export async function runChannelAgent({ db, runId, channel, connectors, recorder, signal, withCollectorSlot = fn => fn(), modelGate }) {
   if (!agentRuntimeAvailable()) throw new Error("agent runtime is not available");
-  const model = buildModel();
+  const { model, streamFn } = makeModelRuntime(db);
   // 本期真实采集到的素材：子 agent 抓取后即时追加，主 agent 发布时据此解析 itemIds。
   const collected = [];
 
@@ -540,7 +527,8 @@ async function runCollectorAgent({ db, runId, skill, channel, recorder, childTra
   const saved=[];
   try {
     const scope=collectorTools({db,runId,cap,workspace,recorder,traceId:childTraceId,signal,saved,secret:process.env.REACH_CREDENTIAL_KEY});
-    const agent=new piCore.Agent({streamFn,initialState:{model:buildModel(),systemPrompt:[
+    const {model,streamFn}=makeModelRuntime(db);
+    const agent=new piCore.Agent({streamFn,initialState:{model,systemPrompt:[
       `你是频道「${channel.name}」的独立采集Agent，只授权技能 ${cap.name}（id=${cap.id}）。`,
       "先调用 read_skill 读取正文与必要附件。按技能操作，在 /work 采集目录使用 shell 工具运行已批准脚本。",
       '采集入口统一为 sh：shell 参数为 {"command":"sh","args":["scripts/fetch.sh","普通数据参数"]}，必须使用 read_skill 返回的批准路径；不支持 Python、Node、Go 或其他入口。',
@@ -615,7 +603,7 @@ function attachTrace(agent, { recorder, traceId, collectText = false, signal, mo
  */
 async function runWriterAgent({ db, runId, channel, items, recorder, parentTraceId, instructions, signal, modelGate }) {
   if (!agentRuntimeAvailable()) throw new Error("agent runtime is not available");
-  const model = buildModel();
+  const { model, streamFn } = makeModelRuntime(db);
   const traceId = recorder.startTrace({ role: "writer", label: `写作 agent · ${channel.name}`, parentTraceId });
 
   const { prompt } = getAgentPrompt(db, "writer");
@@ -842,7 +830,7 @@ export async function runWriterFallback({ db, channel, items, signal }) {
       "只需要 title、summary、body 三个字段；全量条目由发布方按真实素材整理，不要重复输出 sections 或条目清单。",
     ].filter(Boolean).join("\n") },
     { role: "user", content: JSON.stringify({ channel: { name: channel.name, prompt: channel.prompt, tone: channel.tone }, items: items.map(item => ({ id: item.id, title: item.title, content: item.content, url: item.url, connectorId: item.connector_id })) }) },
-  ], { signal });
+  ], { signal, db });
   signal?.throwIfAborted();
   const parsed = parseWriterJson(content);
   if (!parsed) throw new Error("writer returned invalid JSON");
@@ -857,9 +845,17 @@ export async function runWriterFallback({ db, channel, items, signal }) {
   return JSON.stringify({ title, summary, body, sections, memorySummary });
 }
 
-async function chatOnce(messages, { signal } = {}) {
-  const { base, key, model, anthropic } = providerConfig();
-  if (!base || !key) throw new Error("LLM provider is not configured");
+async function chatOnce(messages, { signal, db } = {}) {
+  const config = db
+    ? resolveModelConfig(db, { secret: process.env.REACH_CREDENTIAL_KEY })
+    : {
+        baseUrl: (process.env.LLM_BASE_URL || "").replace(/\/$/, ""),
+        key: process.env.LLM_API_KEY || "",
+        model: process.env.LLM_MODEL || "deepseek/deepseek-v4.1-flash",
+        anthropic: process.env.LLM_PROTOCOL === "anthropic",
+      };
+  const base = config.baseUrl, key = config.key, model = config.model, anthropic = config.anthropic;
+  if (!base || !key) throw new Error("模型未配置：请在后台「模型」页填写 API Key");
   const headers = { "content-type": "application/json" };
   const body = anthropic
     ? { model, max_tokens: 4096, system: messages.find(message => message.role === "system")?.content, messages: messages.filter(message => message.role !== "system") }
