@@ -4,8 +4,9 @@
 
 ## 结构
 
-- 服务器本机运行 sing-box，仅监听 `127.0.0.1:17890`（mixed：HTTP CONNECT + SOCKS5），systemd 单元 `reach-egress-vpn.service`，以 `reachvpn` 用户运行，配置在 `/etc/reach-egress/sing-box.json`（root:reachvpn 0640）。
-- 节点来自服务商订阅，启动时生成 32 个 trojan 出口；不使用订阅里的“防失联”本地 ss 广告节点。
+- 服务器本机运行 mihomo（Clash Meta 内核），仅监听 `127.0.0.1:17890`（mixed：HTTP CONNECT + SOCKS5），systemd 单元 `reach-egress-mihomo.service`，以 `reachvpn` 用户运行，配置在 `/etc/reach-egress/mihomo.yaml`（root:reachvpn 0640）。
+- 当前为 29 个节点（VLESS Reality / Hysteria2，全部 443），由 `auto` url-test 组自动选择可用节点。
+- 旧 sing-box 配置与服务保留但已停止/禁用，仅作回退。
 - 采集侧仍经过原有沙箱代理；宿主代理在 `src/collector-egress.mjs` 中按连接器选择是否转发到上游。
 
 ## 分流规则
@@ -23,17 +24,17 @@
 ## 运维
 
 ```sh
-systemctl status reach-egress-vpn.service
-journalctl -u reach-egress-vpn.service -n 50
+systemctl status reach-egress-mihomo.service
+journalctl -u reach-egress-mihomo.service -n 50
 # 校验出口
 curl --socks5-hostname 127.0.0.1:17890 -I https://x.com/
 ```
 
-订阅更新：重新拉取订阅后运行 `/root/reach-egress/build-config.py` 生成配置，再重启服务。订阅 URL 与节点密码只保存在 root 目录，不入库、不进仓库。
+节点更新：服务商重新生成配置后，替换 `/etc/reach-egress/mihomo.yaml` 并重启 `reach-egress-mihomo`。节点密码只保存在该 root:reachvpn 0640 文件，不入库、不进仓库。旧订阅 token 已从服务器删除。
 
 ## 验证
 
-- 真实请求：`x.com` 经代理 200；X 采集脚本经沙箱+上游取回 1 条真实推文；GitHub README 经代理同样成功。
+- 真实请求：`x.com` 与 `api.github.com` 经代理均 200；X 与 GitHub 采集脚本经沙箱+上游各取回 1 条真实内容（2026-12-14 晚复核）。
 - 单元测试：`test/collector-egress-routes.test.mjs` 覆盖未配置直连、其他连接器不受影响、后缀白名单、CONNECT 只转发一次、非白名单目标在建立隧道前拒绝。
 - 回归：`test/collector-sandbox-regression.test.mjs` 继续覆盖直连出口的流量预算与测试目标豁免。
 
