@@ -688,8 +688,9 @@ test("A38 connectors enumerable without secrets; invalid connector rejected", as
   assert.equal(res.status, 200);
   assert.ok(Array.isArray(res.body.items));
   for (const c of res.body.items) {
-    assert.deepEqual(Object.keys(c).sort(), ["id", "kind", "name"], "只能返回 id/name/kind");
+    assert.deepEqual(Object.keys(c).sort(), ["connected", "description", "iconUrl", "id", "keys", "kind", "name", "version"], "连接器目录只能返回安全元数据与当前用户连接状态");
     assert.equal("config" in c, false, "不得返回 config（可能含凭证）");
+    for (const key of c.keys) { assert.equal(typeof key.key, "string"); assert.equal(typeof key.configured, "boolean"); assert.equal("value" in key, false); }
   }
   const bad = await fetch(base + "/api/v1/follows", {
     method: "POST", headers: { ...auth(), "content-type": "application/json" },

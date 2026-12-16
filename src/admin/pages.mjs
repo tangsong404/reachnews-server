@@ -1,6 +1,6 @@
 import MarkdownIt from "markdown-it";
 import { esc, layout, flashes, emptyBlock, pager, stateBadge, enabledBadge, fmtTime, shortId, initials, dataTable, modal, modalView, modalButton } from "./layout.mjs";
-import { listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, collectorCredentialDisplay, isCollectorEntrypoint } from "../collector-skills.mjs";
+import { listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, isCollectorEntrypoint } from "../collector-skills.mjs";
 import { listInvites, inviteStats } from "../invites.mjs";
 import { CHANNEL_KINDS, CHANNEL_KIND_LABEL } from "../domain.mjs";
 import { loadTraces, traceById } from "../trace.mjs";
@@ -8,6 +8,7 @@ import { getAllAgentPrompts, AGENT_ROLES } from "../agent-config.mjs";
 import { listSkills, normalizeAgents } from "../skills.mjs";
 import { collectorIconUrl } from "../collector-icons.mjs";
 import { modelConfigForDisplay } from "../model-config.mjs";
+import { userConnectorCredentialUsage } from "../user-connector-credentials.mjs";
 
 
 
@@ -1150,12 +1151,11 @@ export function skillsPage(ctx, { ok = "", bad = "", detail = null, connectorsOn
         <input type="hidden" name="version" value="${esc(pkg.version)}">
         <div class="field"><label>内容版本</label><div class="mono" style="overflow-wrap:anywhere">${esc(pkg.version)}</div></div>
         <div class="field"><label>允许执行的入口脚本</label>${pkg.files.filter(f=>isCollectorEntrypoint(f.path)).map(f=>`<label><input type="checkbox" name="scripts" value="${esc(f.path)}"${permission.approved&&permission.scripts.includes(f.path)?" checked":""}> ${esc(f.path)}</label>`).join("")||`<span class="meta">无 scripts/ 下的 .sh 入口脚本，不能批准采集执行；Python、Node、Go 入口不再支持。</span>`}</div>
-        <div class="field"><label>允许注入的凭据键（空格或逗号分隔）</label><input class="inp" name="keys" value="${esc(permission.keys.join(", "))}" placeholder="API_TOKEN COOKIE"><span class="hint">仅声明许可键；在「环境变量」页集中保存并授权，或在下方填写连接器专用凭据。不继承服务器环境。</span></div>
+        <div class="field"><label>允许注入的凭据键（空格或逗号分隔）</label><input class="inp" name="keys" value="${esc(permission.keys.join(", "))}" placeholder="API_TOKEN COOKIE"><span class="hint">仅声明许可键；凭据由每个用户在自己的客户端连接并填写，管理员不配置、不读取凭据值。</span></div>
         <button class="btn primary">批准当前版本与所选脚本</button>
       </form>
       <form method="post" action="/admin/skills/${esc(detail.id)}/revoke" style="margin-top:12px"><button class="btn danger">撤销执行许可并暂停相关频道</button></form>
-      <p style="margin-top:16px"><a class="btn" href="/admin/environment">管理集中环境变量与授权</a></p>
-      ${permission.approved?collectorCredentialDisplay(ctx.db,detail.id,{secret:process.env.REACH_CREDENTIAL_KEY}).map(key=>key.source==="environment"?`<div class="note" style="margin-top:16px"><b>${esc(key.key)}</b> · 集中环境变量：${key.configured?"已授权，运行时注入":"授权已失效，请重新授权"}。<a href="/admin/environment">管理授权</a>；不显示变量值。</div>`:`<form method="post" action="/admin/skills/${esc(detail.id)}/credentials" class="form" style="margin-top:16px"><input type="hidden" name="key" value="${esc(key.key)}"><div class="field"><label>${esc(key.key)} ${key.configured?`<span class="meta">已配置 ${esc(key.mask)}</span>`:"（未配置）"}</label><input class="inp" name="value" type="password" autocomplete="new-password" placeholder="填写连接器专用凭据"></div><div class="form-actions"><button class="btn">保存专用凭据</button><button class="btn danger" name="clear" value="1">清除</button></div></form>`).join(""):""}
+      ${permission.approved?`<div class="note" style="margin-top:16px"><b>连接器凭据</b>：由每个用户在自己的客户端连接并填写，服务端按用户加密保存，只用于该用户自己的频道。管理员不填写、不读取凭据值。${(()=>{const usage=userConnectorCredentialUsage(ctx.db,detail.id);return usage.length?` 当前连接情况：${usage.map(u=>`${esc(u.key)} ${u.users} 位用户已连接`).join("，")}。`:""})()}</div>`:""}
     </div></section>`:"";
   const iconUrl=detail?collectorIconUrl(ctx.db,detail.id):null;
   const iconPanel=detail?.agents.includes('collector')?`<section class="card" style="margin-bottom:16px">

@@ -146,7 +146,21 @@ POST /api/v1/logout  → 200 { ok: true }   无有效会话 → 401
 
 `GET /api/v1/collector-skills`（Bearer）返回 `{items:[{id,name,description,version,available,reason,message}],nextCursor}`，只列已启用、collector 角色且版本已批准的 Skill，支持普通游标分页。不会返回脚本、许可键、凭据或磁盘路径。
 
-旧 `GET /api/v1/connectors` 保留响应形状但固定返回 `{items:[],nextCursor:null}`；内置采集器已退出执行。旧连接器页重定向到技能页；管理员旧 mutation API 返回 `410 collectors_removed`。
+`GET /api/v1/connectors`（Bearer）返回当前用户视角的连接器目录：`{items:[{id,name,kind:"skill",description,iconUrl,version,keys:[{key,configured}],connected}],nextCursor}`。`keys` 只说明每个凭据键是否已由当前用户连接，不返回值、掩码或密文；连接器包正文、脚本与批准键列表仍不返回。
+
+### 用户连接器凭据（2026-12-16）
+
+连接器账号由每个用户自己连接，服务端按 `(user_id, skill_id, key)` 加密保存；采集运行只使用频道所属用户的凭据，管理员不再统一预置。管理员旧「环境变量」入口已下线且其值不再注入采集。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/connectors/:id/credentials` | `200 {id,name,keys:[{key,configured}]}`；只返回当前用户状态 |
+| POST / PUT | `/api/v1/connectors/:id/credentials` | 请求 `{key,value}`；`200 {key,configured:true}`；写入前校验连接器已启用、版本已批准且该键获许可 |
+| DELETE | `/api/v1/connectors/:id/credentials/:key` | 也可用 `?key=` 或 JSON `{key}`；`200 {key,configured:false,changed}`；只删除当前用户自己的凭据 |
+
+- 错误：`400 invalid_credential`（空值、控制字符或超过 16384 字符）、`400 credential_not_permitted`（未许可键）、`403 collector_unavailable / skill_approval_required`、`404 skill_not_found`、`401 unauthorized`。
+- 值永不回显，审计只记录键名；不同用户之间互不可见、互不影响。客户端解绑后，该用户正在进行的运行在下一次 Shell 前会停止使用旧凭据。
+- 旧内置采集器已退出执行；旧连接器页重定向到技能页；管理员旧 mutation API 返回 `410 collectors_removed`。
 
 旧频道无 Skill 时切换暂停，保留原时间表与历史。绑定后须显式启用，服务端不会猜测映射或自动恢复。`collectionStatus.pausedReason` 表示迁移/许可问题，不代表历史日报失效。
 

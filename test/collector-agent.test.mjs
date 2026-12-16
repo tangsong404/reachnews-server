@@ -13,6 +13,7 @@ import {makeRunEngine} from '../src/run-engine.mjs';
 import {redactCollectorText,collectorTools} from '../src/collector-tools.mjs';
 import {createCollectorWorkspace,destroyCollectorWorkspace} from '../src/collector-shell.mjs';
 import {createRecorder} from '../src/trace.mjs';
+import {saveUserConnectorCredential} from '../src/user-connector-credentials.mjs';
 
 test('secret redaction handles structured values and escaped strings',()=>{
  const secret='value"with\\quotes\nand中文';
@@ -106,14 +107,15 @@ async function runAgentScenario(mode='happy'){
   }else{res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({id:'completion',object:'chat.completion',created:Math.floor(Date.now()/1000),model:'test-model',choices:[{index:0,message:{role:'assistant',content:content||null,...(tools.length?{tool_calls:tools}:{})},finish_reason:tools.length?'tool_calls':'stop'}],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}}));}
  });
  server.listen(0,'127.0.0.1');await once(server,'listening');
- const previous={...Object.fromEntries(['LLM_BASE_URL','LLM_API_KEY','LLM_MODEL','LLM_PROTOCOL','ITEM_ROOT'].map(k=>[k,process.env[k]]))};
- process.env.LLM_BASE_URL=`http://127.0.0.1:${server.address().port}/v1`;process.env.LLM_API_KEY='test';process.env.LLM_MODEL='test-model';process.env.LLM_PROTOCOL='openai';process.env.ITEM_ROOT=join(root,'items');
+ const previous={...Object.fromEntries(['LLM_BASE_URL','LLM_API_KEY','LLM_MODEL','LLM_PROTOCOL','ITEM_ROOT','REACH_CREDENTIAL_KEY'].map(k=>[k,process.env[k]]))};
+ process.env.LLM_BASE_URL=`http://127.0.0.1:${server.address().port}/v1`;process.env.LLM_API_KEY='test';process.env.LLM_MODEL='test-model';process.env.LLM_PROTOCOL='openai';process.env.ITEM_ROOT=join(root,'items');process.env.REACH_CREDENTIAL_KEY='collector-fixture-key';
  try{
   for(const [index,skill]of TEST_COLLECTORS.slice(0,2).entries()){
    replaceSkillFiles(db,skill.id,[{path:'scripts/fetch.sh',content:`printf '%s\\n' '[{"title":"fixture ${index}","url":"https://example.com/${index}","content":"Raw fixture evidence ${index}"}]' > result.json\n`}]);
-   approveCollectorSkill(db,skill.id,{version:collectorPackage(db,skill.id).version,scripts:['scripts/fetch.sh']});
+   approveCollectorSkill(db,skill.id,{version:collectorPackage(db,skill.id).version,scripts:['scripts/fetch.sh'],keys:['TEST_COLLECTOR_TOKEN']});
   }
   const user=createUser(db,{name:'owner'}),channelId=createChannel(db,user.id,{name:'测试采集链',prompt:'测试fixture',collectorSkillIds:TEST_COLLECTORS.slice(0,2).map(s=>s.id)});
+  for(const skill of TEST_COLLECTORS.slice(0,2))saveUserConnectorCredential(db,user.id,skill.id,'TEST_COLLECTOR_TOKEN','owner-private-fixture-token',{secret:'collector-fixture-key'});
   const runId=createRun(db,channelId);transitionRun(db,runId,'collecting');
   db.prepare('UPDATE runs SET resume_count=3 WHERE id=?').run(runId);
   const engine=makeRunEngine(db,{maxCollectors:1});

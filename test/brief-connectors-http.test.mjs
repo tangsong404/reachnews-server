@@ -252,7 +252,7 @@ test('brief source DTOs retain actual historical collectors and icons after admi
       const upload = await request(`/admin/skills/${primary.id}/icon`, { method: 'POST', headers: { cookie }, body: form });
       assert.equal(upload.status, 303);
       assert.ok(new URL(upload.headers.get('location'), base).searchParams.has('error'));
-      for (const [action, values] of [['approve', { version: primary.version, scripts: 'scripts/fetch.sh' }], ['toggle', {}], ['agents', { agents: 'writer' }], ['credentials', { key: PRIVATE_KEY, value: 'must-not-save' }]]) {
+      for (const [action, values] of [['approve', { version: primary.version, scripts: 'scripts/fetch.sh' }], ['toggle', {}], ['agents', { agents: 'writer' }]]) {
         const response = await post(primary.id, action, values);
         assert.equal(response.status, 303);
         assert.ok(new URL(response.headers.get('location'), base).searchParams.has('error'), action);

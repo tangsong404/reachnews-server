@@ -87,7 +87,7 @@ export function makeRunEngine(db, { timeoutMs = 40 * 60 * 1000, maxTotal = 8, ma
         const ids=validateCollectorSkillIds(db,c.collectorSkillIds);
         const skills=ids.map(id=>collectorCapability(db,id));
         if(!agentRuntimeAvailable())throw new Error("采集 Agent runtime 不可用；不回退内置抓取");
-        const outcome=await runChannelAgent({db,runId,channel:c,connectors:skills,recorder,signal,withCollectorSlot,modelGate});
+        const outcome=await runChannelAgent({db,runId,channel:c,connectors:skills,recorder,signal,withCollectorSlot,modelGate,ownerId:cRow.user_id});
         agentBrief=outcome?.brief||null;
       }
 

@@ -5,13 +5,12 @@ import { openDatabase, parseJson, now } from "./db.mjs";
 import { transferChannelOwnership, requestRunCancellation, updateChannelCollection, createChannel, createFollowFromBrief, createRetryRun, createRun, hashToken, cursorPage, applyPendingChange, createUser, verifyCredentials, setPassword, hasAdminAccount, softDeleteChannel, softDeleteBrief, liveBrief, liveRun, liveChannel, subscribeChannel, unsubscribeChannel, updateSubscriptionColor, normalizeSubscriptionColor, forkChannel, subscriptionCount, findSubscription, settleStaleRuns, VISIBLE_CHANNELS_SQL, VISIBLE_BRIEFS_SQL, SUBSCRIPTION_COLOR_MAX, userTier, setUserTier, reconcileChannelQuota, ownedChannelCount, softDeleteUser, restoreUser, updateNickname, changePassword, clearAvatar, findAccountByIdentifier, hashPassword, PASSWORD_MIN_LENGTH } from "./domain.mjs";
 import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage, notFoundPage } from "./admin/layout.mjs";
-import { environmentPage } from "./admin/environment-page.mjs";
+import { listUserConnectorConnections, userConnectorCredentialStatus, saveUserConnectorCredential, clearUserConnectorCredential } from "./user-connector-credentials.mjs";
 import { briefConnectors } from "./brief-connectors.mjs";
 import { saveModelConfig, clearModelConfig } from "./model-config.mjs";
 import { makeAskRuntime } from "./ask-runtime.mjs";
 import { makeAskHttp } from "./ask-http.mjs";
-import { saveEnvironmentVariable, deleteEnvironmentVariable, setEnvironmentGrants } from "./environment-variables.mjs";
-import { retireBuiltinCollectors, pauseUnavailableCollectorChannels, validateCollectorSkillIds, listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, approveCollectorSkill, revokeCollectorSkill, saveCollectorCredential, clearCollectorCredential, collectorCredentialDisplay, replaceSkillFiles } from "./collector-skills.mjs";
+import { retireBuiltinCollectors, pauseUnavailableCollectorChannels, validateCollectorSkillIds, listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, approveCollectorSkill, revokeCollectorSkill, replaceSkillFiles } from "./collector-skills.mjs";
 import { capabilities, canUseAsk, channelLimit, quotaError, tierOptions, isTier, plan, DEFAULT_TIER } from "./plans.mjs";
 import { createInvite, checkInvite, revokeInvite, listInvites, inviteStats, ensureInviteTable } from "./invites.mjs";
 import { registerAccount } from "./register.mjs";
@@ -513,45 +512,6 @@ async function adminPost(req, res, path, query) {
     }
   }
 
-  // Secret management requires administrator sessions and session-bound CSRF tokens;
-  // Origin/Fetch Metadata checks additionally reject obvious cross-site requests.
-  if (path === "/admin/environment" || path.startsWith("/admin/environment/")) {
-    res.setHeader("cache-control", "no-store");
-    if (user.tier !== "admin") return error(res, 403, "forbidden", "需要管理员权限");
-    if (req.headers["sec-fetch-site"] === "cross-site") return error(res, 403, "forbidden", "拒绝跨站凭据操作");
-    if (req.headers.origin) {
-      try { if (new URL(req.headers.origin).host !== req.headers.host) return error(res, 403, "forbidden", "拒绝跨站凭据操作"); }
-      catch { return error(res, 403, "forbidden", "无效来源"); }
-    }
-    const input = await formBody(req);
-    const expectedCsrf = hashToken(`${tokenFromCookie(req)}:environment-csrf`);
-    if (typeof input.csrf !== "string" || input.csrf !== expectedCsrf) return error(res, 403, "forbidden", "表单验证失败，请刷新页面后重试");
-    const match = path.match(/^\/admin\/environment\/([A-Z][A-Z0-9_]{1,79})\/(save|delete|grants)$/);
-    if (path !== "/admin/environment" && !match) return error(res, 404, "not_found", "环境变量操作不存在");
-    try {
-      const key = match ? match[1] : input.key;
-      const action = match ? match[2] : "save";
-      if (action === "delete") deleteEnvironmentVariable(db, key);
-      else if (action === "grants") {
-        const selections = input.skillIds === undefined ? [] : [].concat(input.skillIds);
-        const expectedVersions = Object.create(null);
-        const ids = selections.map(selection => {
-          if (typeof selection !== "string" || !/^([^:]+):([a-f0-9]{64})$/.test(selection)) throw Object.assign(new Error("授权版本无效，请刷新页面"), { code: "skill_version_changed" });
-          const [id, hash] = selection.split(":"); expectedVersions[id] = hash; return id;
-        });
-        setEnvironmentGrants(db, key, ids, { userId: user.id, expectedVersions });
-      }
-      else saveEnvironmentVariable(db, { key, value: input.value, userId: user.id, secret: credentialSecret() });
-      // Never record values, ciphertext, or unfiltered request bodies.
-      audit(user.id, `environment.${action}`, "environment_variable", key);
-      return backWith(res, "/admin/environment", "ok", action === "delete" ? "变量及其授权已删除" : action === "grants" ? "连接器授权已更新" : "变量已加密保存；请确认连接器授权");
-    } catch (e) {
-      // Only explicit domain/validation messages may be reflected, never submitted values.
-      const message = e.code || e.message?.startsWith("未配置 REACH_CREDENTIAL_KEY") ? e.message : "环境变量操作失败，请检查配置";
-      return backWith(res, "/admin/environment", "error", message);
-    }
-  }
-
   const input = await formBody(req);
   const iconDelete=path.match(/^\/admin\/skills\/([^/]+)\/icon\/delete$/);
   if(iconDelete){clearCollectorIcon(db,iconDelete[1]);audit(user.id,'skill.icon.clear','skill',iconDelete[1]);return backWith(res,`/admin/skills?view=${encodeURIComponent(iconDelete[1])}`,'ok','图标已移除');}
@@ -796,17 +756,15 @@ async function adminPost(req, res, path, query) {
   // 技能只能通过上传 zip 创建；这里不提供手写 SKILL.md 的入口。
 
   // 生效 agent 是绑定关系，不是技能内容——允许在只读详情里单独调整。
-  const permissionRoute=path.match(/^\/admin\/skills\/([^/]+)\/(approve|revoke|credentials)$/);
+  const permissionRoute=path.match(/^\/admin\/skills\/([^/]+)\/(approve|revoke)$/);
   if(permissionRoute){
     const skillId=permissionRoute[1],action=permissionRoute[2];
     try{
       if(!getSkill(db,skillId))throw new Error("技能不存在");
       if(action==="approve")approveCollectorSkill(db,skillId,{version:input.version,scripts:[].concat(input.scripts||[]),keys:String(input.keys||"").split(/[\s,]+/).filter(Boolean),userId:user.id});
-      else if(action==="revoke")revokeCollectorSkill(db,skillId);
-      else if(input.clear==="1")clearCollectorCredential(db,skillId,String(input.key||""));
-      else saveCollectorCredential(db,skillId,String(input.key||""),String(input.value||""),{secret:credentialSecret(),userId:user.id});
+      else revokeCollectorSkill(db,skillId);
       pauseUnavailableCollectorChannels(db);
-      audit(user.id,`skill.${action}`,"skill",skillId,{key:action==="credentials"?input.key:undefined});
+      audit(user.id,`skill.${action}`,"skill",skillId);
       return backWith(res,`/admin/skills?view=${encodeURIComponent(skillId)}`,"ok","采集权限配置已保存；频道不会自动启用");
     }catch(e){return backWith(res,`/admin/skills?view=${encodeURIComponent(skillId)}`,"error",e.message);}
   }
@@ -1002,12 +960,6 @@ async function adminGet(req, res, path, query) {
   const { ok, bad } = flashFromQuery(query);
   const wrap = markup => html(res, 200, markup);
 
-  if (path === "/admin/environment") {
-    if (user.tier !== "admin") return error(res, 403, "forbidden", "需要管理员权限");
-    res.setHeader("cache-control", "no-store");
-    ctx.environmentCsrf = hashToken(`${tokenFromCookie(req)}:environment-csrf`);
-    return wrap(environmentPage(ctx, { ok, bad }));
-  }
   if (path === "/" || path === "/admin" || path === "/admin/") return wrap(overviewPage(ctx));
   if (path === "/admin/channels") {
     const draft = takeFormDraft(query.searchParams.get("draft"));
@@ -1534,7 +1486,39 @@ async function route(req, res) {
 
       // 连接器枚举：只暴露 id/name/kind。绝不返回 config——里面可能含 headers 等凭证。
       if(method==="GET"&&path==="/api/v1/collector-skills")return json(res,200,pageFrom(req,listCollectorSkills(db)));
-      if(method==="GET"&&path==="/api/v1/connectors")return json(res,200,pageFrom(req,[]));
+      // 用户自己的连接器：每个已批准采集技能 + 当前用户凭据是否已连接（不返回任何密钥值）。
+      if(method==="GET"&&path==="/api/v1/connectors")return json(res,200,pageFrom(req,listUserConnectorConnections(db,user.id)));
+      const connectorCredential = path.match(/^\/api\/v1\/connectors\/([^/]+)\/credentials(?:\/([A-Z][A-Z0-9_]{1,79}))?$/);
+      if (connectorCredential) {
+        const skillId = decodeURIComponent(connectorCredential[1]);
+        const pathKey = connectorCredential[2] ? decodeURIComponent(connectorCredential[2]) : null;
+        try {
+          if (method === "GET" && !pathKey) {
+            const status = collectorSkillStatus(db, skillId);
+            if (!status.available) return error(res, status.reason === "skill_not_found" ? 404 : 403, status.reason || "collector_unavailable", status.message || "连接器不可用");
+            return json(res, 200, { id: skillId, name: status.name, keys: userConnectorCredentialStatus(db, skillId, user.id) });
+          }
+          if ((method === "POST" || method === "PUT") && !pathKey) {
+            const input = await body(req);
+            const saved = saveUserConnectorCredential(db, user.id, skillId, input.key, input.value, { secret: credentialSecret() });
+            audit(user.id, "connector.credential.save", "skill", skillId, { key: saved.key });
+            return json(res, 200, saved);
+          }
+          if (method === "DELETE") {
+            let key = pathKey;
+            if (!key) {
+              const queryKey = u.searchParams.get("key");
+              key = queryKey || (await body(req)).key;
+            }
+            const cleared = clearUserConnectorCredential(db, user.id, skillId, key);
+            audit(user.id, "connector.credential.clear", "skill", skillId, { key: cleared.key, removed: cleared.changed });
+            return json(res, 200, cleared);
+          }
+          return error(res, 405, "method_not_allowed", "不支持的凭据操作");
+        } catch (failure) {
+          return error(res, failure.status || 400, failure.code || "invalid_request", failure.message || "凭据操作失败");
+        }
+      }
 
       // 预设接口已下线：订阅是关系而不是类型，用 /channels/:id/subscribe 与 /channels/:id/fork。
       if (method === "GET" && path === "/api/v1/presets") {

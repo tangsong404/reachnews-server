@@ -53,14 +53,14 @@ const truncate = (value, max = 4000) => {
  * Agent 实例，拥有自己的上下文与工具集。步骤与工具调用在事件回调里
  * 直接写入轨迹，因此轨迹与真实执行一一对应。
  */
-export async function runChannelAgent({ db, runId, channel, connectors, recorder, signal, withCollectorSlot = fn => fn(), modelGate }) {
+export async function runChannelAgent({ db, runId, channel, connectors, recorder, signal, withCollectorSlot = fn => fn(), modelGate, ownerId }) {
   if (!agentRuntimeAvailable()) throw new Error("agent runtime is not available");
   const { model, streamFn } = makeModelRuntime(db);
   // 本期真实采集到的素材：子 agent 抓取后即时追加，主 agent 发布时据此解析 itemIds。
   const collected = [];
 
   const mainTraceId = recorder.startTrace({ role: "channel", label: `频道 agent · ${channel.name}` });
-  const tools = buildChannelTools({ db, runId, channel, connectors, items: collected, recorder, mainTraceId, collected, signal, withCollectorSlot, modelGate });
+  const tools = buildChannelTools({ db, runId, channel, connectors, items: collected, recorder, mainTraceId, collected, signal, withCollectorSlot, modelGate, ownerId });
 
   const agent = new piCore.Agent({
     streamFn,
@@ -310,7 +310,7 @@ function makeRunSkillScriptTool({ db, recorder, traceId, role }) {
   };
 }
 
-function buildChannelTools({ db, runId, channel, connectors, items, recorder, mainTraceId, collected, signal, withCollectorSlot, modelGate }) {
+function buildChannelTools({ db, runId, channel, connectors, items, recorder, mainTraceId, collected, signal, withCollectorSlot, modelGate, ownerId }) {
   const collectors = new Map();
   const writerDispatch = createWriterDispatch(({ instructions, revisionReason }) => runWriterAgent({
     db, runId, channel, items, recorder, parentTraceId: mainTraceId,
@@ -332,7 +332,7 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
             const stepId=recorder.startStep({traceId:mainTraceId,kind:"tool",title:`派发采集：${skill.name}`});
             const startedAt=new Date().toISOString(),started=Date.now();
             try {
-              const result=await withCollectorSlot(()=>runCollectorAgent({db,runId,skill,channel,recorder,childTraceId,signal,instructions:params.instructions||"",modelGate}),signal);
+              const result=await withCollectorSlot(()=>runCollectorAgent({db,runId,skill,channel,recorder,childTraceId,signal,instructions:params.instructions||"",modelGate,ownerId}),signal);
               collected.push(...result.items);
               if(result.failures?.length)(collected.collectorFailures ||= []).push(`${skill.name}：${result.failures.join('；')}`);
               const failed=result.status==='failure';
@@ -520,13 +520,13 @@ function buildChannelTools({ db, runId, channel, connectors, items, recorder, ma
 }
 
 /** An actual Agent with exactly one approved user-provided Skill. No source adapter fallback. */
-async function runCollectorAgent({ db, runId, skill, channel, recorder, childTraceId, signal, instructions, modelGate }) {
+async function runCollectorAgent({ db, runId, skill, channel, recorder, childTraceId, signal, instructions, modelGate, ownerId }) {
   const cap=skill;
   assertCollectorCapability(db,cap); // Reject updates while queued; never hot-swap a Run's pinned package.
   const workspace=createCollectorWorkspace(cap);
   const saved=[];
   try {
-    const scope=collectorTools({db,runId,cap,workspace,recorder,traceId:childTraceId,signal,saved,secret:process.env.REACH_CREDENTIAL_KEY});
+    const scope=collectorTools({db,runId,cap,workspace,recorder,traceId:childTraceId,signal,saved,secret:process.env.REACH_CREDENTIAL_KEY,userId:ownerId});
     const {model,streamFn}=makeModelRuntime(db);
     const agent=new piCore.Agent({streamFn,initialState:{model,systemPrompt:[
       `你是频道「${channel.name}」的独立采集Agent，只授权技能 ${cap.name}（id=${cap.id}）。`,

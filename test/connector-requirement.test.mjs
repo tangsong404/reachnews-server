@@ -27,7 +27,9 @@ test.after(()=>child?.kill());
 test('new collector enumeration is safe, old directory is empty',async()=>{
  const list=await call('GET','/api/v1/collector-skills');assert.equal(list.status,200);assert.equal(list.body.items.length,3);
  for(const s of list.body.items){assert.equal(s.available,true);assert.equal(typeof s.description,'string');assert.equal(s.body,undefined);assert.equal(s.keys,undefined);assert.equal(s.scripts,undefined);}
- assert.deepEqual((await call('GET','/api/v1/connectors')).body.items,[]);
+ const connectors=(await call('GET','/api/v1/connectors')).body.items;
+ assert.equal(connectors.length,3);
+ for(const c of connectors){assert.equal(c.body,undefined);assert.equal(c.scripts,undefined);assert.ok(Array.isArray(c.keys));assert.equal(c.connected,true);}
 });
 test('connector page retains product name and import/actions keep connector context',async()=>{
  const page=await fetch(base+'/admin/connectors',{headers:{cookie}});assert.equal(page.status,200);const html=await page.text();assert.match(html,/<h1>连接器<\/h1>/);assert.match(html,/上传连接器/);assert.match(html,/配置/);
@@ -76,12 +78,22 @@ test('Skill approval revocation pauses channels without deleting selection/histo
  const r=await call('POST','/api/v1/channels',{name:'invalidated',prompt:'p',collectorSkillIds:[skill.id]});assert.equal(r.status,400);
  const list=(await call('GET','/api/v1/collector-skills')).body.items;assert.equal(list.some(s=>s.id===skill.id),false);
 });
-test('admin approval and credential form do not echo secret values',async()=>{
+test('admin approval and user credential API do not echo secret values',async()=>{
  const skill=TEST_COLLECTORS[0];const db=openDatabase(file);const {collectorPackage}=await import('../src/collector-skills.mjs');const version=collectorPackage(db,skill.id).version;db.close();
  assert.equal((await admin(`/admin/skills/${skill.id}/approve`,{version,scripts:'scripts/fetch.sh',keys:'API_TOKEN'})).status,303);
- assert.equal((await admin(`/admin/skills/${skill.id}/credentials`,{key:'API_TOKEN',value:'private-test-secret-credential'})).status,303);
- const html=await fetch(base+`/admin/skills?view=${skill.id}`,{headers:{cookie}}).then(r=>r.text());assert.match(html,/已配置/);assert.doesNotMatch(html,/private-test-secret-credential/);
+ const credential='private-test-secret-credential';
+ const saved=await call('POST',`/api/v1/connectors/${skill.id}/credentials`,{key:'API_TOKEN',value:credential});
+ assert.equal(saved.status,200);assert.deepEqual(saved.body,{key:'API_TOKEN',configured:true});
+ const status=await call('GET',`/api/v1/connectors/${skill.id}/credentials`);
+ assert.equal(status.status,200);assert.equal(status.body.keys.length,1);assert.deepEqual(status.body.keys[0],{key:'API_TOKEN',configured:true});
+ assert.doesNotMatch(JSON.stringify(status.body),/private-test-secret-credential/);
+ const html=await fetch(base+`/admin/skills?view=${skill.id}`,{headers:{cookie}}).then(r=>r.text());
+ assert.match(html,/1 位用户已连接/);assert.doesNotMatch(html,/private-test-secret-credential/);
  const audit=await fetch(base+'/admin/api/audit',{headers:{cookie}}).then(r=>r.text());assert.doesNotMatch(audit,/private-test-secret-credential/);
+ const cleared=await call('DELETE',`/api/v1/connectors/${skill.id}/credentials/API_TOKEN`);
+ assert.equal(cleared.status,200);assert.equal(cleared.body.configured,false);
+ const after=await call('GET',`/api/v1/connectors/${skill.id}/credentials`);
+ assert.equal(after.body.keys[0].configured,false);
 });
 
 test('HTTP ZIP import failure preserves DB and old files; replacement removes stale scripts',async()=>{
