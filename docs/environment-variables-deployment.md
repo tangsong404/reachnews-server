@@ -1,5 +1,8 @@
 # 集中环境变量发布 · 2026-12-01
 
+> **已停用（2026-12-16）**：连接器凭据已改为每用户自连、服务端按用户加密保存；管理端环境变量入口已下线，旧集中变量不再注入采集，并已迁移到各配置者个人凭据。本文件仅保留历史记录，当前方案见 [user-connector-credentials.md](<docs/user-connector-credentials.md>)。
+
+
 发布代码：`3990a2ce55d773d6e91705431f643501319a7241`；固定目录 `/opt/reach-news/releases/3990a2c`。原发布 `bdcf9e3` 保留。已于 2026-12-01 10:36（Asia/Shanghai）上线。三个服务的 `login-hotfix.conf` 绝对 ExecStart 均已切换，继续以 dsh:dsh 运行，WorkingDirectory、数据库与模型配置保持不变。
 
 最终一致性备份：`/var/backups/reach-news/environment-2026-12-01T02-36-35Z`（root:root 0700）；database.sqlite 与敏感摘要 state.json 均 0600，原三个服务 drop-in 已保留。未备份或改写主密钥文件，原 `/etc/reach-news/env` 仍为 root:root 0600。
