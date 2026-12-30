@@ -1,12 +1,12 @@
 # 新会话从这里开始
 
-最后核实：2026-12-14（Asia/Shanghai）。
+最后核实：2026-12-30（Asia/Shanghai）。
 
 请先阅读 **[完整交接与避坑清单](<docs/session-handoff-2026-11-30.md>)** 与 **[12月1日集中环境变量发布增量](<docs/environment-variables-deployment.md>)**，以及 **[仅Shell入口发布增量](<docs/shell-entrypoint-deployment.md>)**，再核对当前状态；旧交接中的版本、登录待确认与环境变量取消状态以本页及增量为准，不要直接重启或重部署。
 
 关键事项：
 
-- 生产固定发布为`3b66cba`，不是仅文档更新后的主工作区HEAD；systemd绝对ExecStart通过名为login-hotfix.conf的drop-in指定。三个服务以dsh运行。采集入口仍仅批准.sh；有Go源码模块的包可启用管理员准备的离线Go内部依赖，不开放Go工具入口，见[Go环境修复与上线结果](<docs/go-collector-runtime.md>)。旧8f53404/3990a2c保留。
+- 生产固定发布为`0651995`（2026-12-30 上线模型自定义请求头），不是仅文档更新后的主工作区HEAD；systemd绝对ExecStart通过名为login-hotfix.conf的drop-in指定。三个服务以dsh运行。采集入口仍仅批准.sh；有Go源码模块的包可启用管理员准备的离线Go内部依赖，不开放Go工具入口，见[Go环境修复与上线结果](<docs/go-collector-runtime.md>)。旧3b66cba/8f53404/3990a2c保留。
 - 频道编辑userId漏存已修：归属与配置同事务保存，新owner清自身订阅，旧owner不自动订阅且不能凭旧缓存改/删；全量468/468、固定release专项22/22通过。游戏视界12月2日13:26被用户手机端软删，原归属转移当时未成功；用户明确要求后于13:58已恢复，仅解除软删并保持暂停/原tangsong404归属，未转admin，原5次运行保留，见[归属修复发布](<docs/channel-ownership-transfer-fix.md>)。
 - heybox-research于12月2日14:10按用户新ZIP替换，14附件（含原MIT LICENSE），hash4ef0bc69…，ProxyFromEnvironment已修；原query.sh/HEYBOX_COOKIE范围不变，离线代理/TLS测试和编译通过，未触发真实采集。见[小黑盒包替换记录](<docs/heybox-package-replacement-2026-12-02.md>)。
 - public-news于12月2日16:28按用户确认原ID更名替换为dev-news，12附件/hash02c99f87…，原图标/绑定/启用状态与query.sh无凭据授权保持，新增Linux.do RSS，离线test/build通过、未启动采集，见[dev-news替换记录](<docs/dev-news-package-replacement-2026-12-02.md>)。
@@ -20,7 +20,8 @@
 - 「去AI味」writer技能已于12-14替换：原`lieflat-less-ai-tone`保留ID改为`qu-ai-wei`（上游`LifelongLazyLearner/qu-ai-wei@19e0600`，7附件，MIT），writer/enabled不变；旧目录与数据库备份在`/var/backups/reach-news/qu-ai-wei-2026-12-14T05-06-20Z`。见[替换记录](<docs/skill-qu-ai-wei-replacement-2026-12-14.md>)。
 - 出口代理已于12-14晚由sing-box切换为mihomo（`reach-egress-mihomo.service`，127.0.0.1:17890，29个VLESS/Hysteria2节点自动选路）；X与GitHub均走该出口并实测各取回1条，旧sing-box服务禁用保留。见[mihomo切换记录](<docs/collector-egress-mihomo-2026-12-14.md>)。节点凭据仅在`/etc/reach-egress/mihomo.yaml`(0640 root:reachvpn)。
 - X与GitHub采集出口已分流（2026-12-14 部署2616be0）：仅`x-research`/`github-research`经本机sing-box `127.0.0.1:17890`（`reach-egress-vpn.service`）出网，域名白名单，失败不回退直连；其他连接器直连。订阅/节点仅存root目录，环境变量在`/etc/reach-news/env`。实测X/GitHub各取回1条，直连小红书正常。见[出口分流文档](<docs/collector-egress-routing.md>)与[上线记录](<docs/collector-egress-deployment-2026-12-14.md>)。
-- 模型配置已改为后台「模型」页填写（2026-12-14 部署d0fcc2e）：基础地址/模型/协议/API Key加密存库，页面与审计不回显，留空不改；后台优先、为空才回退`LLM_*`。频道/采集/写作/Ask统一走`makeModelRuntime(db)`。当前后台尚未填新Key，旧环境Key仍报401，需管理员在 https://reachnews.niuma.art/admin/providers 保存。见[模型配置说明](<docs/model-config-admin.md>)与[上线记录](<docs/model-config-deployment-2026-12-14.md>)。
+- 模型配置已改为后台「模型」页填写（2026-12-14 部署d0fcc2e）：基础地址/模型/协议/API Key加密存库，页面与审计不回显，留空不改；后台优先、为空才回退`LLM_*`。频道/采集/写作/Ask统一走`makeModelRuntime(db)`。2026-12-30 核实后台模型配置源为 admin（本次上线未改配置值），当前未配置自定义请求头。见[模型配置说明](<docs/model-config-admin.md>)与[上线记录](<docs/model-config-deployment-2026-12-14.md>)。
+- 模型自定义请求头已上线（2026-12-30 部署0651995）：后台「模型」页支持多行 `Header-Name: value`，请求头值加密存 `modelHeader:<名称>`，页面与审计只显示名称不回显值；留空不改、新内容整体替换，提供清除请求头按钮；pi-ai 调用与写作回退手动 fetch 均注入。全量663/663、固定release专项13/13通过，54表摘要不变、三服务active/NRestarts0。见[模型自定义请求头上线记录](<docs/model-headers-deployment-2026-12-30.md>)。
 - 连接器是产品名，Skill是实现；会员只有admin/free/pro。
 - 用户12月1日重新选择并授权部署集中「环境变量」页，现已上线；按当前获批包版本显式授权，原连接器专用凭据兼容保留。后台统一限制admin档位，不让free/pro获得或使用后台会话；手机登录不受影响。
 - 运行记录/详情已有正式「终止运行」，采集工作目录允许read_file/write_file，stdout捕获与rednote-note正文入库闭环已补齐；取消跨服务持久化，取消后不得发布，自动失败最多3次重试。详见[终止与素材闭环修复发布](<docs/run-cancellation-and-collector-files.md>)。
