@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../src/db.mjs';
-import { saveModelConfig, clearModelConfig, modelConfigForDisplay, resolveModelConfig, MODEL_SECRET_KEY } from '../src/model-config.mjs';
+import { saveModelConfig, clearModelConfig, clearModelHeaders, modelConfigForDisplay, resolveModelConfig, MODEL_SECRET_KEY } from '../src/model-config.mjs';
 
 const SECRET = 'aa'.repeat(32);
 
@@ -105,5 +105,79 @@ test('invalid URL, empty model and weak protocol are rejected without partial wr
   assert.throws(() => saveModelConfig(f.db, { baseUrl: 'https://gw.example/v1', model: 'm', protocol: 'unknown', apiKey: 'k' }, { secret: SECRET }), /协议/);
   assert.equal(f.db.prepare('SELECT count(*) n FROM admin_settings').get().n, 0);
   assert.equal(f.db.prepare('SELECT count(*) n FROM app_settings_secret').get().n, 0);
+  f.done();
+});
+
+test('custom model request headers are parsed, encrypted, displayed by name and resolved', () => {
+  const f = fixture();
+  const saved = saveModelConfig(f.db, {
+    baseUrl: 'https://gw.example/v1', model: 'm1', protocol: 'openai-compatible', apiKey: 'k-1',
+    headers: 'X-Tenant: acme\nX-Trace: trace:with:colons\n\nX-Empty-Line-After: ok',
+  }, { userId: 'usr_test', secret: SECRET });
+  assert.equal(saved.changed, true);
+  assert.equal(saved.hasHeaders, true);
+  assert.deepEqual(saved.headerNames, ['X-Tenant', 'X-Trace', 'X-Empty-Line-After']);
+  const rows = f.db.prepare("SELECT key, value_encrypted FROM app_settings_secret WHERE key LIKE 'modelHeader:%' ORDER BY rowid").all();
+  assert.deepEqual(rows.map(row => row.key), ['modelHeader:X-Tenant', 'modelHeader:X-Trace', 'modelHeader:X-Empty-Line-After']);
+  assert.ok(rows.every(row => row.value_encrypted.startsWith('v1:')));
+  assert.equal(JSON.stringify(rows).includes('acme'), false, 'header values are never stored in plaintext');
+  assert.equal(JSON.stringify(rows).includes('trace:with:colons'), false);
+
+  const display = modelConfigForDisplay(f.db);
+  assert.equal(display.source, 'admin');
+  assert.equal(display.hasHeaders, true);
+  assert.deepEqual(display.headerNames, ['X-Tenant', 'X-Trace', 'X-Empty-Line-After']);
+  assert.equal(JSON.stringify(display).includes('acme'), false, 'page DTO only exposes header names');
+  assert.equal(JSON.stringify(display).includes('trace:with:colons'), false);
+
+  const runtime = resolveModelConfig(f.db, { secret: SECRET });
+  assert.deepEqual(runtime.headers, { 'X-Tenant': 'acme', 'X-Trace': 'trace:with:colons', 'X-Empty-Line-After': 'ok' });
+  f.done();
+});
+
+test('blank headers leave existing headers untouched; new headers replace them; clear removes only headers', () => {
+  const f = fixture();
+  const base = { baseUrl: 'https://gw.example/v1', model: 'm1', protocol: 'openai-compatible' };
+  saveModelConfig(f.db, { ...base, apiKey: 'k-1', headers: 'X-One: 1\nX-Two: 2' }, { secret: SECRET });
+  const before = f.db.prepare("SELECT key, value_encrypted, updated_at FROM app_settings_secret WHERE key LIKE 'modelHeader:%' ORDER BY rowid").all();
+  const unchanged = saveModelConfig(f.db, { ...base, apiKey: '', headers: '   \n  ' }, { secret: SECRET });
+  assert.equal(unchanged.changed, false);
+  assert.deepEqual(f.db.prepare("SELECT key, value_encrypted, updated_at FROM app_settings_secret WHERE key LIKE 'modelHeader:%' ORDER BY rowid").all(), before);
+  assert.deepEqual(resolveModelConfig(f.db, { secret: SECRET }).headers, { 'X-One': '1', 'X-Two': '2' });
+
+  const replaced = saveModelConfig(f.db, { ...base, apiKey: '', headers: [{ name: 'X-New', value: 'value-new' }] }, { secret: SECRET });
+  assert.equal(replaced.changed, true);
+  assert.deepEqual(replaced.headerNames, ['X-New']);
+  assert.deepEqual(resolveModelConfig(f.db, { secret: SECRET }).headers, { 'X-New': 'value-new' });
+
+  const clearedHeaders = clearModelHeaders(f.db);
+  assert.equal(clearedHeaders.changed, true);
+  assert.equal(clearModelHeaders(f.db).changed, false);
+  assert.equal(resolveModelConfig(f.db, { secret: SECRET }).key, 'k-1', 'clearing headers keeps the model API key');
+  assert.deepEqual(resolveModelConfig(f.db, { secret: SECRET }).headers, {});
+  assert.equal(modelConfigForDisplay(f.db).hasHeaders, false);
+
+  saveModelConfig(f.db, { ...base, apiKey: '', headers: { 'X-Keep-For-Clear': 'v' } }, { secret: SECRET });
+  const clearedAll = clearModelConfig(f.db);
+  assert.equal(clearedAll.changed, true);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM app_settings_secret WHERE key LIKE 'modelHeader:%'").get().n, 0);
+  f.done();
+});
+
+test('invalid custom headers are rejected without partial writes and corrupted header ciphertext fails closed', () => {
+  const f = fixture();
+  const base = { baseUrl: 'https://gw.example/v1', model: 'm', protocol: 'openai-compatible', apiKey: 'k' };
+  assert.throws(() => saveModelConfig(f.db, { ...base, headers: 'Bad Header: v' }, { secret: SECRET }), /请求头名称不合法/);
+  assert.throws(() => saveModelConfig(f.db, { ...base, headers: 'NoColon' }, { secret: SECRET }), /格式不正确/);
+  assert.throws(() => saveModelConfig(f.db, { ...base, headers: 'X-Test:' }, { secret: SECRET }), /值不能为空/);
+  assert.throws(() => saveModelConfig(f.db, { ...base, headers: 'Host: evil.example' }, { secret: SECRET }), /不允许设置/);
+  assert.throws(() => saveModelConfig(f.db, { ...base, headers: [{ name: 'X-Test', value: 'v1' }, { name: 'x-test', value: 'v2' }] }, { secret: SECRET }), /重复/);
+  assert.throws(() => saveModelConfig(f.db, { ...base, headers: [{ name: 'X-Test', value: 'v\r\nInjected: 1' }] }, { secret: SECRET }), /非法字符/);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM admin_settings').get().n, 0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM app_settings_secret').get().n, 0);
+
+  saveModelConfig(f.db, { ...base, headers: 'X-Test: v' }, { secret: SECRET });
+  f.db.prepare("UPDATE app_settings_secret SET value_encrypted='v1:broken' WHERE key='modelHeader:X-Test'").run();
+  assert.throws(() => resolveModelConfig(f.db, { secret: SECRET }), /自定义请求头无法解密/);
   f.done();
 });

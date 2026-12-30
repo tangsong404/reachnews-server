@@ -35,10 +35,24 @@ export function makeModelRuntime(db) {
     contextWindow: 128000,
     // 输出上限交给模型自己决定（不设硬顶），避免长正文/长 JSON 被截断成不可解析的部分输出。
   };
-  const streamFn = (current, context, options) => config.anthropic
-    ? piAi.streamAnthropic(current, context, { ...options, apiKey: config.key })
-    : piAi.streamSimple(current, context, { ...options, apiKey: config.key });
+  const streamFn = (current, context, options) => {
+    const requestOptions = { ...options, apiKey: config.key, headers: withCustomHeaders(options?.headers || {}, config.headers) };
+    return config.anthropic
+      ? piAi.streamAnthropic(current, context, requestOptions)
+      : piAi.streamSimple(current, context, requestOptions);
+  };
   return { model, streamFn, config };
+}
+
+/** 自定义请求头按 HTTP 大小写不敏感语义覆盖默认请求头，例如显式 Authorization/Content-Type。 */
+function withCustomHeaders(base, custom) {
+  const headers = { ...base };
+  for (const [name, value] of Object.entries(custom || {})) {
+    const lower = name.toLowerCase();
+    for (const key of Object.keys(headers)) if (key.toLowerCase() === lower) delete headers[key];
+    headers[name] = value;
+  }
+  return headers;
 }
 
 const truncate = (value, max = 4000) => {
@@ -854,14 +868,16 @@ async function chatOnce(messages, { signal, db } = {}) {
         key: process.env.LLM_API_KEY || "",
         model: process.env.LLM_MODEL || "deepseek/deepseek-v4.1-flash",
         anthropic: process.env.LLM_PROTOCOL === "anthropic",
+        headers: {},
       };
   const base = config.baseUrl, key = config.key, model = config.model, anthropic = config.anthropic;
   if (!base || !key) throw new Error("模型未配置：请在后台「模型」页填写 API Key");
-  const headers = { "content-type": "application/json" };
+  const baseHeaders = { "content-type": "application/json" };
   const body = anthropic
     ? { model, max_tokens: 4096, system: messages.find(message => message.role === "system")?.content, messages: messages.filter(message => message.role !== "system") }
     : { model, temperature: 0.2, messages };
-  if (anthropic) { headers["x-api-key"] = key; headers["anthropic-version"] = "2023-06-01"; } else headers.authorization = `Bearer ${key}`;
+  if (anthropic) { baseHeaders["x-api-key"] = key; baseHeaders["anthropic-version"] = "2023-06-01"; } else baseHeaders.authorization = `Bearer ${key}`;
+  const headers = withCustomHeaders(baseHeaders, config.headers);
   const response = await fetch(`${base}/${anthropic ? "messages" : "chat/completions"}`, { method: "POST", signal, headers, body: JSON.stringify(body) });
   if (!response.ok) throw new Error(`LLM ${response.status}`);
   const payload = await response.json();

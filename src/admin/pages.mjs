@@ -1340,12 +1340,18 @@ export function providersPage(ctx, { ok = "", bad = "", draft = null } = {}) {
               <input class="inp mono" id="m-key" name="apiKey" type="password" autocomplete="new-password" value="" placeholder="${cfg.hasKey ? "已配置，留空表示不修改" : "填写模型 API Key"}">
               <span class="hint">${cfg.hasKey ? "当前已配置（不回显）。留空即保持不变。" : "加密保存，保存后只显示“已配置”。"}</span>
             </div>
+            <div class="field">
+              <label for="m-headers">自定义请求头</label>
+              <textarea class="inp mono" id="m-headers" name="headers" rows="3" placeholder="X-Custom-Header: value&#10;X-Another-Header: value2"></textarea>
+              <span class="hint">每行一个，格式为 <code>Header-Name: value</code>，可添加多个。${cfg.hasHeaders ? `当前已配置（值不回显）：<code>${esc(cfg.headerNames.join("、"))}</code>；留空保持不变，填写新内容会整体替换现有请求头。` : "留空表示不设置。"}</span>
+            </div>
             <div class="form-actions" style="justify-content:flex-start;gap:8px">
               <button class="btn primary">保存模型配置</button>
             </div>
           </form>
+          ${cfg.hasHeaders ? `<form method="post" action="/admin/model/headers/clear" style="margin-top:12px" onsubmit="return confirm('清除所有自定义请求头？')"><button class="btn">清除自定义请求头</button></form>` : ""}
           ${fromAdmin ? `<form method="post" action="/admin/model/clear" style="margin-top:12px" onsubmit="return confirm('清除后台模型配置并回退到系统环境变量？')"><button class="btn danger">清除后台配置（回退环境变量）</button></form>` : `<div class="note" style="margin-top:12px">当前使用系统环境变量；保存上方配置后将改为优先使用后台设置。</div>`}
-          <div class="note" style="margin-top:12px">状态：${cfg.configured ? '<span class="badge ok">已配置</span>' : '<span class="badge warn">未配置</span>'} · 来源：${fromAdmin ? "后台" : "环境变量"} · Key：${cfg.hasKey ? "•••••••• 已隐藏" : "—"}</div>
+          <div class="note" style="margin-top:12px">状态：${cfg.configured ? '<span class="badge ok">已配置</span>' : '<span class="badge warn">未配置</span>'} · 来源：${fromAdmin ? "后台" : "环境变量"} · Key：${cfg.hasKey ? "•••••••• 已隐藏" : "—"} · 自定义请求头：${cfg.hasHeaders ? `${cfg.headerNames.length} 个（值隐藏）` : "—"}</div>
         </div>
       </section>
 
@@ -1384,7 +1390,7 @@ export function providersPage(ctx, { ok = "", bad = "", draft = null } = {}) {
     active: "providers",
     title: "模型",
     eyebrow: "Infrastructure",
-    description: "在后台填写模型地址、模型与 API Key；运行时优先使用这里的配置。",
+    description: "在后台填写模型地址、模型、API Key 与自定义请求头；运行时优先使用这里的配置。",
     actions: modalButton({ id: "modal-provider", label: "登记 Provider" }),
     reopen: ctx.reopen || null,
     body,

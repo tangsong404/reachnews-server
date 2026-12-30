@@ -7,7 +7,7 @@ import { makeRunEngine } from "./run-engine.mjs";
 import { loginPage, notFoundPage } from "./admin/layout.mjs";
 import { listUserConnectorConnections, userConnectorCredentialStatus, saveUserConnectorCredential, clearUserConnectorCredential } from "./user-connector-credentials.mjs";
 import { briefConnectors } from "./brief-connectors.mjs";
-import { saveModelConfig, clearModelConfig } from "./model-config.mjs";
+import { saveModelConfig, clearModelConfig, clearModelHeaders } from "./model-config.mjs";
 import { makeAskRuntime } from "./ask-runtime.mjs";
 import { makeAskHttp } from "./ask-http.mjs";
 import { retireBuiltinCollectors, pauseUnavailableCollectorChannels, validateCollectorSkillIds, listCollectorSkills, collectorSkillStatus, collectorPackage, collectorPermission, approveCollectorSkill, revokeCollectorSkill, replaceSkillFiles } from "./collector-skills.mjs";
@@ -664,11 +664,22 @@ async function adminPost(req, res, path, query) {
   if (path === "/admin/model") {
     try {
       const outcome = saveModelConfig(db, {
-        baseUrl: input.baseUrl, model: input.model, protocol: input.protocol, apiKey: input.apiKey,
+        baseUrl: input.baseUrl, model: input.model, protocol: input.protocol, apiKey: input.apiKey, headers: input.headers,
       }, { userId: user.id, secret: credentialSecret() });
       if (!outcome.changed) return backWith(res, "/admin/providers", "ok", "模型配置没有变化，未写入");
-      audit(user.id, "model.config.save", "model", null, { source: "admin", model: outcome.model, host: new URL(outcome.baseUrl).host, hasKey: outcome.hasKey });
+      audit(user.id, "model.config.save", "model", null, { source: "admin", model: outcome.model, host: new URL(outcome.baseUrl).host, hasKey: outcome.hasKey, headerNames: outcome.headerNames });
       return backWith(res, "/admin/providers", "ok", "模型配置已保存；下一次运行起生效");
+    } catch (error) {
+      return backWith(res, "/admin/providers", "error", error.message);
+    }
+  }
+
+  if (path === "/admin/model/headers/clear") {
+    try {
+      const outcome = clearModelHeaders(db);
+      if (!outcome.changed) return backWith(res, "/admin/providers", "ok", "后台本来就没有自定义请求头");
+      audit(user.id, "model.headers.clear", "model", null, {});
+      return backWith(res, "/admin/providers", "ok", "已清除自定义请求头");
     } catch (error) {
       return backWith(res, "/admin/providers", "error", error.message);
     }

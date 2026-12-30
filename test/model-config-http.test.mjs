@@ -95,3 +95,56 @@ test('clear falls back to environment and is protected by admin session', async 
   assert.equal(unauth.status, 302);
   assert.equal(f.db.prepare("SELECT count(*) n FROM admin_settings WHERE key='modelBaseUrl'").get().n, 0);
 });
+
+test('admin can save multiple custom headers, page shows names only, and clear route removes them', async t => {
+  const f = await fixture(t);
+  const headerValue = 'header-secret-value';
+  const saved = await f.post('/admin/model', {
+    baseUrl: 'https://gateway.example/v1', model: 'deepseek/deepseek-v4.1-flash', protocol: 'openai-compatible', apiKey: KEY_VALUE,
+    headers: `X-Tenant: acme\nAuthorization: Bearer ${headerValue}`,
+  });
+  assert.equal(saved.status, 303);
+  assert.match(saved.headers.get('location') || '', /ok=/);
+  const rows = f.db.prepare("SELECT key, value_encrypted FROM app_settings_secret WHERE key LIKE 'modelHeader:%' ORDER BY rowid").all();
+  assert.deepEqual(rows.map(row => row.key), ['modelHeader:X-Tenant', 'modelHeader:Authorization']);
+  assert.equal(JSON.stringify(rows).includes('acme'), false, 'header values are encrypted');
+  assert.equal(JSON.stringify(rows).includes(headerValue), false);
+  const page = await (await fetch(`${f.base}/admin/providers`, { headers: { cookie: f.cookie } })).text();
+  assert.ok(page.includes('自定义请求头'));
+  assert.ok(page.includes('X-Tenant'));
+  assert.ok(page.includes('Authorization'));
+  assert.equal(page.includes('acme'), false, 'page never echoes header values');
+  assert.equal(page.includes(headerValue), false);
+  assert.ok(page.includes('清除自定义请求头'));
+  const auditRow = f.db.prepare("SELECT * FROM audit_log WHERE action='model.config.save' ORDER BY id DESC").get();
+  assert.ok(auditRow);
+  assert.equal(auditRow.payload_json.includes(headerValue), false, 'audit never stores header values');
+  assert.equal(auditRow.payload_json.includes('acme'), false);
+  assert.deepEqual(JSON.parse(auditRow.payload_json).headerNames, ['X-Tenant', 'Authorization']);
+
+  const unauth = await fetch(`${f.base}/admin/model/headers/clear`, {
+    method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({}),
+  });
+  assert.equal(unauth.status, 302);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM app_settings_secret WHERE key LIKE 'modelHeader:%'").get().n, 2);
+
+  const cleared = await f.post('/admin/model/headers/clear', {});
+  assert.equal(cleared.status, 303);
+  assert.match(cleared.headers.get('location') || '', /ok=/);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM app_settings_secret WHERE key LIKE 'modelHeader:%'").get().n, 0);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM app_settings_secret WHERE key='modelApiKey'").get().n, 1, 'clearing headers keeps the API key');
+  const clearedAudit = f.db.prepare("SELECT * FROM audit_log WHERE action='model.headers.clear' ORDER BY id DESC").get();
+  assert.ok(clearedAudit);
+});
+
+test('invalid custom headers submitted by admin are rejected with a visible error', async t => {
+  const f = await fixture(t);
+  const saved = await f.post('/admin/model', {
+    baseUrl: 'https://gateway.example/v1', model: 'm1', protocol: 'openai-compatible', apiKey: KEY_VALUE,
+    headers: 'Bad Header: value',
+  });
+  assert.equal(saved.status, 303);
+  assert.match(saved.headers.get('location') || '', /error=/);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM admin_settings").get().n, 0);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM app_settings_secret").get().n, 0);
+});
